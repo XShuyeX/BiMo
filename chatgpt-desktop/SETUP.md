@@ -4,7 +4,24 @@
 
 ---
 
-## Method A: ChatGPT Desktop (Windows / macOS)
+## Method A: OpenAI Codex CLI / Codex Desktop App (One-Command GitHub Marketplace)
+
+Register BiMo directly from the GitHub plugin marketplace (no `npm install` or build needed):
+
+```bash
+codex plugin marketplace add XShuyeX/BiMo
+codex plugin add bimo@bimo
+```
+
+Verify with:
+
+```bash
+codex plugin list
+```
+
+---
+
+## Method B: ChatGPT Desktop (Developer Mode)
 
 1. Sign in to **ChatGPT Desktop** with your ChatGPT Plus / Pro / Team account.
 2. Open **Settings → Features** and enable **Developer mode**.
@@ -15,31 +32,7 @@
      *(On Windows replace `<YOUR_HOME>` with e.g. `C:/Users/<YourUsername>`; on macOS/Linux replace with `/Users/<YourUsername>` or `/home/<YourUsername>`.)*
 4. Ask ChatGPT to call **`open_panel`** to launch the interactive **BiMo** panel.
 
-> **Note:** If your current ChatGPT Desktop build restricts custom connectors to remote HTTPS URLs and does not expose local `stdio` server fields, use **Method B** below right away — it works natively across all builds using the same ChatGPT Plus login.
-
----
-
-## Method B: OpenAI Codex CLI / Codex Desktop App (Recommended Native `stdio` Support)
-
-If you use the **Codex CLI** or **Codex Desktop App**, register BiMo with one command (replace `<YOUR_HOME>` with your user directory, or copy the exact command printed by `npm run install:plugin`):
-
-```bash
-codex mcp add bimo -- node "<YOUR_HOME>/.gemini/config/plugins/bimo/dist/server.cjs"
-```
-
-Or add directly to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.bimo]
-command = "node"
-args = ["<YOUR_HOME>/.gemini/config/plugins/bimo/dist/server.cjs"]
-```
-
-Verify registration with:
-
-```bash
-codex mcp list
-```
+> **Note:** If your ChatGPT Desktop build restricts custom connectors to remote HTTPS URLs, use **Method A** above right away — it uses the exact same ChatGPT Plus subscription.
 
 ---
 

@@ -9,7 +9,7 @@ import * as esbuild from 'esbuild';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
-const PLUGIN_DIR = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'bimo');
+const PLUGIN_DIR = path.join(ROOT, 'plugins', 'bimo');
 const SERVER_CJS = path.join(PLUGIN_DIR, 'dist', 'server.cjs');
 const APP_HTML = path.join(PLUGIN_DIR, 'dist', 'app.html');
 

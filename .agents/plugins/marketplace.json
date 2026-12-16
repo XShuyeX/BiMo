@@ -1,0 +1,21 @@
+{
+  "name": "bimo",
+  "interface": {
+    "displayName": "BiMo"
+  },
+  "plugins": [
+    {
+      "name": "bimo",
+      "source": {
+        "source": "local",
+        "path": "./plugins/bimo"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL",
+        "products": ["CODEX"]
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -6,12 +6,12 @@ import * as esbuild from 'esbuild';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
-const DIST = path.join(ROOT, 'dist');
+const DIST = path.join(ROOT, 'plugins', 'bimo', 'dist');
 
 async function main() {
   fs.mkdirSync(DIST, { recursive: true });
 
-  // 1. Bundle MCP server to dist/server.cjs
+  // 1. Bundle MCP server to plugins/bimo/dist/server.cjs
   await esbuild.build({
     entryPoints: [path.join(ROOT, 'src', 'server.ts')],
     bundle: true,
@@ -23,7 +23,7 @@ async function main() {
     logLevel: 'info',
   });
 
-  // 2. Bundle UI script in memory and inline into template.html -> dist/app.html
+  // 2. Bundle UI script in memory and inline into template.html -> plugins/bimo/dist/app.html
   const uiBuild = await esbuild.build({
     entryPoints: [path.join(ROOT, 'ui', 'app.ts')],
     bundle: true,
@@ -47,7 +47,7 @@ async function main() {
   fs.writeFileSync(appHtmlPath, finalHtml, 'utf8');
 
   const htmlBytes = Buffer.byteLength(finalHtml, 'utf8');
-  console.log(`[build] dist/app.html size: ${(htmlBytes / 1024).toFixed(1)} KiB`);
+  console.log(`[build] plugins/bimo/dist/app.html size: ${(htmlBytes / 1024).toFixed(1)} KiB`);
 }
 
 main().catch((err) => {

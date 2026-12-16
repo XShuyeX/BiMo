@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="plugin-assets/assets/logo.svg" width="88" height="88" alt="BiMo Logo" />
+  <img src="plugins/bimo/assets/logo.svg" width="88" height="88" alt="BiMo Logo" />
 </p>
 
 <h1 align="center">BiMo</h1>
@@ -43,7 +43,9 @@
 
 ---
 
-## Quick Start / 快速安装
+## Install Directly from GitHub (Zero Build Required) / 从 GitHub 免编译安装
+
+Prebuilt zero-dependency runtime artifacts (`plugins/bimo/dist/server.cjs` and `plugins/bimo/dist/app.html`) are included directly in the repository, so **Node.js 20+** is the only runtime needed — no `npm install` or build step required.
 
 ### 1. Prerequisites / 前置依赖
 - **Node.js 20+**
@@ -57,44 +59,34 @@
   - **macOS / Linux**: `curl -fsSL https://antigravity.google/cli/install.sh | sh`
   - Run `agy` once to sign in via browser.
 
-### 2. Clone, Build & Install Plugin / 克隆、构建并安装
+### 2. Install in OpenAI Codex (GPT) via GitHub Marketplace
+```bash
+codex plugin marketplace add XShuyeX/BiMo
+codex plugin add bimo@bimo
+```
+
+### 3. Install in Google Antigravity via GitHub
+```bash
+git clone --depth 1 https://github.com/XShuyeX/BiMo.git /tmp/BiMo
+agy plugin install /tmp/BiMo/plugins/bimo
+```
+*(Windows PowerShell: `git clone --depth 1 https://github.com/XShuyeX/BiMo.git "$env:TEMP\BiMo"; agy plugin install "$env:TEMP\BiMo\plugins\bimo"`)*
+
+### 4. ChatGPT Desktop (Developer Mode)
+See [chatgpt-desktop/SETUP.md](chatgpt-desktop/SETUP.md) and [chatgpt-desktop/mcp-config.json](chatgpt-desktop/mcp-config.json). Both Antigravity and ChatGPT/Codex share the same local configuration and quota cache at `~/.bimo/`.
+
+---
+
+## Development from Source / 源码开发与测试
+
 ```bash
 git clone https://github.com/XShuyeX/BiMo.git
 cd BiMo
 npm install
-npm run setup
-```
-
-`npm run setup` bundles the MCP server (`dist/server.cjs`) + single-file HTML panel (`dist/app.html`), installs the Antigravity plugin to `~/.gemini/config/plugins/bimo`, and prints the exact path and `codex mcp add` command for your machine.
-
----
-
-## Host Setup / 各端接入方式
-
-### Google Antigravity
-1. Run `npm run setup` (installs directly into `~/.gemini/config/plugins/bimo`).
-2. Refresh or restart Antigravity if the Plugins list hasn't picked up the new directory yet.
-3. Open **BiMo** from the side pane `+` menu, sidebar, or ask the agent to open `BiMo`.
-4. Use the top-left **`Active` / `Off`** pill to control whether native composer messages route through BiMo.
-
-### ChatGPT Desktop & OpenAI Codex
-See [chatgpt-desktop/SETUP.md](chatgpt-desktop/SETUP.md) and [chatgpt-desktop/mcp-config.json](chatgpt-desktop/mcp-config.json):
-- **Codex CLI / Codex Desktop App** (one command):
-  ```bash
-  codex mcp add bimo -- node "<YOUR_HOME>/.gemini/config/plugins/bimo/dist/server.cjs"
-  ```
-- **ChatGPT Desktop (Developer Mode)**: Settings → Features → Developer mode → MCP Servers → add local `stdio` server pointing to `node` + `<YOUR_HOME>/.gemini/config/plugins/bimo/dist/server.cjs`.
-
-Both Antigravity and ChatGPT/Codex share the same local configuration and quota cache at `~/.bimo/`.
-
----
-
-## Development & Verification / 开发与测试
-
-```bash
 npm run typecheck   # TypeScript strict check
-npm run build       # Bundle server.cjs & single-file app.html
+npm run build       # Bundle plugins/bimo/dist/server.cjs & app.html
 npm run test        # Unit tests + real stdio MCP E2E smoke test
+npm run install:plugin
 ```
 
 ## Privacy & Local-First Design / 隐私说明
