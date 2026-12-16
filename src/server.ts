@@ -122,7 +122,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.1.0',
+      version: '1.1.1',
     },
     {
       capabilities: {
@@ -138,11 +138,15 @@ export function createBiMoServer(store: ConfigStore) {
         {
           uri: APP_URI,
           name: 'BiMo',
-          description: 'BiMo: GPT Plus & Gemini Pro 双订阅协作/对比/监督控制台、权限与额度面板',
+          description: 'BiMo: GPT Plus & Gemini Pro dual-model panel, permissions, and quotas',
           mimeType: APP_MIME,
           _meta: {
             ui: {
               prefersBorder: false,
+            },
+            'openai/ui': {
+              availableDisplayModes: ['inline', 'fullscreen'],
+              preferredDisplayMode: 'inline',
             },
             'com.google.antigravity/ui': {
               scrollable: true,
@@ -167,6 +171,10 @@ export function createBiMoServer(store: ConfigStore) {
             ui: {
               prefersBorder: false,
             },
+            'openai/ui': {
+              availableDisplayModes: ['inline', 'fullscreen'],
+              preferredDisplayMode: 'inline',
+            },
             'com.google.antigravity/ui': {
               scrollable: true,
             },
@@ -181,6 +189,7 @@ export function createBiMoServer(store: ConfigStore) {
       tools: [
         {
           name: 'open_panel',
+          title: 'BiMo',
           description:
             '打开 BiMo 控制台（配置 GPT Astra/Sol/Terra/Luna 与 Gemini Neon/Carbon/Hydrogen 的全档位、常态/Orchestrator 协作/对比/监督模式、模型权限以及两份订阅的 5 小时及周额度）。',
           inputSchema: {
@@ -189,7 +198,16 @@ export function createBiMoServer(store: ConfigStore) {
           },
           _meta: {
             ui: { resourceUri: APP_URI },
-            'openai/ui': { resourceUri: APP_URI },
+            'openai/outputTemplate': APP_URI,
+            'openai/widgetAccessible': true,
+            'openai/toolInvocation/invoking': 'Opening BiMo...',
+            'openai/toolInvocation/invoked': 'BiMo ready',
+            'openai/ui': {
+              entrypoints: [
+                { type: 'global' },
+                { type: 'thread' },
+              ],
+            },
             'com.google.antigravity/ui': {
               entrypoints: [
                 { type: 'aux_pane', title: 'BiMo' },
@@ -200,6 +218,7 @@ export function createBiMoServer(store: ConfigStore) {
         },
         {
           name: 'run_orchestration',
+          title: 'Run BiMo',
           description:
             '按照当前 BiMo 控制台配置与模型权限执行单模型或双模型 Orchestrator 调度（支持协作/对比/监督及 2→1、1→2、2→2 执行分工），仅传递精炼摘要与任务，不传输冗长历史。',
           inputSchema: {
@@ -222,7 +241,10 @@ export function createBiMoServer(store: ConfigStore) {
           },
           _meta: {
             ui: { resourceUri: APP_URI },
-            'openai/ui': { resourceUri: APP_URI },
+            'openai/outputTemplate': APP_URI,
+            'openai/widgetAccessible': true,
+            'openai/toolInvocation/invoking': 'Running BiMo...',
+            'openai/toolInvocation/invoked': 'BiMo finished',
           },
         },
         {
@@ -260,7 +282,10 @@ export function createBiMoServer(store: ConfigStore) {
           name: 'app_get_state',
           description: 'UI 面板内部拉取当前配置、双订阅额度、环境检测与最近运行记录。',
           inputSchema: { type: 'object', properties: {} },
-          _meta: { ui: { visibility: ['app'] } },
+          _meta: {
+            ui: { visibility: ['app'] },
+            'openai/widgetAccessible': true,
+          },
         },
         {
           name: 'app_save_config',
@@ -272,19 +297,28 @@ export function createBiMoServer(store: ConfigStore) {
             },
             required: ['config'],
           },
-          _meta: { ui: { visibility: ['app'] } },
+          _meta: {
+            ui: { visibility: ['app'] },
+            'openai/widgetAccessible': true,
+          },
         },
         {
           name: 'app_refresh_quotas',
           description: 'UI 面板内部强制刷新 GPT Plus 与 Gemini Pro 的 5 小时/周额度。',
           inputSchema: { type: 'object', properties: {} },
-          _meta: { ui: { visibility: ['app'] } },
+          _meta: {
+            ui: { visibility: ['app'] },
+            'openai/widgetAccessible': true,
+          },
         },
         {
           name: 'app_check_env',
           description: 'UI 面板内部重新检测本机 codex 与 agy CLI 安装状态。',
           inputSchema: { type: 'object', properties: {} },
-          _meta: { ui: { visibility: ['app'] } },
+          _meta: {
+            ui: { visibility: ['app'] },
+            'openai/widgetAccessible': true,
+          },
         },
       ],
     };

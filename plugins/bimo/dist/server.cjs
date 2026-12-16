@@ -19380,7 +19380,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "1.1.0"
+      version: "1.1.1"
     },
     {
       capabilities: {
@@ -19395,11 +19395,15 @@ function createBiMoServer(store) {
         {
           uri: APP_URI,
           name: "BiMo",
-          description: "BiMo: GPT Plus & Gemini Pro \u53CC\u8BA2\u9605\u534F\u4F5C/\u5BF9\u6BD4/\u76D1\u7763\u63A7\u5236\u53F0\u3001\u6743\u9650\u4E0E\u989D\u5EA6\u9762\u677F",
+          description: "BiMo: GPT Plus & Gemini Pro dual-model panel, permissions, and quotas",
           mimeType: APP_MIME,
           _meta: {
             ui: {
               prefersBorder: false
+            },
+            "openai/ui": {
+              availableDisplayModes: ["inline", "fullscreen"],
+              preferredDisplayMode: "inline"
             },
             "com.google.antigravity/ui": {
               scrollable: true
@@ -19423,6 +19427,10 @@ function createBiMoServer(store) {
             ui: {
               prefersBorder: false
             },
+            "openai/ui": {
+              availableDisplayModes: ["inline", "fullscreen"],
+              preferredDisplayMode: "inline"
+            },
             "com.google.antigravity/ui": {
               scrollable: true
             }
@@ -19436,6 +19444,7 @@ function createBiMoServer(store) {
       tools: [
         {
           name: "open_panel",
+          title: "BiMo",
           description: "\u6253\u5F00 BiMo \u63A7\u5236\u53F0\uFF08\u914D\u7F6E GPT Astra/Sol/Terra/Luna \u4E0E Gemini Neon/Carbon/Hydrogen \u7684\u5168\u6863\u4F4D\u3001\u5E38\u6001/Orchestrator \u534F\u4F5C/\u5BF9\u6BD4/\u76D1\u7763\u6A21\u5F0F\u3001\u6A21\u578B\u6743\u9650\u4EE5\u53CA\u4E24\u4EFD\u8BA2\u9605\u7684 5 \u5C0F\u65F6\u53CA\u5468\u989D\u5EA6\uFF09\u3002",
           inputSchema: {
             type: "object",
@@ -19443,7 +19452,16 @@ function createBiMoServer(store) {
           },
           _meta: {
             ui: { resourceUri: APP_URI },
-            "openai/ui": { resourceUri: APP_URI },
+            "openai/outputTemplate": APP_URI,
+            "openai/widgetAccessible": true,
+            "openai/toolInvocation/invoking": "Opening BiMo...",
+            "openai/toolInvocation/invoked": "BiMo ready",
+            "openai/ui": {
+              entrypoints: [
+                { type: "global" },
+                { type: "thread" }
+              ]
+            },
             "com.google.antigravity/ui": {
               entrypoints: [
                 { type: "aux_pane", title: "BiMo" },
@@ -19454,6 +19472,7 @@ function createBiMoServer(store) {
         },
         {
           name: "run_orchestration",
+          title: "Run BiMo",
           description: "\u6309\u7167\u5F53\u524D BiMo \u63A7\u5236\u53F0\u914D\u7F6E\u4E0E\u6A21\u578B\u6743\u9650\u6267\u884C\u5355\u6A21\u578B\u6216\u53CC\u6A21\u578B Orchestrator \u8C03\u5EA6\uFF08\u652F\u6301\u534F\u4F5C/\u5BF9\u6BD4/\u76D1\u7763\u53CA 2\u21921\u30011\u21922\u30012\u21922 \u6267\u884C\u5206\u5DE5\uFF09\uFF0C\u4EC5\u4F20\u9012\u7CBE\u70BC\u6458\u8981\u4E0E\u4EFB\u52A1\uFF0C\u4E0D\u4F20\u8F93\u5197\u957F\u5386\u53F2\u3002",
           inputSchema: {
             type: "object",
@@ -19475,7 +19494,10 @@ function createBiMoServer(store) {
           },
           _meta: {
             ui: { resourceUri: APP_URI },
-            "openai/ui": { resourceUri: APP_URI }
+            "openai/outputTemplate": APP_URI,
+            "openai/widgetAccessible": true,
+            "openai/toolInvocation/invoking": "Running BiMo...",
+            "openai/toolInvocation/invoked": "BiMo finished"
           }
         },
         {
@@ -19511,7 +19533,10 @@ function createBiMoServer(store) {
           name: "app_get_state",
           description: "UI \u9762\u677F\u5185\u90E8\u62C9\u53D6\u5F53\u524D\u914D\u7F6E\u3001\u53CC\u8BA2\u9605\u989D\u5EA6\u3001\u73AF\u5883\u68C0\u6D4B\u4E0E\u6700\u8FD1\u8FD0\u884C\u8BB0\u5F55\u3002",
           inputSchema: { type: "object", properties: {} },
-          _meta: { ui: { visibility: ["app"] } }
+          _meta: {
+            ui: { visibility: ["app"] },
+            "openai/widgetAccessible": true
+          }
         },
         {
           name: "app_save_config",
@@ -19523,19 +19548,28 @@ function createBiMoServer(store) {
             },
             required: ["config"]
           },
-          _meta: { ui: { visibility: ["app"] } }
+          _meta: {
+            ui: { visibility: ["app"] },
+            "openai/widgetAccessible": true
+          }
         },
         {
           name: "app_refresh_quotas",
           description: "UI \u9762\u677F\u5185\u90E8\u5F3A\u5236\u5237\u65B0 GPT Plus \u4E0E Gemini Pro \u7684 5 \u5C0F\u65F6/\u5468\u989D\u5EA6\u3002",
           inputSchema: { type: "object", properties: {} },
-          _meta: { ui: { visibility: ["app"] } }
+          _meta: {
+            ui: { visibility: ["app"] },
+            "openai/widgetAccessible": true
+          }
         },
         {
           name: "app_check_env",
           description: "UI \u9762\u677F\u5185\u90E8\u91CD\u65B0\u68C0\u6D4B\u672C\u673A codex \u4E0E agy CLI \u5B89\u88C5\u72B6\u6001\u3002",
           inputSchema: { type: "object", properties: {} },
-          _meta: { ui: { visibility: ["app"] } }
+          _meta: {
+            ui: { visibility: ["app"] },
+            "openai/widgetAccessible": true
+          }
         }
       ]
     };

@@ -328,9 +328,20 @@ async function testMcpServerEndToEnd() {
     const toolsRes = await rpc('tools/list');
     const openPanelTool = toolsRes.tools.find((t) => t.name === 'open_panel');
     assert.ok(openPanelTool, 'open_panel tool missing');
+    assert.equal(openPanelTool.title, 'BiMo');
     assert.equal(openPanelTool._meta.ui.resourceUri, 'ui://bimo/panel.html');
-    assert.equal(openPanelTool._meta['openai/ui'].resourceUri, 'ui://bimo/panel.html');
+    assert.equal(openPanelTool._meta['openai/outputTemplate'], 'ui://bimo/panel.html');
+    assert.equal(openPanelTool._meta['openai/widgetAccessible'], true);
+    assert.deepEqual(openPanelTool._meta['openai/ui'].entrypoints, [
+      { type: 'global' },
+      { type: 'thread' },
+    ]);
+    assert.equal(openPanelTool._meta['com.google.antigravity/ui'].entrypoints[0].type, 'aux_pane');
     assert.equal(openPanelTool._meta['com.google.antigravity/ui'].entrypoints[0].title, 'BiMo');
+    assert.equal(openPanelTool._meta['com.google.antigravity/ui'].entrypoints[1].type, 'global');
+
+    const appSaveTool = toolsRes.tools.find((t) => t.name === 'app_save_config');
+    assert.equal(appSaveTool._meta['openai/widgetAccessible'], true);
 
     const readRes = await rpc('resources/read', { uri: 'ui://bimo/panel.html' });
     assert.equal(readRes.contents[0].mimeType, 'text/html;profile=mcp-app');

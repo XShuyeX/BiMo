@@ -218,7 +218,30 @@ let historyOpen = false;
 let runnerOpen = false;
 let hasNativeComposer = true;
 
-const app = new App({ name: 'bimo', version: '1.1.0' });
+interface OpenAISkybridge {
+  toolOutput?: unknown;
+  theme?: 'light' | 'dark';
+  callTool?: (name: string, args: Record<string, unknown>) => Promise<unknown>;
+  subscribe?: (cb: (s: { toolOutput?: unknown; theme?: 'light' | 'dark' }) => void) => () => void;
+}
+
+function getSkybridge(): OpenAISkybridge | undefined {
+  return (window as unknown as { openai?: OpenAISkybridge }).openai;
+}
+
+let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
+
+const app = new App({ name: 'bimo', version: '1.1.1' });
+
+async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+  if (bridgeMode === 'skybridge') {
+    const sb = getSkybridge();
+    if (sb?.callTool) {
+      return sb.callTool(name, args);
+    }
+  }
+  return app.callServerTool({ name, arguments: args });
+}
 
 function esc(str: string): string {
   return str
@@ -820,6 +843,11 @@ function render(): void {
 
 async function syncHostContext(): Promise<void> {
   try {
+    if (bridgeMode === 'skybridge') {
+      hasNativeComposer = false;
+      statusMessage = 'Saved';
+      return;
+    }
     const caps = app.getHostCapabilities();
     if (!caps?.updateModelContext) {
       hasNativeComposer = false;
@@ -856,12 +884,8 @@ async function persistAndSync(): Promise<void> {
   syncing = true;
   render();
   try {
-    const res = await app.callServerTool({
-      name: 'app_save_config',
-      arguments: { config: state.config },
-    });
-    const sc = (res as { structuredContent?: { config?: OrchestratorConfig; summary?: string } })
-      ?.structuredContent;
+    const res = await callHostTool('app_save_config', { config: state.config });
+    const sc = extractStructuredContent(res);
     if (sc?.config) {
       state.config = sc.config;
     }
@@ -877,9 +901,20 @@ async function persistAndSync(): Promise<void> {
   }
 }
 
+function extractStructuredContent(raw: unknown): Partial<PanelState> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.structuredContent && typeof obj.structuredContent === 'object') {
+    return obj.structuredContent as Partial<PanelState>;
+  }
+  if (obj.config || obj.quotas || obj.latestResult) {
+    return obj as Partial<PanelState>;
+  }
+  return null;
+}
+
 function applyResultPayload(raw: unknown): void {
-  if (!raw || typeof raw !== 'object') return;
-  const sc = (raw as { structuredContent?: Partial<PanelState> }).structuredContent;
+  const sc = extractStructuredContent(raw);
   if (!sc) return;
   if (sc.config) state.config = sc.config;
   if (sc.summary) state.summary = sc.summary;
@@ -1160,7 +1195,7 @@ function bindEvents(): void {
       refreshingQuotas = true;
       render();
       try {
-        const res = await app.callServerTool({ name: 'app_refresh_quotas', arguments: {} });
+        const res = await callHostTool('app_refresh_quotas', {});
         applyResultPayload(res);
         statusMessage = 'Refreshed';
       } catch (err) {
@@ -1183,10 +1218,7 @@ function bindEvents(): void {
       statusMessage = 'Running...';
       render();
       try {
-        const res = await app.callServerTool({
-          name: 'run_orchestration',
-          arguments: { task },
-        });
+        const res = await callHostTool('run_orchestration', { task });
         historyOpen = true;
         applyResultPayload(res);
         if ((res as { isError?: boolean }).isError) {
@@ -1220,7 +1252,33 @@ async function boot(): Promise<void> {
   };
 
   bindEvents();
-  await app.connect();
+
+  const sb = getSkybridge();
+  if (sb) {
+    const connected = await Promise.race([
+      app.connect().then(() => true).catch(() => false),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2000)),
+    ]);
+    if (!connected) {
+      bridgeMode = 'skybridge';
+      hasNativeComposer = false;
+      if (sb.theme) applyDocumentTheme(sb.theme);
+      if (sb.toolOutput) applyResultPayload(sb.toolOutput);
+      sb.subscribe?.((next) => {
+        if (next.theme) applyDocumentTheme(next.theme);
+        if (next.toolOutput) applyResultPayload(next.toolOutput);
+      });
+      try {
+        const initial = await callHostTool('app_get_state', {});
+        applyResultPayload(initial);
+      } catch {
+        render();
+      }
+      return;
+    }
+  } else {
+    await app.connect();
+  }
 
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
@@ -1230,7 +1288,7 @@ async function boot(): Promise<void> {
   hasNativeComposer = Boolean(caps?.updateModelContext);
 
   try {
-    const initial = await app.callServerTool({ name: 'app_get_state', arguments: {} });
+    const initial = await callHostTool('app_get_state', {});
     applyResultPayload(initial);
     await syncHostContext();
   } catch {

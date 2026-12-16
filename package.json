@@ -1,6 +1,6 @@
 {
   "name": "bimo",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": false,
   "license": "MIT",
   "description": "BiMo: Cross-host SEP-1865 MCP App for GPT Plus & Gemini Pro dual-model orchestration, permission control, and quota tracking.",

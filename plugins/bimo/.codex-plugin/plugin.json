@@ -1,6 +1,6 @@
 {
   "name": "bimo",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "BiMo: Cross-host MCP App orchestrating ChatGPT Plus (Codex) and Gemini Pro (Antigravity) with Collaborate/Compare/Supervise modes, permission controls, and live 5h/7d quotas.",
   "author": {
     "name": "XShuyeX",
@@ -12,6 +12,7 @@
   "interface": {
     "displayName": "BiMo",
     "shortDescription": "Dual-model orchestration for ChatGPT Plus & Gemini Pro",
-    "category": "Productivity"
+    "category": "Productivity",
+    "logo": "./assets/logo.svg"
   }
 }
