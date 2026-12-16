@@ -1,0 +1,576 @@
+export type ProviderId = 'gpt' | 'gemini';
+
+export type DecisionMode = 'collaborate' | 'compare' | 'supervise';
+
+export type ExecutionStrategy = 'split' | 'compare';
+
+export type PermissionPreset = 'read-only' | 'workspace-write' | 'auto-sandbox' | 'full-access';
+
+export type GptPermissionMode =
+  | 'read-only'
+  | 'workspace-write'
+  | 'approve-for-me'
+  | 'danger-full-access';
+
+export type GeminiPermissionMode =
+  | 'plan-sandbox'
+  | 'accept-edits-sandbox'
+  | 'auto-sandbox'
+  | 'skip-permissions';
+
+export interface PermissionConfig {
+  preset: PermissionPreset;
+  customOverride: boolean;
+  gptSandbox: GptPermissionMode;
+  geminiMode: GeminiPermissionMode;
+  workingDir: string;
+}
+
+export interface ModelSpec {
+  id: string;
+  label: string;
+  provider: ProviderId;
+  roleHint: 'decision' | 'execution';
+  efforts: string[];
+  defaultEffort: string;
+}
+
+export const MODEL_CATALOG: Record<string, ModelSpec> = {
+  'gpt-6.3-astra': {
+    id: 'gpt-6.3-astra',
+    label: 'GPT-6.3 Astra',
+    provider: 'gpt',
+    roleHint: 'decision',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+    defaultEffort: 'medium',
+  },
+  'gpt-6.2-sol': {
+    id: 'gpt-6.2-sol',
+    label: 'GPT-6.2 Sol',
+    provider: 'gpt',
+    roleHint: 'decision',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    defaultEffort: 'medium',
+  },
+  'gpt-6.1-terra': {
+    id: 'gpt-6.1-terra',
+    label: 'GPT-6.1 Terra',
+    provider: 'gpt',
+    roleHint: 'execution',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    defaultEffort: 'low',
+  },
+  'gpt-6-luna': {
+    id: 'gpt-6-luna',
+    label: 'GPT-6 Luna',
+    provider: 'gpt',
+    roleHint: 'execution',
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultEffort: 'medium',
+  },
+  'Gemini 4 Neon': {
+    id: 'Gemini 4 Neon',
+    label: 'Gemini 4 Neon',
+    provider: 'gemini',
+    roleHint: 'decision',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+  },
+  'Gemini 4 Carbon': {
+    id: 'Gemini 4 Carbon',
+    label: 'Gemini 4 Carbon',
+    provider: 'gemini',
+    roleHint: 'decision',
+    efforts: ['low', 'medium', 'high'],
+    defaultEffort: 'medium',
+  },
+  'Gemini 4 Hydrogen': {
+    id: 'Gemini 4 Hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    provider: 'gemini',
+    roleHint: 'execution',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'medium',
+  },
+};
+
+export const DECISION_MODELS_BY_PROVIDER: Record<ProviderId, string[]> = {
+  gpt: ['gpt-6.3-astra', 'gpt-6.2-sol'],
+  gemini: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
+};
+
+export const EXECUTION_MODELS_BY_PROVIDER: Record<ProviderId, string[]> = {
+  gpt: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'],
+  gemini: ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen'],
+};
+
+export const NORMAL_MODELS_BY_PROVIDER: Record<ProviderId, string[]> = {
+  gpt: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'],
+  gemini: ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen'],
+};
+
+export const DEFAULT_PERMISSIONS: PermissionConfig = {
+  preset: 'read-only',
+  customOverride: false,
+  gptSandbox: 'read-only',
+  geminiMode: 'plan-sandbox',
+  workingDir: '',
+};
+
+export const PERMISSION_LABELS: Record<PermissionPreset, string> = {
+  'read-only': 'Read-only',
+  'workspace-write': 'Workspace',
+  'auto-sandbox': 'Auto',
+  'full-access': 'Full',
+};
+
+const PRESET_PROVIDER_MAP: Record<
+  PermissionPreset,
+  { gptSandbox: GptPermissionMode; geminiMode: GeminiPermissionMode }
+> = {
+  'read-only': { gptSandbox: 'read-only', geminiMode: 'plan-sandbox' },
+  'workspace-write': { gptSandbox: 'workspace-write', geminiMode: 'accept-edits-sandbox' },
+  'auto-sandbox': { gptSandbox: 'approve-for-me', geminiMode: 'auto-sandbox' },
+  'full-access': { gptSandbox: 'danger-full-access', geminiMode: 'skip-permissions' },
+};
+
+export function resolveEffectivePermissions(perms: PermissionConfig): {
+  gptSandbox: GptPermissionMode;
+  geminiMode: GeminiPermissionMode;
+  workingDir: string;
+} {
+  if (perms.customOverride) {
+    return {
+      gptSandbox: perms.gptSandbox,
+      geminiMode: perms.geminiMode,
+      workingDir: perms.workingDir.trim(),
+    };
+  }
+  const mapped = PRESET_PROVIDER_MAP[perms.preset] ?? PRESET_PROVIDER_MAP['read-only'];
+  return {
+    gptSandbox: mapped.gptSandbox,
+    geminiMode: mapped.geminiMode,
+    workingDir: perms.workingDir.trim(),
+  };
+}
+
+export interface NormalSelection {
+  provider: ProviderId;
+  model: string;
+  effort: string;
+}
+
+export interface SlotConfig {
+  enabled: boolean;
+  model: string;
+  effort: string;
+}
+
+export type DecisionOrder = ['gpt', 'gemini'] | ['gemini', 'gpt'];
+
+export interface OrchestratorConfig {
+  active: boolean;
+  orchestratorEnabled: boolean;
+  normal: NormalSelection;
+  decisionOrder: DecisionOrder;
+  decisionModels: Record<ProviderId, SlotConfig>;
+  decisionMode: DecisionMode;
+  maxRounds: number;
+  executionModels: Record<ProviderId, SlotConfig>;
+  executionStrategy: ExecutionStrategy;
+  permissions: PermissionConfig;
+  modelAliases: Record<string, string>;
+}
+
+export const DEFAULT_CONFIG: OrchestratorConfig = {
+  active: true,
+  orchestratorEnabled: false,
+  normal: {
+    provider: 'gpt',
+    model: 'gpt-6.3-astra',
+    effort: 'medium',
+  },
+  decisionOrder: ['gpt', 'gemini'],
+  decisionModels: {
+    gpt: {
+      enabled: true,
+      model: 'gpt-6.3-astra',
+      effort: 'medium',
+    },
+    gemini: {
+      enabled: true,
+      model: 'Gemini 4 Neon',
+      effort: 'high',
+    },
+  },
+  decisionMode: 'collaborate',
+  maxRounds: 2,
+  executionModels: {
+    gpt: {
+      enabled: false,
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+    },
+    gemini: {
+      enabled: true,
+      model: 'Gemini 4 Hydrogen',
+      effort: 'medium',
+    },
+  },
+  executionStrategy: 'split',
+  permissions: { ...DEFAULT_PERMISSIONS },
+  modelAliases: {},
+};
+
+export interface QuotaWindow {
+  usedPercent: number;
+  remainingPercent: number;
+  windowMins: number;
+  resetsAt: number | null;
+}
+
+export type QuotaStatus = 'ok' | 'not_installed' | 'unauthenticated' | 'error';
+
+export interface ProviderQuota {
+  provider: ProviderId;
+  status: QuotaStatus;
+  planType: string | null;
+  fiveHour: QuotaWindow | null;
+  weekly: QuotaWindow | null;
+  message?: string;
+  updatedAt: number;
+}
+
+export interface DualQuotaSnapshot {
+  gpt: ProviderQuota;
+  gemini: ProviderQuota;
+  fetchedAt: number;
+}
+
+export interface BinaryStatus {
+  installed: boolean;
+  path: string | null;
+  version: string | null;
+  installHint?: string;
+}
+
+export interface EnvStatus {
+  codex: BinaryStatus;
+  agy: BinaryStatus;
+  checkedAt: number;
+}
+
+export interface ExecutionStepTrace {
+  stage: 'normal' | 'decision' | 'execution' | 'supervise_gate';
+  provider: ProviderId;
+  model: string;
+  effort: string;
+  role: string;
+  round: number;
+  durationMs: number;
+  summary: string;
+}
+
+export interface DeliverableItem {
+  id: string;
+  title: string;
+  providerLabel: string;
+  model: string;
+  effort: string;
+  content: string;
+}
+
+export interface OrchestrationResult {
+  runId: string;
+  timestamp: number;
+  topology: string;
+  orchestratorEnabled: boolean;
+  decisionMode: DecisionMode | 'single';
+  executionStrategy: ExecutionStrategy | 'single' | 'none';
+  approved: boolean | null;
+  reviewerComment?: string;
+  deliverables: DeliverableItem[];
+  steps: ExecutionStepTrace[];
+  totalDurationMs: number;
+  usedFallback?: string;
+}
+
+export interface RunRecord {
+  runId: string;
+  timestamp: number;
+  taskPreview: string;
+  topology: string;
+  decisionMode: DecisionMode | 'single';
+  approved: boolean | null;
+  totalDurationMs: number;
+  deliverables: DeliverableItem[];
+}
+
+export function getModelSpec(modelId: string, fallbackProvider: ProviderId = 'gpt'): ModelSpec {
+  if (MODEL_CATALOG[modelId]) {
+    return MODEL_CATALOG[modelId];
+  }
+  return fallbackProvider === 'gpt'
+    ? MODEL_CATALOG['gpt-6.3-astra']
+    : MODEL_CATALOG['Gemini 4 Neon'];
+}
+
+export function normalizeEffort(modelId: string, effort: string | undefined, provider: ProviderId): string {
+  const spec = getModelSpec(modelId, provider);
+  if (effort && spec.efforts.includes(effort)) {
+    return effort;
+  }
+  return spec.defaultEffort;
+}
+
+export function normalizeSlot(
+  raw: Partial<SlotConfig> | undefined,
+  provider: ProviderId,
+  defaults: SlotConfig,
+  allowedModelIds?: string[],
+): SlotConfig {
+  const candidateModel = typeof raw?.model === 'string' ? raw.model : defaults.model;
+  const spec = MODEL_CATALOG[candidateModel];
+  const isAllowed = !allowedModelIds || allowedModelIds.includes(candidateModel);
+  const model = spec && spec.provider === provider && isAllowed ? spec.id : defaults.model;
+  const effort = normalizeEffort(model, raw?.effort ?? defaults.effort, provider);
+  const enabled = typeof raw?.enabled === 'boolean' ? raw.enabled : defaults.enabled;
+  return { enabled, model, effort };
+}
+
+const VALID_PRESETS: PermissionPreset[] = [
+  'read-only',
+  'workspace-write',
+  'auto-sandbox',
+  'full-access',
+];
+
+const VALID_GPT_PERMS: GptPermissionMode[] = [
+  'read-only',
+  'workspace-write',
+  'approve-for-me',
+  'danger-full-access',
+];
+
+const VALID_GEMINI_PERMS: GeminiPermissionMode[] = [
+  'plan-sandbox',
+  'accept-edits-sandbox',
+  'auto-sandbox',
+  'skip-permissions',
+];
+
+export function normalizePermissions(raw?: Partial<PermissionConfig> | null): PermissionConfig {
+  const preset: PermissionPreset =
+    raw?.preset && VALID_PRESETS.includes(raw.preset) ? raw.preset : DEFAULT_PERMISSIONS.preset;
+  const customOverride = Boolean(raw?.customOverride);
+  const gptSandbox: GptPermissionMode =
+    raw?.gptSandbox && VALID_GPT_PERMS.includes(raw.gptSandbox)
+      ? raw.gptSandbox
+      : PRESET_PROVIDER_MAP[preset].gptSandbox;
+  const geminiMode: GeminiPermissionMode =
+    raw?.geminiMode && VALID_GEMINI_PERMS.includes(raw.geminiMode)
+      ? raw.geminiMode
+      : PRESET_PROVIDER_MAP[preset].geminiMode;
+  const workingDir = typeof raw?.workingDir === 'string' ? raw.workingDir.trim() : '';
+
+  return {
+    preset,
+    customOverride,
+    gptSandbox,
+    geminiMode,
+    workingDir,
+  };
+}
+
+export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): OrchestratorConfig {
+  const raw = input ?? {};
+
+  const normalProvider: ProviderId = raw.normal?.provider === 'gemini' ? 'gemini' : 'gpt';
+  const rawNormalModel =
+    raw.normal?.model ?? (normalProvider === 'gpt' ? 'gpt-6.3-astra' : 'Gemini 4 Neon');
+  const normalSpec = MODEL_CATALOG[rawNormalModel];
+  const normalModel =
+    normalSpec &&
+    normalSpec.provider === normalProvider &&
+    NORMAL_MODELS_BY_PROVIDER[normalProvider].includes(normalSpec.id)
+      ? normalSpec.id
+      : normalProvider === 'gpt'
+        ? 'gpt-6.3-astra'
+        : 'Gemini 4 Neon';
+  const normalEffort = normalizeEffort(normalModel, raw.normal?.effort, normalProvider);
+
+  const decisionOrder: DecisionOrder =
+    Array.isArray(raw.decisionOrder) &&
+    raw.decisionOrder[0] === 'gemini' &&
+    raw.decisionOrder[1] === 'gpt'
+      ? ['gemini', 'gpt']
+      : ['gpt', 'gemini'];
+
+  const decisionModels: Record<ProviderId, SlotConfig> = {
+    gpt: normalizeSlot(
+      raw.decisionModels?.gpt,
+      'gpt',
+      DEFAULT_CONFIG.decisionModels.gpt,
+      DECISION_MODELS_BY_PROVIDER.gpt,
+    ),
+    gemini: normalizeSlot(
+      raw.decisionModels?.gemini,
+      'gemini',
+      DEFAULT_CONFIG.decisionModels.gemini,
+      DECISION_MODELS_BY_PROVIDER.gemini,
+    ),
+  };
+
+  const executionModels: Record<ProviderId, SlotConfig> = {
+    gpt: normalizeSlot(
+      raw.executionModels?.gpt,
+      'gpt',
+      DEFAULT_CONFIG.executionModels.gpt,
+      EXECUTION_MODELS_BY_PROVIDER.gpt,
+    ),
+    gemini: normalizeSlot(
+      raw.executionModels?.gemini,
+      'gemini',
+      DEFAULT_CONFIG.executionModels.gemini,
+      EXECUTION_MODELS_BY_PROVIDER.gemini,
+    ),
+  };
+
+  const active = typeof raw.active === 'boolean' ? raw.active : DEFAULT_CONFIG.active;
+
+  const orchestratorEnabled =
+    typeof raw.orchestratorEnabled === 'boolean'
+      ? raw.orchestratorEnabled
+      : DEFAULT_CONFIG.orchestratorEnabled;
+
+  if (orchestratorEnabled && !decisionModels.gpt.enabled && !decisionModels.gemini.enabled) {
+    decisionModels[decisionOrder[0]].enabled = true;
+  }
+
+  const decisionMode: DecisionMode =
+    raw.decisionMode === 'compare' || raw.decisionMode === 'supervise'
+      ? raw.decisionMode
+      : 'collaborate';
+
+  const rawRounds =
+    typeof raw.maxRounds === 'number' && Number.isFinite(raw.maxRounds)
+      ? Math.round(raw.maxRounds)
+      : DEFAULT_CONFIG.maxRounds;
+  const maxRounds = Math.min(3, Math.max(1, rawRounds));
+
+  const executionStrategy: ExecutionStrategy =
+    raw.executionStrategy === 'compare' ? 'compare' : 'split';
+
+  const permissions = normalizePermissions(raw.permissions);
+
+  const modelAliases: Record<string, string> = {};
+  if (raw.modelAliases && typeof raw.modelAliases === 'object') {
+    for (const [k, v] of Object.entries(raw.modelAliases)) {
+      if (typeof k === 'string' && typeof v === 'string' && v.trim().length > 0) {
+        modelAliases[k] = v.trim();
+      }
+    }
+  }
+
+  return {
+    active,
+    orchestratorEnabled,
+    normal: {
+      provider: normalProvider,
+      model: normalModel,
+      effort: normalEffort,
+    },
+    decisionOrder,
+    decisionModels,
+    decisionMode,
+    maxRounds,
+    executionModels,
+    executionStrategy,
+    permissions,
+    modelAliases,
+  };
+}
+
+export function getActiveDecisionSlots(config: OrchestratorConfig): Array<{
+  provider: ProviderId;
+  slot: SlotConfig;
+}> {
+  return config.decisionOrder
+    .map((provider) => ({ provider, slot: config.decisionModels[provider] }))
+    .filter((entry) => entry.slot.enabled);
+}
+
+export function getActiveExecutionSlots(config: OrchestratorConfig): Array<{
+  provider: ProviderId;
+  slot: SlotConfig;
+}> {
+  const order: ProviderId[] = ['gpt', 'gemini'];
+  return order
+    .map((provider) => ({ provider, slot: config.executionModels[provider] }))
+    .filter((entry) => entry.slot.enabled);
+}
+
+const MODE_LABELS: Record<DecisionMode, string> = {
+  collaborate: 'Collaborate',
+  compare: 'Compare',
+  supervise: 'Supervise',
+};
+
+export function getTopologyTag(config: OrchestratorConfig): string {
+  if (!config.active) {
+    return 'Off';
+  }
+  if (!config.orchestratorEnabled) {
+    const spec = getModelSpec(config.normal.model, config.normal.provider);
+    return `${spec.label} · ${config.normal.effort}`;
+  }
+  const dCount = getActiveDecisionSlots(config).length;
+  const eCount = getActiveExecutionSlots(config).length;
+  const modeText = dCount >= 2 ? ` · ${MODE_LABELS[config.decisionMode]}` : '';
+  return `${dCount}→${eCount}${modeText}`;
+}
+
+export function summarizePermissions(perms: PermissionConfig): string {
+  if (perms.customOverride) {
+    return `Perm: GPT=${perms.gptSandbox} / Gemini=${perms.geminiMode}${perms.workingDir ? ` (${perms.workingDir})` : ''}`;
+  }
+  return `Perm: ${PERMISSION_LABELS[perms.preset]}${perms.workingDir ? ` (${perms.workingDir})` : ''}`;
+}
+
+export function summarizeConfig(config: OrchestratorConfig): string {
+  if (!config.active) {
+    return 'BiMo: Off (native mode)';
+  }
+  const permDesc = summarizePermissions(config.permissions);
+  if (!config.orchestratorEnabled) {
+    const spec = getModelSpec(config.normal.model, config.normal.provider);
+    return `Single: ${spec.label} (${config.normal.effort}) | ${permDesc}`;
+  }
+
+  const decisions = getActiveDecisionSlots(config).map((d, idx) => {
+    const label = getModelSpec(d.slot.model, d.provider).label;
+    const roleTag =
+      config.decisionMode === 'supervise' && getActiveDecisionSlots(config).length >= 2
+        ? idx === 0
+          ? '[Review]'
+          : '[Draft]'
+        : '';
+    return `${roleTag}${label}(${d.slot.effort})`;
+  });
+
+  const executors = getActiveExecutionSlots(config).map((e) => {
+    const label = getModelSpec(e.slot.model, e.provider).label;
+    return `${label}(${e.slot.effort})`;
+  });
+
+  const modeDesc =
+    decisions.length >= 2 ? ` | ${MODE_LABELS[config.decisionMode]}(${config.maxRounds}r)` : '';
+  const execDesc =
+    executors.length === 0
+      ? ' | Exec: none'
+      : executors.length === 1
+        ? ` | Exec: ${executors[0]}`
+        : ` | Exec: ${executors.join(' + ')} (${config.executionStrategy === 'compare' ? 'Compare' : 'Split'})`;
+
+  return `[${getTopologyTag(config)}] Decision: ${decisions.join(' -> ')}${modeDesc}${execDesc} | ${permDesc}`;
+}

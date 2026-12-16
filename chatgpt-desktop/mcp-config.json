@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "bimo": {
+      "command": "node",
+      "args": [
+        "<YOUR_HOME>/.gemini/config/plugins/bimo/dist/server.cjs"
+      ]
+    }
+  }
+}

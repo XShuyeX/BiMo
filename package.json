@@ -1,0 +1,29 @@
+{
+  "name": "bimo",
+  "version": "1.1.0",
+  "private": false,
+  "license": "MIT",
+  "description": "BiMo: Cross-host SEP-1865 MCP App for GPT Plus & Gemini Pro dual-model orchestration, permission control, and quota tracking.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/XShuyeX/BiMo.git"
+  },
+  "homepage": "https://github.com/XShuyeX/BiMo#readme",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "setup": "npm run build && node scripts/install-plugin.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/test-smoke.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.11.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}
