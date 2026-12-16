@@ -67,10 +67,12 @@ codex plugin add bimo@bimo
 
 ### 3. Install in Google Antigravity via GitHub
 ```bash
-git clone --depth 1 https://github.com/XShuyeX/BiMo.git /tmp/BiMo
-agy plugin install /tmp/BiMo/plugins/bimo
+agy plugin install https://github.com/XShuyeX/BiMo/tree/main/plugins/bimo
 ```
-*(Windows PowerShell: `git clone --depth 1 https://github.com/XShuyeX/BiMo.git "$env:TEMP\BiMo"; agy plugin install "$env:TEMP\BiMo\plugins\bimo"`)*
+*(On Windows, if the Antigravity Desktop App is currently open and `agy plugin install` reports a directory `rename ... Access is denied` lock, close Antigravity first or run the zero-build shallow copy below:)*
+```powershell
+git clone --depth 1 https://github.com/XShuyeX/BiMo.git "$env:TEMP\BiMo"; node "$env:TEMP\BiMo\scripts\install-plugin.mjs"; Remove-Item -Recurse -Force "$env:TEMP\BiMo"
+```
 
 ### 4. ChatGPT Desktop (Developer Mode)
 See [chatgpt-desktop/SETUP.md](chatgpt-desktop/SETUP.md) and [chatgpt-desktop/mcp-config.json](chatgpt-desktop/mcp-config.json). Both Antigravity and ChatGPT/Codex share the same local configuration and quota cache at `~/.bimo/`.
