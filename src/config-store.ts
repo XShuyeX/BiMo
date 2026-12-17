@@ -1,3 +1,4 @@
+import { seal, unseal } from './privacy.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -148,7 +149,7 @@ export class ConfigStore {
       const parsed = JSON.parse(raw) as Partial<OrchestratorConfig>;
       return normalizeConfig(parsed);
     } catch (err) {
-      console.error('[bimo] Failed to load config.json, falling back to safe Off state:', err);
+      console.error('[bimo] Invalid configuration. Routing disabled.');
       return normalizeConfig({ ...DEFAULT_CONFIG, active: false });
     }
   }
@@ -183,23 +184,56 @@ export class ConfigStore {
     }
   }
 
+  private historyCache?: { path: string; body: string; plain: string };
+
+  private readRecords(file: string, strict = false): RunRecord[] {
+    if (!fs.existsSync(file)) return [];
+    const body = fs.readFileSync(file,'utf8');
+    const cached = this.historyCache;
+    const plain = cached?.path === file && cached.body === body ? cached.plain : unseal(body);
+    this.historyCache = {path:file,body,plain};
+    const records: RunRecord[] = [];
+    for (const line of plain.split(/\r?\n/).filter(x=>x.trim())) {
+      try {
+        const item = JSON.parse(line);
+        if (typeof item?.runId !== 'string') throw new Error();
+        records.push(item);
+      } catch {
+        if (strict) throw new Error('Unreadable history retained. No records overwritten.');
+      }
+    }
+    return records;
+  }
+  private writeRecords(file: string, records: RunRecord[]) {
+    const plain = records.map(item=>JSON.stringify(item)).join('\n')+'\n';
+    const body = seal(plain);
+    const tmp = file + '.' + crypto.randomUUID() + '.tmp';
+    fs.writeFileSync(tmp,body,{mode:0o600, flag:'wx'});
+    fs.renameSync(tmp,file);
+    this.historyCache = {path:file,body,plain};
+  }
+  public maintainHistory(scope: string | undefined, days: number, encryptExisting = false) {
+    const file = this.getHistoryPath(scope);
+    if (!fs.existsSync(file) || (!days && !encryptExisting)) return;
+    if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error('Invalid retention.');
+    withFileLock(file+'.lock',()=>{
+      if (!fs.existsSync(file)) return;
+      const all = this.readRecords(file,true);
+      const keep = all.filter(r=> !days || !Number.isFinite(r.timestamp) || r.timestamp >= Date.now()-days*86400000);
+      if (keep.length !== all.length || encryptExisting) this.writeRecords(file, keep);
+    });
+  }
+
   public appendRun(record: RunRecord, workingDir?: string): void {
     try {
       this.ensureDir();
       const targetPath = this.getHistoryPath(workingDir);
       withFileLock(`${targetPath}.lock`, () => {
-        const existing = this.loadAllRunsRaw(workingDir);
-        existing.push(record);
-        const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
-        const body =
-          trimmed.map((item) => JSON.stringify(item)).join('\n') +
-          (trimmed.length > 0 ? '\n' : '');
-        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-        fs.writeFileSync(tmpPath, body, 'utf8');
-        fs.renameSync(tmpPath, targetPath);
+        const existing = this.readRecords(targetPath,true);
+        this.writeRecords(targetPath, [...existing,record].slice(-MAX_HISTORY_RECORDS));
       });
     } catch (err) {
-      console.error('[bimo] Failed to append run history:', err);
+      throw new Error('History could not be protected or saved. No plaintext fallback.');
     }
   }
 
@@ -220,6 +254,7 @@ export class ConfigStore {
         if (fs.existsSync(targetPath)) {
           fs.unlinkSync(targetPath);
         }
+        this.historyCache = undefined;
         return !fs.existsSync(targetPath);
       });
     } catch (err) {
@@ -247,31 +282,6 @@ export class ConfigStore {
   }
 
   private loadAllRunsRaw(workingDir?: string): RunRecord[] {
-    try {
-      const targetPath = this.getHistoryPath(workingDir);
-      if (!fs.existsSync(targetPath)) {
-        return [];
-      }
-      const lines = fs
-        .readFileSync(targetPath, 'utf8')
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
-
-      const records: RunRecord[] = [];
-      for (const line of lines) {
-        try {
-          const parsed = JSON.parse(line) as RunRecord;
-          if (parsed && typeof parsed.runId === 'string') {
-            records.push(parsed);
-          }
-        } catch {
-          // Ignore malformed line
-        }
-      }
-      return records;
-    } catch {
-      return [];
-    }
+    return this.readRecords(this.getHistoryPath(workingDir));
   }
 }

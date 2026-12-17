@@ -1,3 +1,5 @@
+import { Preview } from './preview.js';
+import { resolveEffectivePermissions } from './types.js';
 import { randomUUID } from 'node:crypto';
 import { ConfigStore, resolveWorkspaceHash } from './config-store.js';
 import { getDualQuotas } from './quota.js';
@@ -7,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const defaults = {
-  calls: 16, minutes: 15, quotaFloor: 0, repeatLimit: 3, rubric: '',
+  calls: 16, minutes: 15, quotaFloor: 0, repeatLimit: 3, rubric: '', retention: 0,
 };
 export type Policy = typeof defaults;
 export function policy(raw: Partial<Policy> = {}): Policy {
@@ -18,6 +20,7 @@ export function policy(raw: Partial<Policy> = {}): Policy {
     minutes: num(raw.minutes, 1, 120, defaults.minutes),
     quotaFloor: num(raw.quotaFloor, 0, 99, 0),
     repeatLimit: num(raw.repeatLimit, 0, 10, defaults.repeatLimit),
+    retention: num(raw.retention, 0, 365, 0),
     rubric: typeof raw.rubric === 'string' ? raw.rubric.trim().slice(0, 1200) : '',
   };
 }
@@ -66,7 +69,7 @@ export class Workspace {
       if (!existing) throw new Error('Select a saved profile.');
       if (action === 'load') {
         this.store.saveConfig({ ...config, ...routing(normalizeConfig(existing.route)) });
-        this.limits = policy(existing.limits);
+        this.limits = policy({ ...existing.limits, retention: this.limits.retention });
       } else if (action === 'delete') this.profiles = this.profiles.filter(p => p !== existing);
       else throw new Error('Unknown profile action.');
     }
@@ -89,11 +92,49 @@ export class Session implements ModelRunner {
   timer: NodeJS.Timeout;
   private pendingQuota?: ReturnType<typeof getDualQuotas>;
   constructor(readonly store: ConfigStore, readonly limits: Policy, readonly inner: ModelRunner,
-    readonly scope: string, signal?: AbortSignal) {
+    readonly scope: string, signal?: AbortSignal, readonly source?: string) {
     this.timer = setTimeout(() => this.stop('Time limit reached'), limits.minutes * 60_000);
     this.timer.unref();
     if (signal?.aborted) this.stop();
     else signal?.addEventListener('abort', () => this.stop(), {once: true});
+  }
+  preview?: Preview;
+  private waiting?: Promise<void>;
+  private accept?: () => void;
+  private plan?: string;
+  private token = randomUUID();
+  panel() {
+    return { approval: this.accept ? { token:this.token, plan:this.plan, source:this.source } : undefined,
+      patch:this.preview?.view() };
+  }
+  approve(token: unknown) {
+    if (!this.running || !this.accept || token !== this.token) throw new Error('Approval expired.');
+    this.accept();
+    this.accept = undefined;
+    this.plan = undefined;
+  }
+  private async prepare(req: RunModelRequest, config: OrchestratorConfig) {
+    const p = resolveEffectivePermissions(config.permissions);
+    const writable = req.provider === 'gpt' ? p.gptSandbox !== 'read-only' : p.geminiMode !== 'plan-sandbox';
+    if (writable && !this.preview) {
+      if (!this.source || this.source.includes('|')) throw new Error('Select a single Git working directory first.');
+      this.preview = new Preview(this.source);
+      this.plan = req.prompt;
+      this.waiting = new Promise<void>((resolve,reject)=>{
+        this.accept = resolve;
+        this.controller.signal.addEventListener('abort',()=>reject(this.controller.signal.reason),{once:true});
+      });
+    }
+    if (!this.preview) return config;
+    await this.waiting;
+    this.controller.signal.throwIfAborted();
+    const workingDir = this.preview.checkout();
+    // Never request unsandboxed/full permissions for a preview run.
+    return { ...config, permissions: {
+      ...config.permissions, workingDir, customOverride:true,
+      gptSandbox: p.gptSandbox === 'read-only' ? 'read-only' as const : 'workspace-write' as const,
+      geminiMode: p.geminiMode === 'plan-sandbox' ? 'plan-sandbox' as const : 'accept-edits-sandbox' as const,
+    } };
   }
   get running() { return this.status === 'Running'; }
   stop(reason = 'Cancelled') {
@@ -101,8 +142,13 @@ export class Session implements ModelRunner {
     this.status = reason;
     clearTimeout(this.timer);
     this.controller.abort(new Error(reason));
+    this.accept = undefined;
+    this.plan = undefined;
+    try { this.preview?.cleanup(); } catch { console.error('[bimo] Temporary preview cleanup failed.'); }
   }
   finish(ok: boolean, report?: string) {
+    this.controller.signal.throwIfAborted();
+    this.preview?.capture(ok);
     clearTimeout(this.timer);
     if (this.running) this.status = ok ? 'Completed' : 'Review required';
     this.report = report;
@@ -116,6 +162,10 @@ export class Session implements ModelRunner {
     const signal = this.controller.signal;
     signal.throwIfAborted();
     if (!this.running) throw new Error('Session closed.');
+    if (this.events.length >= this.limits.calls) {
+      this.stop('Call budget reached');
+      signal.throwIfAborted();
+    }
     if (this.limits.quotaFloor) {
       this.pendingQuota ??= getDualQuotas(this.store).finally(() => { this.pendingQuota = undefined; });
       const q = (await this.pendingQuota)[req.provider];
@@ -127,6 +177,9 @@ export class Session implements ModelRunner {
         signal.throwIfAborted();
       }
     }
+    const prepared = await this.prepare(req,config);
+    if (!this.store.loadConfig().active) this.stop('BiMo switched off');
+    signal.throwIfAborted();
     // No await between checking and reserving the next slot, including parallel branches.
     if (this.events.length >= this.limits.calls) {
       this.stop('Call budget reached');
@@ -138,7 +191,7 @@ export class Session implements ModelRunner {
     try {
       const extra = this.limits.rubric && /Review|Verify/.test(event.stage)
         ? '\n\nAdditional review criteria (retain the requested JSON schema):\n' + this.limits.rubric : '';
-      const result = await this.inner.run({ ...req, prompt: req.prompt + extra, signal }, config, ceiling);
+      const result = await this.inner.run({ ...req, prompt: req.prompt + extra, signal }, prepared, prepared === config ? ceiling : prepared);
       signal.throwIfAborted();
       event.status = 'Done';
       return result;

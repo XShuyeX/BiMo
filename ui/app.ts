@@ -254,7 +254,7 @@ function getSkybridge(): OpenAISkybridge | undefined {
 
 let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
 
-const app = new App({ name: 'bimo', version: '1.3.0' });
+const app = new App({ name: 'bimo', version: '1.4.0' });
 
 async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (bridgeMode === 'skybridge') {
@@ -972,6 +972,10 @@ async function persistAndSync(): Promise<void> {
   render();
   try {
     const res = await callHostTool('app_save_config', { config: state.config });
+    if ((res as {isError?: boolean}).isError) {
+      await refreshFullStateFromUi();
+      throw new Error('Settings not saved. Check the active run.');
+    }
     const outcome = applyResultPayload(res);
     if (outcome.workspaceChanged && historyOpen) {
       const hRes = await callHostTool('app_get_history', { limit: 8 });

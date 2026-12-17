@@ -301,7 +301,7 @@ function probeMcpServer(serverCjsPath) {
         params: {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'bimo-doctor', version: '1.3.0' },
+          clientInfo: { name: 'bimo-doctor', version: '1.4.0' },
         },
       })}\n`,
     );
@@ -408,7 +408,7 @@ function probeCodexAuth(codexPath) {
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'bimo-doctor', version: '1.3.0' } },
+        params: { clientInfo: { name: 'bimo-doctor', version: '1.4.0' } },
       })}\n`,
     );
   });
@@ -598,7 +598,7 @@ async function fetchLatestRelease(explicitTag) {
   const res = await fetch(url, {
     headers: {
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'bimo-cli/1.3.0',
+      'User-Agent': 'bimo-cli/1.4.0',
     },
   });
   if (!res.ok) {
@@ -619,12 +619,12 @@ async function downloadReleaseSourceCopy(release) {
   }
 
   const downloadText = async (u) => {
-    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.3.0' } });
+    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.4.0' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return r.text();
   };
   const downloadBytes = async (u) => {
-    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.3.0' } });
+    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.4.0' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return Buffer.from(await r.arrayBuffer());
   };
@@ -634,7 +634,7 @@ async function downloadReleaseSourceCopy(release) {
   const fullZipAsset = findAsset(
     (a) =>
       typeof a.name === 'string' &&
-      (a.name === `bimo-${tagName}.zip` || /^bimo-v.*\.zip$/i.test(a.name)),
+      a.name === `bimo-${tagName}.zip` && /^v\d+\.\d+\.\d+$/.test(tagName),
   );
 
   if (fullZipAsset?.browser_download_url) {
@@ -674,35 +674,8 @@ async function downloadReleaseSourceCopy(release) {
     return { tmpDir, pluginCopy, tagName };
   }
 
-  // Fallback for releases without full zip archive
-  const pluginCopy = path.join(tmpDir, 'bimo');
-  fs.cpSync(path.join(ROOT, 'plugins', 'bimo'), pluginCopy, { recursive: true });
-  const distDir = path.join(pluginCopy, 'dist');
-  fs.mkdirSync(distDir, { recursive: true });
-
-  const serverAsset = findAsset((a) => a.name === 'server.cjs');
-  const appAsset = findAsset((a) => a.name === 'app.html');
-  if (!serverAsset?.browser_download_url || !appAsset?.browser_download_url) {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    throw new Error(`Release ${tagName} is missing server.cjs or app.html`);
-  }
-
-  fs.writeFileSync(path.join(distDir, 'server.cjs'), await downloadBytes(serverAsset.browser_download_url));
-  fs.writeFileSync(path.join(distDir, 'app.html'), await downloadBytes(appAsset.browser_download_url));
-  verifySha256Sums(distDir, sumsText);
-
-  const ver = tagName.replace(/^v/, '');
-  if (ver) {
-    for (const relManifest of ['plugin.json', path.join('.codex-plugin', 'plugin.json')]) {
-      const mPath = path.join(pluginCopy, relManifest);
-      if (fs.existsSync(mPath)) {
-        const parsed = JSON.parse(fs.readFileSync(mPath, 'utf8'));
-        parsed.version = ver;
-        fs.writeFileSync(mPath, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
-      }
-    }
-  }
-  return { tmpDir, pluginCopy, tagName };
+  fs.rmSync(tmpDir, {recursive:true, force:true});
+  throw new Error('This release has no complete verified plugin archive.');
 }
 
 function getArgValue(argv, flagName) {
@@ -719,7 +692,7 @@ async function main() {
   const flags = new Set(argv.filter((a) => a.startsWith('-')));
 
   if (cmd === 'help' || flags.has('--help') || flags.has('-h')) {
-    console.log(`BiMo Windows CLI (v1.3.0 Beta)
+    console.log(`BiMo Windows CLI (v1.4.0 Beta)
 Usage:
   bimo install   [--remove-legacy] [--skip-codex] [--skip-agy] [--skip-cli-checks]
   bimo update    [--offline] [--from-release] [--version <tag>] [--remove-legacy] [--skip-codex] [--skip-agy]
@@ -799,6 +772,7 @@ Exit codes:
         }
       }
     }
+    if (!skipCodex && meta?.codexInstalled && !findBinary('codex')) process.exit(EXIT_PARTIAL);
     process.exit(EXIT_OK);
   }
 
@@ -861,12 +835,14 @@ Exit codes:
     let sourceDir = undefined;
     let releaseTmpDir = null;
     let targetCodexRef = getArgValue(argv, '--version');
+    if (targetCodexRef && !/^v\d+\.\d+\.\d+$/.test(targetCodexRef)) throw new Error('Use a release tag such as v1.4.0.');
+    if (!targetCodexRef && cmd === 'install' && !flags.has('--local-marketplace')) targetCodexRef = 'v1.4.0';
     if (cmd === 'update' && !flags.has('--offline')) {
       try {
         const latestRel = await fetchLatestRelease(targetCodexRef || undefined);
         const localVer = readPluginVersionFromDir(getInstallDir()) || '0.0.0';
         console.log(`[update] Remote release: ${latestRel?.tag_name || 'unknown'} | Local installed: v${localVer}`);
-        if (flags.has('--from-release') || targetCodexRef) {
+        if (latestRel?.tag_name) {
           const downloaded = await downloadReleaseSourceCopy(latestRel);
           releaseTmpDir = downloaded.tmpDir;
           sourceDir = downloaded.pluginCopy;
@@ -875,7 +851,7 @@ Exit codes:
         }
       } catch (err) {
         console.log(`[warn] Release check/download skipped: ${err instanceof Error ? err.message : String(err)}`);
-        if (flags.has('--from-release') || getArgValue(argv, '--version')) {
+        if (!flags.has('--offline')) {
           process.exit(EXIT_FATAL);
         }
       }
@@ -940,12 +916,13 @@ Exit codes:
 
     if (!skipCodex && !skipCliChecks) {
       if (codexPath) {
-        const mktArgs = ['plugin', 'marketplace', 'add', 'XShuyeX/BiMo'];
-        if (targetCodexRef) {
+        const local = flags.has('--local-marketplace');
+        const mktArgs = ['plugin', 'marketplace', 'add', local ? ROOT : 'XShuyeX/BiMo'];
+        if (targetCodexRef && !local) {
           mktArgs.push('--ref', targetCodexRef);
         }
         let mktRes = runCommand(codexPath, mktArgs, 30_000);
-        if (mktRes.status !== 0 && targetCodexRef && /already/i.test(`${mktRes.stderr || ''}\n${mktRes.stdout || ''}`)) {
+        if (mktRes.status !== 0 && (targetCodexRef || local) && /already/i.test(`${mktRes.stderr || ''}\n${mktRes.stdout || ''}`)) {
           runCommand(codexPath, ['plugin', 'marketplace', 'remove', 'bimo'], 15_000);
           mktRes = runCommand(codexPath, mktArgs, 30_000);
         }

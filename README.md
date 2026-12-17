@@ -2,7 +2,7 @@
   <img src="plugins/bimo/assets/logo.svg" width="88" height="88" alt="BiMo Logo" />
 </p>
 
-<h1 align="center">BiMo (Windows Beta · v1.3.0)</h1>
+<h1 align="center">BiMo (Windows Beta · v1.4.0)</h1>
 
 <p align="center">
   <strong>Local-first SEP-1865 MCP App orchestrating ChatGPT Plus (Codex) &amp; Gemini Pro (Antigravity) on Windows using your existing CLI logins.</strong>
@@ -12,7 +12,7 @@
   <em>跨端双模型控制台（Windows Beta）：基于本机已登录的 Codex 与 Antigravity CLI 实现单模型切换、双模型协作/对比/监督、硬性权限上限控制与双订阅近实时额度监控。</em>
 </p>
 
-> **Beta Status (Windows Only)**: Verified on Windows (Node.js 20+ & GitHub Actions `windows-latest`). Includes server-enforced permission ceilings, fail-closed consensus & supervision gates, workspace-isolated opt-in history, and SHA-256 verified Windows release installation. See [SECURITY.md](SECURITY.md).
+> Windows beta. Use a compatible desktop host for interactive approvals. [Security and privacy](SECURITY.md)
 
 ---
 
@@ -27,9 +27,24 @@
 | **2-Executor Strategies** | **Split** (runs sequentially when workspace is writable to prevent concurrent file write collisions; parallel in read-only mode) or **Compare** (forces read-only mode when competing executors share a workspace). Split passes the full compact task and `context_brief`. |
 | **Server-Enforced Permissions & Routing Lock** | Presets (`Read-only`, `Workspace`, `Auto`, `Full`) and `workingDir` act as a hard server-side ceiling. `Lock routing` (`lockOrchestration`, **enabled by default**) also prevents model tool calls from changing decision mode, rounds, topology, or aliases; callers cannot enable `BiMo` when `Off`. |
 | **Near-Real-Time 5h & 7d Quotas** | Reads GPT Plus rolling 5h/weekly quotas via `codex app-server` and Gemini Pro 5h/weekly quotas via `agy usage --output-format json` (`agy >= 1.5.22`, 60-second local cache). |
-| **Opt-In History Privacy** | Run history persistence (`saveHistory`) is **off by default**. Saved history uses lock-guarded JSONL files partitioned per workspace hash (effective `workingDir`, unique/sorted host MCP workspace roots, or `cwd`), is excluded from model-visible `structuredContent`, separates `Clear` (`scope: 'current'`) from `Clear legacy` (`scope: 'legacy'`), and verifies disk removal. |
+| **Opt-In History Privacy** | Run history persistence (`saveHistory`) is **off by default**. New history uses Windows DPAPI and lock-guarded files partitioned per workspace hash (effective `workingDir`, unique/sorted host MCP workspace roots, or `cwd`), is excluded from model-visible `structuredContent`, separates `Clear` (`scope: 'current'`) from `Clear legacy` (`scope: 'legacy'`), and verifies disk removal. |
 
 ---
+
+## Run controls / 任务控制
+
+Expand **Run controls** to see active calls, duration and budget. **Stop** cancels this server's active run. The last completed run can be exported as Markdown until another run starts. Exports are plaintext. Hosts can restrict file downloads.
+
+- Defaults are 16 CLI calls and 15 minutes per task, with early stopping after three identical proposal rejections or repeated review instructions. Set repetitions to 0 to disable. Collaborate can require 2 drafts + 3 calls per review + executor calls. These are invocation counts, not billing units.
+- A nonzero quota floor stops further calls when a reported window reaches the floor or the provider reports no usable quota. Usage data may lag by 60 seconds. Additional review criteria are sent to the reviewers.
+- Save up to 12 routing presets per workspace. Loading a preset changes the shared active route and workspace limits, keeping permissions, activation, history and retention unchanged.
+- History is off by default. Windows DPAPI protects new saved records for the current Windows account. **Encrypt existing workspace history** migrates the selected workspace. Zero days keeps up to 50 records. Shortening retention removes expired records on save or subsequent access. Clear old unscoped history separately.
+
+### Review edits / 审核文件修改
+
+Select one absolute Git repository root under **Working dir**. Use a clean checkout with a commit, without symlinks or submodules. Open **Run controls** before starting a writable task. Approve the first write request to create a temporary snapshot of tracked files. This approval covers all execution and rework calls in that run. The CLI runs there with at most workspace editing permissions. Review the text diff, then choose **Apply reviewed changes** or **Discard preview**. Undo remains available in this server until the next run, provided the files and Git baseline have not changed. Failed reviews cannot be applied. Binary patches and patches over 512 KiB are unsupported.
+
+可写任务需要先在面板中批准。BiMo 将干净的 Git 工作区复制到临时目录，在副本中执行任务，审核通过后由用户决定是否应用差异。请在下一次运行前完成撤销。历史记录默认关闭，导出的 Markdown 为明文。临时副本不提供操作系统级隔离，仍需要可信任的宿主、CLI 和项目。
 
 ## Supported Models & Effort Tiers / 支持模型与档位
 
@@ -75,26 +90,20 @@ Per [Google Antigravity Terminal Sandbox documentation](https://antigravity.goog
 
 Run `node bin/bimo.mjs doctor` to inspect your exact Windows build (`compatible` / `unknown` / `unsupported` — never falsely marked live-`verified` from OS version alone).
 
-### 3. Pinned Release Installation (SHA-256 Verified)
+### 3. Windows setup / 安装
 
-Run from a cloned repository (only Node.js 20+ required):
+Run **BiMo-Setup-1.4.0.exe** from the Windows package. It checks its embedded ZIP and launches the bundled CLI. Node.js 20+ and the selected hosts must already be installed. Use `--verify` for an integrity check without installation. Use `--skip-agy` or `--skip-codex` to select just one host. Setup keeps a local marketplace under `%LOCALAPPDATA%\\BiMo\\packages`. Keep the active package directory. Check the publisher signature and checksum before running executables. Local builds may be unsigned.
+
+From a downloaded and extracted package or this checkout, keep the directory and run in PowerShell:
 
 ```powershell
-git clone https://github.com/XShuyeX/BiMo.git
-cd BiMo
-node bin/bimo.mjs install
+node bin/bimo.mjs install --local-marketplace
 ```
 
-Or run the pinned release PowerShell installer (`v1.3.0`), which downloads the `install-windows.ps1` / `bimo-v1.3.0.zip` / `dist` release assets + `SHA256SUMS.txt` into a unique GUID temporary folder and **verifies SHA-256 checksums for `install-windows.ps1`, `server.cjs`, and `app.html` before installing**:
+After the tagged release and SHA256SUMS.txt have been published, the PowerShell bootstrap can also download and verify the complete versioned ZIP:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Version v1.3.0
-```
-
-Or directly from the pinned release tag after inspecting `install-windows.ps1`:
-
-```powershell
-$ErrorActionPreference='Stop'; $s=Join-Path $env:TEMP ("bimo-"+[guid]::NewGuid().ToString("N")+".ps1"); try { irm https://github.com/XShuyeX/BiMo/releases/download/v1.3.0/install-windows.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Version v1.3.0 } finally { Remove-Item $s -Force -ErrorAction SilentlyContinue }
+powershell -NoProfile -File .\\scripts\\install-windows.ps1 -Version v1.4.0
 ```
 
 ### 4. CLI Maintenance & Exit Codes
@@ -150,6 +159,10 @@ node bin/bimo.mjs doctor
 - **No direct auth file reading**: `bimo doctor` checks `codex login status` and `codex app-server` rather than opening `~/.codex/auth.json`.
 - **Context brief limit**: `context_brief` is capped at **300 characters** on the server (`MAX_CONTEXT_BRIEF_CHARS = 300`).
 - **Privacy defaults**: Run history persistence is **disabled by default** (`saveHistory: false`), scoped per workspace hash when enabled, excluded from model-visible tool outputs, and verified deleted when cleared. Prompts are passed via `stdin` (never OS process arguments).
+
+## Windows packaging
+
+After `npm ci`, `npm run build` and `npm test`, run `powershell -NoProfile -File scripts/package-windows.ps1`. The script uses the .NET Framework 4.x compiler, creates the complete ZIP and setup executable, verifies the embedded payload and writes SHA256SUMS.txt to dist. Supply `-SigningThumbprint` for an installed code-signing certificate with a private key and optionally `-TimestampServer`. Verify the resulting Authenticode status before publishing.
 
 ## License
 

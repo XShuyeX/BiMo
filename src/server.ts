@@ -22,6 +22,7 @@ import {
   ProviderId,
   RunRecord,
   enforcePermissionCeiling,
+  isWritablePermission,
   normalizeConfig,
   normalizeEffort,
   sanitizeConfigForModel,
@@ -195,6 +196,7 @@ async function buildUiPanelState(
   const env = checkEnvironment();
   const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
   const scope = resolveHistoryScope(config, hostInfo.scopeRoot);
+  store.maintainHistory(scope, new Workspace(store,scope).limits.retention);
   const historyCount = store.getHistoryCount(scope);
   return {
     config,
@@ -226,15 +228,16 @@ export function createBiMoServer(store: ConfigStore) {
   let current: Session | undefined;
   function begin(scope: string | undefined, signal: AbortSignal) {
     if (current?.running) throw new Error('Another run is active in this server.');
+    if (current?.scope === resolveWorkspaceHash(scope) && current?.preview?.view()?.canApply) throw new Error('Apply or discard the pending patch first.');
     const workspace = new Workspace(store, scope);
-    current = new Session(store, workspace.limits, runner, resolveWorkspaceHash(scope), signal);
+    current = new Session(store, workspace.limits, runner, resolveWorkspaceHash(scope), signal, scope);
     return current;
   }
 
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.3.0',
+      version: '1.4.0',
     },
     {
       capabilities: {
@@ -304,7 +307,7 @@ export function createBiMoServer(store: ConfigStore) {
           description: 'Workspace limits, routing presets, run status, stop and report. Panel only.',
           inputSchema: { type: 'object', properties: {
             action: { type: 'string' }, id: { type: 'string' }, name: { type: 'string' },
-            limits: { type: 'object' },
+            limits: { type: 'object' }, token: {type:'string'}, digest:{type:'string'}, key:{type:'string'},
           }, required: ['action'] },
           _meta: { ui: { visibility: ['app'] }, 'openai/widgetAccessible': true },
         },
@@ -488,19 +491,30 @@ export function createBiMoServer(store: ConfigStore) {
         const key = resolveWorkspaceHash(scope);
         const active = current?.scope === key ? current : undefined;
         const workspace = new Workspace(store, scope);
+        if (action !== 'status' && args.key !== key) throw new Error('Workspace changed. Refresh first.');
         let report: string | undefined;
         if (['save', 'load', 'delete'].includes(action)) {
           if (current?.running) throw new Error('Wait for the active run to finish.');
           workspace.change(action, String(args.name ?? '').trim().slice(0,48), (args.limits ?? {}) as Partial<Policy>);
+          store.maintainHistory(scope, workspace.limits.retention);
+        } else if (action === 'encrypt') {
+          store.maintainHistory(scope, workspace.limits.retention, true);
         } else if (action !== 'status') {
           if (!active || active.id !== args.id) throw new Error('Run changed. Refresh the panel.');
           if (action === 'stop') active.stop();
+          else if (action === 'approve') active.approve(args.token);
           else if (action === 'report') report = active.report;
+          else if (action === 'discard' && !active.running) active.preview = undefined;
+          else if ((action === 'apply' || action === 'undo') && active.preview && !active.running) {
+            if (action === 'apply' && (!config.active || !isWritablePermission(config.permissions)))
+              throw new Error('Editing permission is no longer enabled.');
+            active.preview.change(action, args.digest);
+          }
           else throw new Error('Unknown action.');
         }
-        return { content: [], structuredContent: {
+        return { content: [], _meta: { ...active?.panel(), report }, structuredContent: {
           key, limits: workspace.limits, profiles: workspace.profiles.map(p => p.name),
-          estimate: estimate(store.loadConfig()), session: active?.snapshot(), report,
+          estimate: estimate(store.loadConfig()), session: active?.snapshot(),
         } };
       }
 
@@ -567,7 +581,8 @@ export function createBiMoServer(store: ConfigStore) {
         const userPrompt = typeof args.prompt === 'string' ? args.prompt : '';
         const fullPrompt = sys ? `${sys}\n\n${userPrompt}` : userPrompt;
 
-        if (config.lockOrchestration && config.orchestratorEnabled) {
+        if (config.lockOrchestration && (config.orchestratorEnabled ||
+            config.normal.provider !== provider || config.normal.model !== model || config.normal.effort !== effort)) {
           throw new Error('Routing locked. Use run_orchestration.');
         }
         const host = await resolveHostWorkspaceRoot(server);
@@ -628,9 +643,13 @@ export function createBiMoServer(store: ConfigStore) {
           runner: session,
           repeatLimit: session.limits.repeatLimit,
         });
-        session.finish(result.approved !== false, formatResultMarkdown(result));
+        const log = session.events.map((e,i) => [i+1,e.stage,e.provider,e.model,e.elapsed ?? 0].join(' | '));
+        session.finish(result.approved !== false, [
+          '# BiMo review', formatResultMarkdown(result), '## Model calls',
+          ['No. | Stage | Provider | Model | ms','--- | --- | --- | --- | ---',...log].join('\n')
+        ].join('\n\n'));
 
-        if (activeConfig.saveHistory) {
+        if (activeConfig.saveHistory && store.loadConfig().saveHistory) {
           const record: RunRecord = {
             runId: result.runId,
             timestamp: result.timestamp,
@@ -718,6 +737,7 @@ export function createBiMoServer(store: ConfigStore) {
           typeof args.limit === 'number' && Number.isFinite(args.limit)
             ? Math.min(50, Math.max(1, Math.round(args.limit)))
             : 8;
+        store.maintainHistory(scope, new Workspace(store,scope).limits.retention);
         const recentRuns = store.loadRecentRuns(limit, scope);
         return {
           content: [{ type: 'text', text: `Loaded ${recentRuns.length} run(s).` }],

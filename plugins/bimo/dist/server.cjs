@@ -216,26 +216,26 @@ var require_scope = __commonJS({
       toName(nameOrPrefix) {
         return nameOrPrefix instanceof code_1.Name ? nameOrPrefix : this.name(nameOrPrefix);
       }
-      name(prefix) {
-        return new code_1.Name(this._newName(prefix));
+      name(prefix2) {
+        return new code_1.Name(this._newName(prefix2));
       }
-      _newName(prefix) {
-        const ng = this._names[prefix] || this._nameGroup(prefix);
-        return `${prefix}${ng.index++}`;
+      _newName(prefix2) {
+        const ng = this._names[prefix2] || this._nameGroup(prefix2);
+        return `${prefix2}${ng.index++}`;
       }
-      _nameGroup(prefix) {
+      _nameGroup(prefix2) {
         var _a3, _b;
-        if (((_b = (_a3 = this._parent) === null || _a3 === void 0 ? void 0 : _a3._prefixes) === null || _b === void 0 ? void 0 : _b.has(prefix)) || this._prefixes && !this._prefixes.has(prefix)) {
-          throw new Error(`CodeGen: prefix "${prefix}" is not allowed in this scope`);
+        if (((_b = (_a3 = this._parent) === null || _a3 === void 0 ? void 0 : _a3._prefixes) === null || _b === void 0 ? void 0 : _b.has(prefix2)) || this._prefixes && !this._prefixes.has(prefix2)) {
+          throw new Error(`CodeGen: prefix "${prefix2}" is not allowed in this scope`);
         }
-        return this._names[prefix] = { prefix, index: 0 };
+        return this._names[prefix2] = { prefix: prefix2, index: 0 };
       }
     };
     exports2.Scope = Scope;
     var ValueScopeName = class extends code_1.Name {
-      constructor(prefix, nameStr) {
+      constructor(prefix2, nameStr) {
         super(nameStr);
-        this.prefix = prefix;
+        this.prefix = prefix2;
       }
       setValue(value, { property, itemIndex }) {
         this.value = value;
@@ -254,33 +254,33 @@ var require_scope = __commonJS({
       get() {
         return this._scope;
       }
-      name(prefix) {
-        return new ValueScopeName(prefix, this._newName(prefix));
+      name(prefix2) {
+        return new ValueScopeName(prefix2, this._newName(prefix2));
       }
       value(nameOrPrefix, value) {
         var _a3;
         if (value.ref === void 0)
           throw new Error("CodeGen: ref must be passed in value");
         const name = this.toName(nameOrPrefix);
-        const { prefix } = name;
+        const { prefix: prefix2 } = name;
         const valueKey = (_a3 = value.key) !== null && _a3 !== void 0 ? _a3 : value.ref;
-        let vs = this._values[prefix];
+        let vs = this._values[prefix2];
         if (vs) {
           const _name = vs.get(valueKey);
           if (_name)
             return _name;
         } else {
-          vs = this._values[prefix] = /* @__PURE__ */ new Map();
+          vs = this._values[prefix2] = /* @__PURE__ */ new Map();
         }
         vs.set(valueKey, name);
-        const s = this._scope[prefix] || (this._scope[prefix] = []);
+        const s = this._scope[prefix2] || (this._scope[prefix2] = []);
         const itemIndex = s.length;
         s[itemIndex] = value.ref;
-        name.setValue(value, { property: prefix, itemIndex });
+        name.setValue(value, { property: prefix2, itemIndex });
         return name;
       }
-      getValue(prefix, keyOrRef) {
-        const vs = this._values[prefix];
+      getValue(prefix2, keyOrRef) {
+        const vs = this._values[prefix2];
         if (!vs)
           return;
         return vs.get(keyOrRef);
@@ -301,11 +301,11 @@ var require_scope = __commonJS({
       }
       _reduceValues(values, valueCode, usedValues = {}, getCode) {
         let code = code_1.nil;
-        for (const prefix in values) {
-          const vs = values[prefix];
+        for (const prefix2 in values) {
+          const vs = values[prefix2];
           if (!vs)
             continue;
-          const nameSet = usedValues[prefix] = usedValues[prefix] || /* @__PURE__ */ new Map();
+          const nameSet = usedValues[prefix2] = usedValues[prefix2] || /* @__PURE__ */ new Map();
           vs.forEach((name) => {
             if (nameSet.has(name))
               return;
@@ -738,12 +738,12 @@ var require_codegen = __commonJS({
         return this._root.render(this.opts);
       }
       // returns unique name in the internal scope
-      name(prefix) {
-        return this._scope.name(prefix);
+      name(prefix2) {
+        return this._scope.name(prefix2);
       }
       // reserves unique name in the external scope
-      scopeName(prefix) {
-        return this._extScope.name(prefix);
+      scopeName(prefix2) {
+        return this._extScope.name(prefix2);
       }
       // reserves unique name in the external scope and assigns value to it
       scopeValue(prefixOrName, value) {
@@ -752,8 +752,8 @@ var require_codegen = __commonJS({
         vs.add(name);
         return name;
       }
-      getScopeValue(prefix, keyOrRef) {
-        return this._extScope.getValue(prefix, keyOrRef);
+      getScopeValue(prefix2, keyOrRef) {
+        return this._extScope.getValue(prefix2, keyOrRef);
       }
       // return code that assigns values in the external scope to the names that are used internally
       // (same names that were returned by gen.scopeName or gen.scopeValue)
@@ -1058,10 +1058,10 @@ var require_util = __commonJS({
     var codegen_1 = require_codegen();
     var code_1 = require_code();
     function toHash(arr) {
-      const hash = {};
+      const hash2 = {};
       for (const item of arr)
-        hash[item] = true;
-      return hash;
+        hash2[item] = true;
+      return hash2;
     }
     exports2.toHash = toHash;
     function alwaysValidSchema(it, schema) {
@@ -3187,9 +3187,9 @@ var require_utils = __commonJS({
         }
       }
       if (bestLength < 2) return hextets.join(":");
-      const head = hextets.slice(0, bestStart).join(":");
+      const head2 = hextets.slice(0, bestStart).join(":");
       const tail = hextets.slice(bestStart + bestLength).join(":");
-      return head + "::" + tail;
+      return head2 + "::" + tail;
     }
     function normalizeIPv6Address(input) {
       const compression = input.indexOf("::");
@@ -3259,8 +3259,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path5) {
-      let input = path5;
+    function removeDotSegments(path7) {
+      let input = path7;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3334,11 +3334,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path5) {
-      if (path5 === "" || path5[0] === "/") {
-        return removeDotSegments(path5);
+    function removeDotSegmentsRelative(path7) {
+      if (path7 === "" || path7[0] === "/") {
+        return removeDotSegments(path7);
       }
-      const segments = path5.split("/");
+      const segments = path7.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3701,8 +3701,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path5 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path5 && path5 !== "/" ? path5 : void 0;
+        const path7 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path7 && path7 !== "/" ? path7 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -7239,12 +7239,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs5, exportName) {
+    function addFormats(ajv, list, fs6, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs5[f]);
+        ajv.addFormat(f, fs6[f]);
     }
     module2.exports = exports2 = formatsPlugin;
     Object.defineProperty(exports2, "__esModule", { value: true });
@@ -7260,14 +7260,160 @@ __export(server_exports, {
 });
 module.exports = __toCommonJS(server_exports);
 
-// src/controls.ts
-var import_node_crypto2 = require("node:crypto");
-
-// src/config-store.ts
-var import_node_crypto = __toESM(require("node:crypto"), 1);
+// src/preview.ts
 var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
 var import_node_path = __toESM(require("node:path"), 1);
+var import_node_child_process = require("node:child_process");
+var import_node_crypto = require("node:crypto");
+function git(cwd, args, input) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR)$/i.test(key))
+      delete env[key];
+  }
+  const result = (0, import_node_child_process.spawnSync)("git", [
+    "-c",
+    "core.hooksPath=NUL",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "protocol.file.allow=always",
+    ...args
+  ], {
+    cwd,
+    windowsHide: true,
+    env,
+    input,
+    timeout: 3e4,
+    maxBuffer: 8 * 1024 * 1024
+  });
+  if (result.error || result.status !== 0)
+    throw new Error("Git preview failed at " + args[0] + ". Check Git, repository state and patch size.");
+  return result.stdout;
+}
+var status = (dir) => git(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+var head = (dir) => git(dir, ["rev-parse", "HEAD"]).toString().trim();
+var diff = (dir, base) => git(dir, [
+  "diff",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--binary",
+  "--full-index",
+  "--no-renames",
+  base,
+  "--"
+]);
+var hash = (bytes) => (0, import_node_crypto.createHash)("sha256").update(bytes).digest("hex");
+var Preview = class {
+  constructor(source) {
+    this.source = source;
+    if (!import_node_path.default.isAbsolute(source) || !import_node_fs.default.statSync(source).isDirectory() || git(source, ["rev-parse", "--show-prefix"]).toString().trim() || status(source).length)
+      throw new Error("Preview needs a clean Git root. Commit or stash local changes first.");
+    this.base = head(source);
+    if (git(source, ["ls-files", "--stage"]).toString().match(/^(120000|160000) /m))
+      throw new Error("Preview does not support symbolic links or submodules.");
+  }
+  base;
+  temp;
+  tree = "";
+  changed = [];
+  originals = /* @__PURE__ */ new Map();
+  patch;
+  applied;
+  allowed = false;
+  checkout() {
+    if (this.temp) return this.temp;
+    this.temp = import_node_fs.default.mkdtempSync(import_node_path.default.join(import_node_os.default.tmpdir(), "bimo-review-"));
+    try {
+      git(this.source, ["checkout-index", "--all", "--prefix=" + this.temp.replace(/\\/g, "/") + "/"]);
+      git(this.temp, ["init", "--quiet"]);
+      const endings = git(this.source, ["config", "--default", "false", "--get", "core.autocrlf"]).toString().trim();
+      git(this.temp, ["config", "core.autocrlf", endings]);
+      git(this.temp, ["add", "-f", "--", "."]);
+      this.tree = git(this.temp, ["write-tree"]).toString().trim();
+      if (this.tree !== git(this.source, ["rev-parse", "HEAD^{tree}"]).toString().trim() || head(this.source) !== this.base)
+        throw new Error("Git snapshot differs from the source tree.");
+      return this.temp;
+    } catch (err) {
+      this.cleanup();
+      throw err;
+    }
+  }
+  capture(allowed) {
+    if (!this.temp) return;
+    try {
+      git(this.temp, ["add", "-A", "--", "."]);
+      const patch = diff(this.temp, this.tree);
+      this.changed = git(this.temp, ["diff", "--name-only", "--no-renames", "-z", this.tree, "--"]).toString().split("\0").filter(Boolean);
+      if (!Buffer.from(patch.toString()).equals(patch)) throw new Error("Preview requires UTF-8 files.");
+      if (patch.length > 512 * 1024 || /^(?:GIT binary patch|(?:new|deleted) file mode (?:120000|160000)|(?:new|old) mode (?:120000|160000))/m.test(patch.toString()))
+        throw new Error("Preview accepts text patches up to 512 KiB without symlinks or submodules.");
+      this.patch = patch;
+      this.allowed = allowed;
+    } finally {
+      this.cleanup();
+    }
+  }
+  cleanup() {
+    if (this.temp) import_node_fs.default.rmSync(this.temp, { recursive: true, force: true, maxRetries: 2 });
+    this.temp = void 0;
+  }
+  view() {
+    if (!this.patch) return;
+    return {
+      base: this.base,
+      diff: this.patch.toString(),
+      digest: hash(this.patch),
+      canApply: this.allowed && !this.applied && !!this.patch.length,
+      canUndo: !!this.applied
+    };
+  }
+  fingerprint() {
+    const state = status(this.source);
+    const h = (0, import_node_crypto.createHash)("sha256").update(state).update(diff(this.source, this.base));
+    for (const file of this.changed) {
+      const bytes = this.read(file);
+      h.update(bytes ? hash(bytes) : "absent");
+    }
+    return h.digest("hex");
+  }
+  read(relative) {
+    const file = import_node_path.default.resolve(this.source, relative);
+    if (!file.startsWith(import_node_path.default.resolve(this.source) + import_node_path.default.sep))
+      throw new Error("Unexpected path in patch.");
+    const st = import_node_fs.default.lstatSync(file, { throwIfNoEntry: false });
+    if (!st) return;
+    if (!st.isFile() || st.size > 16 * 1024 * 1024 || import_node_fs.default.realpathSync(file) !== import_node_path.default.join(import_node_fs.default.realpathSync(this.source), relative))
+      throw new Error("Unsupported file in preview.");
+    return import_node_fs.default.readFileSync(file);
+  }
+  change(action, digest) {
+    const undo = action === "undo";
+    if (!this.allowed || !this.patch?.length || hash(this.patch) !== digest || Boolean(this.applied) !== undo || head(this.source) !== this.base || (undo ? this.fingerprint() !== this.applied : status(this.source).length > 0))
+      throw new Error("Patch or workspace changed. No files modified.");
+    const args = ["apply", "--whitespace=nowarn", ...undo ? ["--reverse"] : []];
+    git(this.source, [...args, "--check", "-"], this.patch);
+    if (!undo) {
+      for (const file of this.changed) {
+        const bytes = this.read(file);
+        if (bytes) this.originals.set(file, bytes);
+      }
+    }
+    git(this.source, [...args, "-"], this.patch);
+    if (undo) {
+      for (const [file, bytes] of this.originals) {
+        const restored = this.read(file);
+        if (restored && !bytes.equals(restored) && bytes.toString().replace(/\r\n/g, "\n") === restored.toString().replace(/\r\n/g, "\n"))
+          import_node_fs.default.writeFileSync(import_node_path.default.join(this.source, file), bytes);
+      }
+      this.originals.clear();
+    }
+    this.applied = undo ? void 0 : this.fingerprint();
+    if (undo) this.allowed = false;
+  }
+};
 
 // src/types.ts
 var MODEL_CATALOG = {
@@ -7703,17 +7849,56 @@ function summarizeConfig(config2, opts) {
   return `[${getTopologyTag(config2)}] Decision: ${decisions.join(" -> ")}${modeDesc}${execDesc} | ${permDesc}`;
 }
 
+// src/controls.ts
+var import_node_crypto3 = require("node:crypto");
+
+// src/privacy.ts
+var import_node_child_process2 = require("node:child_process");
+var import_node_path2 = __toESM(require("node:path"), 1);
+var prefix = "BIMO-DPAPI-1:";
+function crypt(operation, data) {
+  if (process.platform !== "win32") throw new Error("History encryption requires Windows.");
+  const ps = import_node_path2.default.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "Add-Type -AssemblyName System.Security",
+    "$bytes=[Convert]::FromBase64String([Console]::In.ReadToEnd())",
+    "$out=[Security.Cryptography.ProtectedData]::" + operation + "($bytes,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)",
+    "[Console]::Out.Write([Convert]::ToBase64String($out))"
+  ].join(";");
+  const result = (0, import_node_child_process2.spawnSync)(ps, ["-NoProfile", "-NonInteractive", "-Command", script], {
+    input: data.toString("base64"),
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 8e3,
+    maxBuffer: 32 * 1024 * 1024
+  });
+  if (result.status !== 0 || result.error || !result.stdout.trim())
+    throw new Error("Windows history protection failed. Original history retained.");
+  return Buffer.from(result.stdout.trim(), "base64");
+}
+function seal(text) {
+  return prefix + crypt("Protect", Buffer.from(text)).toString("base64");
+}
+function unseal(text) {
+  return text.startsWith(prefix) ? crypt("Unprotect", Buffer.from(text.slice(prefix.length), "base64")).toString("utf8") : text;
+}
+
 // src/config-store.ts
+var import_node_crypto2 = __toESM(require("node:crypto"), 1);
+var import_node_fs2 = __toESM(require("node:fs"), 1);
+var import_node_os2 = __toESM(require("node:os"), 1);
+var import_node_path3 = __toESM(require("node:path"), 1);
 var MAX_HISTORY_RECORDS = 50;
 function resolveDataDir(cliArg) {
   if (cliArg && cliArg.trim().length > 0) {
-    return import_node_path.default.resolve(cliArg.trim());
+    return import_node_path3.default.resolve(cliArg.trim());
   }
   const envDir = process.env.BIMO_DATA_DIR || process.env.DUAL_ORCHESTRATOR_DATA_DIR;
   if (envDir && envDir.trim().length > 0) {
-    return import_node_path.default.resolve(envDir.trim());
+    return import_node_path3.default.resolve(envDir.trim());
   }
-  return import_node_path.default.join(import_node_os.default.homedir(), ".bimo");
+  return import_node_path3.default.join(import_node_os2.default.homedir(), ".bimo");
 }
 function sleepSync(ms) {
   try {
@@ -7726,13 +7911,13 @@ function sleepSync(ms) {
   }
 }
 function withFileLock(lockPath, fn) {
-  const dir = import_node_path.default.dirname(lockPath);
-  import_node_fs.default.mkdirSync(dir, { recursive: true });
+  const dir = import_node_path3.default.dirname(lockPath);
+  import_node_fs2.default.mkdirSync(dir, { recursive: true });
   const staleMs = 1e4;
   let fd = null;
   for (let attempt = 0; attempt < 150; attempt++) {
     try {
-      fd = import_node_fs.default.openSync(lockPath, "wx");
+      fd = import_node_fs2.default.openSync(lockPath, "wx");
       break;
     } catch (err) {
       const code = err?.code;
@@ -7740,9 +7925,9 @@ function withFileLock(lockPath, fn) {
         throw err;
       }
       try {
-        const stat = import_node_fs.default.statSync(lockPath);
+        const stat = import_node_fs2.default.statSync(lockPath);
         if (Date.now() - stat.mtimeMs > staleMs) {
-          import_node_fs.default.unlinkSync(lockPath);
+          import_node_fs2.default.unlinkSync(lockPath);
           continue;
         }
       } catch {
@@ -7751,32 +7936,32 @@ function withFileLock(lockPath, fn) {
     }
   }
   if (fd === null) {
-    throw new Error(`Timed out acquiring lock: ${import_node_path.default.basename(lockPath)}`);
+    throw new Error(`Timed out acquiring lock: ${import_node_path3.default.basename(lockPath)}`);
   }
   try {
     return fn();
   } finally {
     try {
-      import_node_fs.default.closeSync(fd);
+      import_node_fs2.default.closeSync(fd);
     } catch {
     }
     try {
-      import_node_fs.default.unlinkSync(lockPath);
+      import_node_fs2.default.unlinkSync(lockPath);
     } catch {
     }
   }
 }
 function atomicWriteJson(filePath, payload) {
-  const dir = import_node_path.default.dirname(filePath);
-  import_node_fs.default.mkdirSync(dir, { recursive: true });
+  const dir = import_node_path3.default.dirname(filePath);
+  import_node_fs2.default.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  import_node_fs.default.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
-  import_node_fs.default.renameSync(tmpPath, filePath);
+  import_node_fs2.default.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+  import_node_fs2.default.renameSync(tmpPath, filePath);
 }
 function resolveWorkspaceHash(workingDir) {
-  const base = workingDir && workingDir.trim().length > 0 ? import_node_path.default.resolve(workingDir.trim()) : process.cwd();
+  const base = workingDir && workingDir.trim().length > 0 ? import_node_path3.default.resolve(workingDir.trim()) : process.cwd();
   const normalized = process.platform === "win32" ? base.toLowerCase() : base;
-  return import_node_crypto.default.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+  return import_node_crypto2.default.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
 }
 var ConfigStore = class {
   dataDir;
@@ -7786,24 +7971,24 @@ var ConfigStore = class {
   legacyHistoryPath;
   constructor(dataDir) {
     this.dataDir = resolveDataDir(dataDir);
-    this.configPath = import_node_path.default.join(this.dataDir, "config.json");
-    this.quotaCachePath = import_node_path.default.join(this.dataDir, "quota-cache.json");
+    this.configPath = import_node_path3.default.join(this.dataDir, "config.json");
+    this.quotaCachePath = import_node_path3.default.join(this.dataDir, "quota-cache.json");
     this.historyPath = this.getHistoryPath();
-    this.legacyHistoryPath = import_node_path.default.join(this.dataDir, "history.jsonl");
+    this.legacyHistoryPath = import_node_path3.default.join(this.dataDir, "history.jsonl");
   }
   getHistoryPath(workingDir) {
-    return import_node_path.default.join(this.dataDir, `history-${resolveWorkspaceHash(workingDir)}.jsonl`);
+    return import_node_path3.default.join(this.dataDir, `history-${resolveWorkspaceHash(workingDir)}.jsonl`);
   }
   ensureDir() {
-    import_node_fs.default.mkdirSync(this.dataDir, { recursive: true });
+    import_node_fs2.default.mkdirSync(this.dataDir, { recursive: true });
   }
   loadConfig() {
     try {
-      if (!import_node_fs.default.existsSync(this.configPath)) {
-        const legacyPath = import_node_path.default.join(import_node_os.default.homedir(), ".dual-orchestrator", "config.json");
-        if (this.dataDir === import_node_path.default.join(import_node_os.default.homedir(), ".bimo") && import_node_fs.default.existsSync(legacyPath)) {
+      if (!import_node_fs2.default.existsSync(this.configPath)) {
+        const legacyPath = import_node_path3.default.join(import_node_os2.default.homedir(), ".dual-orchestrator", "config.json");
+        if (this.dataDir === import_node_path3.default.join(import_node_os2.default.homedir(), ".bimo") && import_node_fs2.default.existsSync(legacyPath)) {
           try {
-            const legacyRaw = import_node_fs.default.readFileSync(legacyPath, "utf8");
+            const legacyRaw = import_node_fs2.default.readFileSync(legacyPath, "utf8");
             const migrated = normalizeConfig(JSON.parse(legacyRaw));
             this.saveConfig(migrated);
             return migrated;
@@ -7814,11 +7999,11 @@ var ConfigStore = class {
         this.saveConfig(normalized);
         return normalized;
       }
-      const raw = import_node_fs.default.readFileSync(this.configPath, "utf8");
+      const raw = import_node_fs2.default.readFileSync(this.configPath, "utf8");
       const parsed = JSON.parse(raw);
       return normalizeConfig(parsed);
     } catch (err) {
-      console.error("[bimo] Failed to load config.json, falling back to safe Off state:", err);
+      console.error("[bimo] Invalid configuration. Routing disabled.");
       return normalizeConfig({ ...DEFAULT_CONFIG, active: false });
     }
   }
@@ -7829,10 +8014,10 @@ var ConfigStore = class {
   }
   loadQuotaCache() {
     try {
-      if (!import_node_fs.default.existsSync(this.quotaCachePath)) {
+      if (!import_node_fs2.default.existsSync(this.quotaCachePath)) {
         return null;
       }
-      const raw = import_node_fs.default.readFileSync(this.quotaCachePath, "utf8");
+      const raw = import_node_fs2.default.readFileSync(this.quotaCachePath, "utf8");
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.fetchedAt === "number" && parsed.gpt && parsed.gemini) {
         return parsed;
@@ -7849,21 +8034,54 @@ var ConfigStore = class {
       console.error("[bimo] Failed to save quota cache:", err);
     }
   }
+  historyCache;
+  readRecords(file, strict = false) {
+    if (!import_node_fs2.default.existsSync(file)) return [];
+    const body = import_node_fs2.default.readFileSync(file, "utf8");
+    const cached2 = this.historyCache;
+    const plain = cached2?.path === file && cached2.body === body ? cached2.plain : unseal(body);
+    this.historyCache = { path: file, body, plain };
+    const records = [];
+    for (const line of plain.split(/\r?\n/).filter((x) => x.trim())) {
+      try {
+        const item = JSON.parse(line);
+        if (typeof item?.runId !== "string") throw new Error();
+        records.push(item);
+      } catch {
+        if (strict) throw new Error("Unreadable history retained. No records overwritten.");
+      }
+    }
+    return records;
+  }
+  writeRecords(file, records) {
+    const plain = records.map((item) => JSON.stringify(item)).join("\n") + "\n";
+    const body = seal(plain);
+    const tmp = file + "." + import_node_crypto2.default.randomUUID() + ".tmp";
+    import_node_fs2.default.writeFileSync(tmp, body, { mode: 384, flag: "wx" });
+    import_node_fs2.default.renameSync(tmp, file);
+    this.historyCache = { path: file, body, plain };
+  }
+  maintainHistory(scope, days, encryptExisting = false) {
+    const file = this.getHistoryPath(scope);
+    if (!import_node_fs2.default.existsSync(file) || !days && !encryptExisting) return;
+    if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error("Invalid retention.");
+    withFileLock(file + ".lock", () => {
+      if (!import_node_fs2.default.existsSync(file)) return;
+      const all = this.readRecords(file, true);
+      const keep = all.filter((r) => !days || !Number.isFinite(r.timestamp) || r.timestamp >= Date.now() - days * 864e5);
+      if (keep.length !== all.length || encryptExisting) this.writeRecords(file, keep);
+    });
+  }
   appendRun(record2, workingDir) {
     try {
       this.ensureDir();
       const targetPath = this.getHistoryPath(workingDir);
       withFileLock(`${targetPath}.lock`, () => {
-        const existing = this.loadAllRunsRaw(workingDir);
-        existing.push(record2);
-        const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
-        const body = trimmed.map((item) => JSON.stringify(item)).join("\n") + (trimmed.length > 0 ? "\n" : "");
-        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-        import_node_fs.default.writeFileSync(tmpPath, body, "utf8");
-        import_node_fs.default.renameSync(tmpPath, targetPath);
+        const existing = this.readRecords(targetPath, true);
+        this.writeRecords(targetPath, [...existing, record2].slice(-MAX_HISTORY_RECORDS));
       });
     } catch (err) {
-      console.error("[bimo] Failed to append run history:", err);
+      throw new Error("History could not be protected or saved. No plaintext fallback.");
     }
   }
   loadRecentRuns(limit = 10, workingDir) {
@@ -7878,10 +8096,11 @@ var ConfigStore = class {
     try {
       const targetPath = this.getHistoryPath(workingDir);
       return withFileLock(`${targetPath}.lock`, () => {
-        if (import_node_fs.default.existsSync(targetPath)) {
-          import_node_fs.default.unlinkSync(targetPath);
+        if (import_node_fs2.default.existsSync(targetPath)) {
+          import_node_fs2.default.unlinkSync(targetPath);
         }
-        return !import_node_fs.default.existsSync(targetPath);
+        this.historyCache = void 0;
+        return !import_node_fs2.default.existsSync(targetPath);
       });
     } catch (err) {
       console.error("[bimo] Failed to clear run history:", err);
@@ -7889,15 +8108,15 @@ var ConfigStore = class {
     }
   }
   hasLegacyHistory() {
-    return import_node_fs.default.existsSync(this.legacyHistoryPath);
+    return import_node_fs2.default.existsSync(this.legacyHistoryPath);
   }
   clearLegacyHistory() {
     try {
       return withFileLock(`${this.legacyHistoryPath}.lock`, () => {
-        if (import_node_fs.default.existsSync(this.legacyHistoryPath)) {
-          import_node_fs.default.unlinkSync(this.legacyHistoryPath);
+        if (import_node_fs2.default.existsSync(this.legacyHistoryPath)) {
+          import_node_fs2.default.unlinkSync(this.legacyHistoryPath);
         }
-        return !import_node_fs.default.existsSync(this.legacyHistoryPath);
+        return !import_node_fs2.default.existsSync(this.legacyHistoryPath);
       });
     } catch (err) {
       console.error("[bimo] Failed to clear legacy run history:", err);
@@ -7905,34 +8124,15 @@ var ConfigStore = class {
     }
   }
   loadAllRunsRaw(workingDir) {
-    try {
-      const targetPath = this.getHistoryPath(workingDir);
-      if (!import_node_fs.default.existsSync(targetPath)) {
-        return [];
-      }
-      const lines = import_node_fs.default.readFileSync(targetPath, "utf8").split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
-      const records = [];
-      for (const line of lines) {
-        try {
-          const parsed = JSON.parse(line);
-          if (parsed && typeof parsed.runId === "string") {
-            records.push(parsed);
-          }
-        } catch {
-        }
-      }
-      return records;
-    } catch {
-      return [];
-    }
+    return this.readRecords(this.getHistoryPath(workingDir));
   }
 };
 
 // src/runners.ts
-var import_node_child_process = require("node:child_process");
-var import_node_fs2 = __toESM(require("node:fs"), 1);
-var import_node_os2 = __toESM(require("node:os"), 1);
-var import_node_path2 = __toESM(require("node:path"), 1);
+var import_node_child_process3 = require("node:child_process");
+var import_node_fs3 = __toESM(require("node:fs"), 1);
+var import_node_os3 = __toESM(require("node:os"), 1);
+var import_node_path4 = __toESM(require("node:path"), 1);
 var RunnerError = class extends Error {
   code;
   provider;
@@ -7952,7 +8152,7 @@ function quoteWinCmdArg(arg) {
 function spawnBinary(binaryPath, args, options) {
   options?.signal?.throwIfAborted();
   const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
-  const child = isWinCmd ? (0, import_node_child_process.spawn)(
+  const child = isWinCmd ? (0, import_node_child_process3.spawn)(
     process.env.ComSpec || "cmd.exe",
     ["/d", "/s", "/c", `"${[quoteWinCmdArg(binaryPath), ...args.map(quoteWinCmdArg)].join(" ")}"`],
     {
@@ -7961,7 +8161,7 @@ function spawnBinary(binaryPath, args, options) {
       windowsHide: true,
       windowsVerbatimArguments: true
     }
-  ) : (0, import_node_child_process.spawn)(binaryPath, args, {
+  ) : (0, import_node_child_process3.spawn)(binaryPath, args, {
     cwd: options?.cwd || process.cwd(),
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
@@ -7978,8 +8178,8 @@ function spawnBinary(binaryPath, args, options) {
         settled = true;
         clearTimeout(timer);
         if (process.platform === "win32" && child.pid) {
-          (0, import_node_child_process.spawnSync)(
-            import_node_path2.default.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"),
+          (0, import_node_child_process3.spawnSync)(
+            import_node_path4.default.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"),
             ["/pid", String(child.pid), "/t", "/f"],
             { windowsHide: true, timeout: 2500, stdio: "ignore" }
           );
@@ -8025,7 +8225,7 @@ function resolveBinary(name) {
   const candidates = [];
   try {
     const cmd = process.platform === "win32" ? "where.exe" : "which";
-    const raw = (0, import_node_child_process.execFileSync)(cmd, [name], {
+    const raw = (0, import_node_child_process3.execFileSync)(cmd, [name], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 3e3,
@@ -8045,28 +8245,28 @@ function resolveBinary(name) {
   } catch {
   }
   if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA || import_node_path2.default.join(import_node_os2.default.homedir(), "AppData", "Local");
-    const appData = process.env.APPDATA || import_node_path2.default.join(import_node_os2.default.homedir(), "AppData", "Roaming");
-    const userProfile = import_node_os2.default.homedir();
+    const localAppData = process.env.LOCALAPPDATA || import_node_path4.default.join(import_node_os3.default.homedir(), "AppData", "Local");
+    const appData = process.env.APPDATA || import_node_path4.default.join(import_node_os3.default.homedir(), "AppData", "Roaming");
+    const userProfile = import_node_os3.default.homedir();
     if (name === "codex") {
       candidates.push(
-        import_node_path2.default.join(appData, "npm", "codex.exe"),
-        import_node_path2.default.join(appData, "npm", "codex.cmd")
+        import_node_path4.default.join(appData, "npm", "codex.exe"),
+        import_node_path4.default.join(appData, "npm", "codex.cmd")
       );
     } else if (name === "agy") {
       candidates.push(
-        import_node_path2.default.join(localAppData, "agy", "bin", "agy.exe"),
-        import_node_path2.default.join(localAppData, "Programs", "antigravity-cli", "agy.exe"),
-        import_node_path2.default.join(localAppData, "Google", "AntigravityCLI", "agy.exe"),
-        import_node_path2.default.join(localAppData, "Microsoft", "WinGet", "Links", "agy.exe"),
-        import_node_path2.default.join(userProfile, ".local", "bin", "agy.exe"),
-        import_node_path2.default.join(userProfile, ".antigravity", "bin", "agy.exe")
+        import_node_path4.default.join(localAppData, "agy", "bin", "agy.exe"),
+        import_node_path4.default.join(localAppData, "Programs", "antigravity-cli", "agy.exe"),
+        import_node_path4.default.join(localAppData, "Google", "AntigravityCLI", "agy.exe"),
+        import_node_path4.default.join(localAppData, "Microsoft", "WinGet", "Links", "agy.exe"),
+        import_node_path4.default.join(userProfile, ".local", "bin", "agy.exe"),
+        import_node_path4.default.join(userProfile, ".antigravity", "bin", "agy.exe")
       );
     }
   }
   const existing = candidates.filter((p) => {
     try {
-      return import_node_fs2.default.existsSync(p);
+      return import_node_fs3.default.existsSync(p);
     } catch {
       return false;
     }
@@ -8078,11 +8278,11 @@ function resolveBinary(name) {
 function readBinaryVersion(binaryPath) {
   try {
     const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
-    const res = isWinCmd ? (0, import_node_child_process.spawnSync)(
+    const res = isWinCmd ? (0, import_node_child_process3.spawnSync)(
       process.env.ComSpec || "cmd.exe",
       ["/d", "/s", "/c", `"${quoteWinCmdArg(binaryPath)} --version"`],
       { encoding: "utf8", timeout: 5e3, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: true }
-    ) : (0, import_node_child_process.spawnSync)(binaryPath, ["--version"], {
+    ) : (0, import_node_child_process3.spawnSync)(binaryPath, ["--version"], {
       encoding: "utf8",
       timeout: 5e3,
       stdio: ["ignore", "pipe", "pipe"],
@@ -8208,7 +8408,7 @@ var CliModelRunner = class {
       permissions: enforcePermissionCeiling(config2.permissions, ceilingConfig.permissions)
     } : config2;
     const dir = clampedConfig.permissions.workingDir;
-    if (dir && (!import_node_path2.default.isAbsolute(dir) || !import_node_fs2.default.statSync(dir, { throwIfNoEntry: false })?.isDirectory())) {
+    if (dir && (!import_node_path4.default.isAbsolute(dir) || !import_node_fs3.default.statSync(dir, { throwIfNoEntry: false })?.isDirectory())) {
       throw new Error("Choose an existing absolute working directory.");
     }
     if (req.provider === "gpt") {
@@ -8226,8 +8426,8 @@ var CliModelRunner = class {
       );
     }
     const resolvedModel = resolveConfiguredModel(req.model, config2);
-    const tmpOutFile = import_node_path2.default.join(
-      import_node_os2.default.tmpdir(),
+    const tmpOutFile = import_node_path4.default.join(
+      import_node_os3.default.tmpdir(),
       `bimo-codex-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`
     );
     const safePerms = enforcePermissionCeiling(config2.permissions, config2.permissions);
@@ -8237,7 +8437,7 @@ var CliModelRunner = class {
     const started = Date.now();
     try {
       const { resultPromise } = spawnBinary(codexPath, args, {
-        cwd: eff.workingDir && import_node_fs2.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
+        cwd: eff.workingDir && import_node_fs3.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
         signal: req.signal,
         stdinText: req.prompt,
         timeoutMs: req.timeoutMs ?? 18e4
@@ -8245,8 +8445,8 @@ var CliModelRunner = class {
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;
       let outputText = "";
-      if (import_node_fs2.default.existsSync(tmpOutFile)) {
-        outputText = import_node_fs2.default.readFileSync(tmpOutFile, "utf8").trim();
+      if (import_node_fs3.default.existsSync(tmpOutFile)) {
+        outputText = import_node_fs3.default.readFileSync(tmpOutFile, "utf8").trim();
       }
       if (!outputText) {
         outputText = stdout.trim();
@@ -8274,8 +8474,8 @@ var CliModelRunner = class {
       throw new RunnerError(code, "gpt", `Codex execution error (${resolvedModel}): ${msg}`);
     } finally {
       try {
-        if (import_node_fs2.default.existsSync(tmpOutFile)) {
-          import_node_fs2.default.unlinkSync(tmpOutFile);
+        if (import_node_fs3.default.existsSync(tmpOutFile)) {
+          import_node_fs3.default.unlinkSync(tmpOutFile);
         }
       } catch {
       }
@@ -8299,7 +8499,7 @@ var CliModelRunner = class {
     const started = Date.now();
     try {
       const { resultPromise } = spawnBinary(agyPath, args, {
-        cwd: eff.workingDir && import_node_fs2.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
+        cwd: eff.workingDir && import_node_fs3.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
         signal: req.signal,
         stdinText: req.prompt,
         timeoutMs: req.timeoutMs ?? 18e4
@@ -8805,14 +9005,15 @@ async function getDualQuotas(store, forceRefresh = false) {
 }
 
 // src/controls.ts
-var import_node_fs3 = __toESM(require("node:fs"), 1);
-var import_node_path3 = __toESM(require("node:path"), 1);
+var import_node_fs4 = __toESM(require("node:fs"), 1);
+var import_node_path5 = __toESM(require("node:path"), 1);
 var defaults = {
   calls: 16,
   minutes: 15,
   quotaFloor: 0,
   repeatLimit: 3,
-  rubric: ""
+  rubric: "",
+  retention: 0
 };
 function policy(raw = {}) {
   const num = (v, min, max, fallback) => typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.floor(v))) : fallback;
@@ -8821,6 +9022,7 @@ function policy(raw = {}) {
     minutes: num(raw.minutes, 1, 120, defaults.minutes),
     quotaFloor: num(raw.quotaFloor, 0, 99, 0),
     repeatLimit: num(raw.repeatLimit, 0, 10, defaults.repeatLimit),
+    retention: num(raw.retention, 0, 365, 0),
     rubric: typeof raw.rubric === "string" ? raw.rubric.trim().slice(0, 1200) : ""
   };
 }
@@ -8858,9 +9060,9 @@ function routing(c) {
 var Workspace = class {
   constructor(store, scope) {
     this.store = store;
-    this.file = import_node_path3.default.join(store.dataDir, "controls-" + resolveWorkspaceHash(scope) + ".json");
-    if (import_node_fs3.default.existsSync(this.file)) {
-      const data = JSON.parse(import_node_fs3.default.readFileSync(this.file, "utf8"));
+    this.file = import_node_path5.default.join(store.dataDir, "controls-" + resolveWorkspaceHash(scope) + ".json");
+    if (import_node_fs4.default.existsSync(this.file)) {
+      const data = JSON.parse(import_node_fs4.default.readFileSync(this.file, "utf8"));
       this.limits = policy(data.limits);
       this.profiles = data.profiles;
     }
@@ -8882,34 +9084,76 @@ var Workspace = class {
       if (!existing) throw new Error("Select a saved profile.");
       if (action === "load") {
         this.store.saveConfig({ ...config2, ...routing(normalizeConfig(existing.route)) });
-        this.limits = policy(existing.limits);
+        this.limits = policy({ ...existing.limits, retention: this.limits.retention });
       } else if (action === "delete") this.profiles = this.profiles.filter((p) => p !== existing);
       else throw new Error("Unknown profile action.");
     }
     this.store.ensureDir();
-    const tmp = this.file + "." + (0, import_node_crypto2.randomUUID)() + ".tmp";
-    import_node_fs3.default.writeFileSync(tmp, JSON.stringify({ limits: this.limits, profiles: this.profiles }), { mode: 384 });
-    import_node_fs3.default.renameSync(tmp, this.file);
+    const tmp = this.file + "." + (0, import_node_crypto3.randomUUID)() + ".tmp";
+    import_node_fs4.default.writeFileSync(tmp, JSON.stringify({ limits: this.limits, profiles: this.profiles }), { mode: 384 });
+    import_node_fs4.default.renameSync(tmp, this.file);
   }
 };
 var Session = class {
-  constructor(store, limits, inner, scope, signal) {
+  constructor(store, limits, inner, scope, signal, source) {
     this.store = store;
     this.limits = limits;
     this.inner = inner;
     this.scope = scope;
+    this.source = source;
     this.timer = setTimeout(() => this.stop("Time limit reached"), limits.minutes * 6e4);
     this.timer.unref();
     if (signal?.aborted) this.stop();
     else signal?.addEventListener("abort", () => this.stop(), { once: true });
   }
-  id = (0, import_node_crypto2.randomUUID)();
+  id = (0, import_node_crypto3.randomUUID)();
   started = Date.now();
   status = "Running";
   events = [];
   controller = new AbortController();
   timer;
   pendingQuota;
+  preview;
+  waiting;
+  accept;
+  plan;
+  token = (0, import_node_crypto3.randomUUID)();
+  panel() {
+    return {
+      approval: this.accept ? { token: this.token, plan: this.plan, source: this.source } : void 0,
+      patch: this.preview?.view()
+    };
+  }
+  approve(token) {
+    if (!this.running || !this.accept || token !== this.token) throw new Error("Approval expired.");
+    this.accept();
+    this.accept = void 0;
+    this.plan = void 0;
+  }
+  async prepare(req, config2) {
+    const p = resolveEffectivePermissions(config2.permissions);
+    const writable = req.provider === "gpt" ? p.gptSandbox !== "read-only" : p.geminiMode !== "plan-sandbox";
+    if (writable && !this.preview) {
+      if (!this.source || this.source.includes("|")) throw new Error("Select a single Git working directory first.");
+      this.preview = new Preview(this.source);
+      this.plan = req.prompt;
+      this.waiting = new Promise((resolve, reject) => {
+        this.accept = resolve;
+        this.controller.signal.addEventListener("abort", () => reject(this.controller.signal.reason), { once: true });
+      });
+    }
+    if (!this.preview) return config2;
+    await this.waiting;
+    this.controller.signal.throwIfAborted();
+    const workingDir = this.preview.checkout();
+    return { ...config2, permissions: {
+      ...config2.permissions,
+      workingDir,
+      customOverride: true,
+      gptSandbox: p.gptSandbox === "read-only" ? "read-only" : "workspace-write",
+      geminiMode: p.geminiMode === "plan-sandbox" ? "plan-sandbox" : "accept-edits-sandbox"
+    } };
+  }
   get running() {
     return this.status === "Running";
   }
@@ -8918,8 +9162,17 @@ var Session = class {
     this.status = reason;
     clearTimeout(this.timer);
     this.controller.abort(new Error(reason));
+    this.accept = void 0;
+    this.plan = void 0;
+    try {
+      this.preview?.cleanup();
+    } catch {
+      console.error("[bimo] Temporary preview cleanup failed.");
+    }
   }
   finish(ok, report) {
+    this.controller.signal.throwIfAborted();
+    this.preview?.capture(ok);
     clearTimeout(this.timer);
     if (this.running) this.status = ok ? "Completed" : "Review required";
     this.report = report;
@@ -8940,6 +9193,10 @@ var Session = class {
     const signal = this.controller.signal;
     signal.throwIfAborted();
     if (!this.running) throw new Error("Session closed.");
+    if (this.events.length >= this.limits.calls) {
+      this.stop("Call budget reached");
+      signal.throwIfAborted();
+    }
     if (this.limits.quotaFloor) {
       this.pendingQuota ??= getDualQuotas(this.store).finally(() => {
         this.pendingQuota = void 0;
@@ -8952,6 +9209,9 @@ var Session = class {
         signal.throwIfAborted();
       }
     }
+    const prepared = await this.prepare(req, config2);
+    if (!this.store.loadConfig().active) this.stop("BiMo switched off");
+    signal.throwIfAborted();
     if (this.events.length >= this.limits.calls) {
       this.stop("Call budget reached");
       signal.throwIfAborted();
@@ -8966,7 +9226,7 @@ var Session = class {
     this.events.push(event);
     try {
       const extra = this.limits.rubric && /Review|Verify/.test(event.stage) ? "\n\nAdditional review criteria (retain the requested JSON schema):\n" + this.limits.rubric : "";
-      const result = await this.inner.run({ ...req, prompt: req.prompt + extra, signal }, config2, ceiling);
+      const result = await this.inner.run({ ...req, prompt: req.prompt + extra, signal }, prepared, prepared === config2 ? ceiling : prepared);
       signal.throwIfAborted();
       event.status = "Done";
       return result;
@@ -8981,8 +9241,8 @@ var Session = class {
 };
 
 // src/server.ts
-var import_node_fs4 = __toESM(require("node:fs"), 1);
-var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_fs5 = __toESM(require("node:fs"), 1);
+var import_node_path6 = __toESM(require("node:path"), 1);
 var import_node_url = require("node:url");
 
 // node_modules/zod/v4/core/util.js
@@ -9222,10 +9482,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path5) {
-  if (!path5)
+function getElementAtPath(obj, path7) {
+  if (!path7)
     return obj;
-  return path5.reduce((acc, key) => acc?.[key], obj);
+  return path7.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -9565,11 +9825,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path5, issues) {
+function prefixIssues(path7, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path5);
+    iss.path.unshift(path7);
     return iss;
   });
 }
@@ -10027,16 +10287,16 @@ function flattenError(error2, mapper = (issue2) => issue2.message) {
 }
 function formatError(error2, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error3, path5 = []) => {
+  const processError = (error3, path7 = []) => {
     for (const issue2 of error3.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path5, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
       } else {
-        const fullpath = [...path5, ...issue2.path];
+        const fullpath = [...path7, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -11023,11 +11283,11 @@ function isValidCIDRv6(value) {
   const parts = value.split("/");
   if (parts.length !== 2)
     return false;
-  const [address, prefix] = parts;
-  if (!prefix)
+  const [address, prefix2] = parts;
+  if (!prefix2)
     return false;
-  const prefixNum = Number(prefix);
-  if (`${prefixNum}` !== prefix)
+  const prefixNum = Number(prefix2);
+  if (`${prefixNum}` !== prefix2)
     return false;
   if (prefixNum < 0 || prefixNum > 128)
     return false;
@@ -13182,12 +13442,12 @@ function _includes(includes, params) {
   });
 }
 // @__NO_SIDE_EFFECTS__
-function _startsWith(prefix, params) {
+function _startsWith(prefix2, params) {
   return new $ZodCheckStartsWith({
     check: "string_format",
     format: "starts_with",
     ...normalizeParams(params),
-    prefix
+    prefix: prefix2
   });
 }
 // @__NO_SIDE_EFFECTS__
@@ -16970,8 +17230,8 @@ var UrlElicitationRequiredError = class extends McpError {
 };
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/interfaces.js
-function isTerminal(status) {
-  return status === "completed" || status === "failed" || status === "cancelled";
+function isTerminal(status2) {
+  return status2 === "completed" || status2 === "failed" || status2 === "cancelled";
 }
 
 // node_modules/zod-to-json-schema/dist/esm/Options.js
@@ -17914,8 +18174,8 @@ var Protocol = class {
         }
         return task;
       },
-      storeTaskResult: async (taskId, status, result) => {
-        await taskStore.storeTaskResult(taskId, status, result, sessionId);
+      storeTaskResult: async (taskId, status2, result) => {
+        await taskStore.storeTaskResult(taskId, status2, result, sessionId);
         const task = await taskStore.getTask(taskId, sessionId);
         if (task) {
           const notification = TaskStatusNotificationSchema.parse({
@@ -17931,15 +18191,15 @@ var Protocol = class {
       getTaskResult: (taskId) => {
         return taskStore.getTaskResult(taskId, sessionId);
       },
-      updateTaskStatus: async (taskId, status, statusMessage) => {
+      updateTaskStatus: async (taskId, status2, statusMessage) => {
         const task = await taskStore.getTask(taskId, sessionId);
         if (!task) {
           throw new McpError(ErrorCode.InvalidParams, `Task "${taskId}" not found - it may have been cleaned up`);
         }
         if (isTerminal(task.status)) {
-          throw new McpError(ErrorCode.InvalidParams, `Cannot update task "${taskId}" from terminal status "${task.status}" to "${status}". Terminal states (completed, failed, cancelled) cannot transition to other states.`);
+          throw new McpError(ErrorCode.InvalidParams, `Cannot update task "${taskId}" from terminal status "${task.status}" to "${status2}". Terminal states (completed, failed, cancelled) cannot transition to other states.`);
         }
-        await taskStore.updateTaskStatus(taskId, status, statusMessage, sessionId);
+        await taskStore.updateTaskStatus(taskId, status2, statusMessage, sessionId);
         const updatedTask = await taskStore.getTask(taskId, sessionId);
         if (updatedTask) {
           const notification = TaskStatusNotificationSchema.parse({
@@ -18773,7 +19033,7 @@ var StdioServerTransport = class {
 };
 
 // src/orchestrator.ts
-var import_node_crypto3 = __toESM(require("node:crypto"), 1);
+var import_node_crypto4 = __toESM(require("node:crypto"), 1);
 function makeRunId() {
   return `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -18833,7 +19093,7 @@ function computeProposalId(card) {
     geminiSubtasks: card.geminiSubtasks,
     finalAnswer: card.finalAnswer?.trim() ?? ""
   });
-  return `prop_${import_node_crypto3.default.createHash("sha256").update(canonical).digest("hex").slice(0, 10)}`;
+  return `prop_${import_node_crypto4.default.createHash("sha256").update(canonical).digest("hex").slice(0, 10)}`;
 }
 function hasSubstantiveProposal(card) {
   return card.plan.some((step) => step.trim().length > 0) || Boolean(card.finalAnswer && card.finalAnswer.trim().length > 0);
@@ -18991,7 +19251,7 @@ function formatPlanText(card) {
 function buildReworkExcerpt(previousOutput, fixes, maxLen = 4e3) {
   const text = previousOutput.trim();
   if (text.length <= maxLen) return text;
-  const head = text.slice(0, 1800);
+  const head2 = text.slice(0, 1800);
   const tail = text.slice(-1400);
   const tokens = fixes.join(" ").split(/[^a-zA-Z0-9_\u4e00-\u9fff]+/).map((t) => t.trim()).filter((t) => t.length >= 2).slice(0, 12);
   const middleLines = [];
@@ -19005,7 +19265,7 @@ function buildReworkExcerpt(previousOutput, fixes, maxLen = 4e3) {
     }
   }
   return [
-    head,
+    head2,
     middleLines.length > 0 ? `
 ... [matched issue context] ...
 ${middleLines.join("\n")}
@@ -20095,13 +20355,13 @@ function loadAppHtml() {
   const override = process.env.BIMO_APP_HTML || process.env.DUAL_ORCHESTRATOR_APP_HTML;
   const candidates = [
     override,
-    import_node_path4.default.join(__dirname, "app.html"),
-    import_node_path4.default.resolve(__dirname, "../dist/app.html")
+    import_node_path6.default.join(__dirname, "app.html"),
+    import_node_path6.default.resolve(__dirname, "../dist/app.html")
   ].filter((p) => Boolean(p && p.trim().length > 0));
   for (const candidate of candidates) {
     try {
-      if (import_node_fs4.default.existsSync(candidate)) {
-        return import_node_fs4.default.readFileSync(candidate, "utf8");
+      if (import_node_fs5.default.existsSync(candidate)) {
+        return import_node_fs5.default.readFileSync(candidate, "utf8");
       }
     } catch {
     }
@@ -20173,18 +20433,18 @@ async function resolveHostWorkspaceRoot(server) {
     for (const root of roots) {
       if (typeof root?.uri === "string" && root.uri.startsWith("file://")) {
         try {
-          localPaths.push(import_node_path4.default.resolve((0, import_node_url.fileURLToPath)(root.uri)));
+          localPaths.push(import_node_path6.default.resolve((0, import_node_url.fileURLToPath)(root.uri)));
         } catch {
         }
       }
     }
     if (localPaths.length === 0) return { scopeRoot: void 0, rootCount: 0 };
     if (localPaths.length === 1) return { scopeRoot: localPaths[0], rootCount: 1 };
-    const cwdNorm = import_node_path4.default.resolve(process.cwd());
+    const cwdNorm = import_node_path6.default.resolve(process.cwd());
     const cmp = (p) => process.platform === "win32" ? p.toLowerCase() : p;
     const cwdCmp = cmp(cwdNorm);
     const matched = localPaths.find(
-      (p) => cwdCmp === cmp(p) || cwdCmp.startsWith(cmp(p) + import_node_path4.default.sep)
+      (p) => cwdCmp === cmp(p) || cwdCmp.startsWith(cmp(p) + import_node_path6.default.sep)
     );
     if (matched) {
       return { scopeRoot: matched, rootCount: localPaths.length };
@@ -20209,6 +20469,7 @@ async function buildUiPanelState(store, forceQuotas = false, hostInfo = { rootCo
   const env = checkEnvironment();
   const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
   const scope = resolveHistoryScope(config2, hostInfo.scopeRoot);
+  store.maintainHistory(scope, new Workspace(store, scope).limits.retention);
   const historyCount = store.getHistoryCount(scope);
   return {
     config: config2,
@@ -20238,14 +20499,15 @@ function createBiMoServer(store) {
   let current;
   function begin(scope, signal) {
     if (current?.running) throw new Error("Another run is active in this server.");
+    if (current?.scope === resolveWorkspaceHash(scope) && current?.preview?.view()?.canApply) throw new Error("Apply or discard the pending patch first.");
     const workspace = new Workspace(store, scope);
-    current = new Session(store, workspace.limits, runner, resolveWorkspaceHash(scope), signal);
+    current = new Session(store, workspace.limits, runner, resolveWorkspaceHash(scope), signal, scope);
     return current;
   }
   const server = new Server(
     {
       name: "bimo",
-      version: "1.3.0"
+      version: "1.4.0"
     },
     {
       capabilities: {
@@ -20314,7 +20576,10 @@ function createBiMoServer(store) {
             action: { type: "string" },
             id: { type: "string" },
             name: { type: "string" },
-            limits: { type: "object" }
+            limits: { type: "object" },
+            token: { type: "string" },
+            digest: { type: "string" },
+            key: { type: "string" }
           }, required: ["action"] },
           _meta: { ui: { visibility: ["app"] }, "openai/widgetAccessible": true }
         },
@@ -20491,23 +20756,32 @@ function createBiMoServer(store) {
         const key = resolveWorkspaceHash(scope);
         const active = current?.scope === key ? current : void 0;
         const workspace = new Workspace(store, scope);
+        if (action !== "status" && args.key !== key) throw new Error("Workspace changed. Refresh first.");
         let report;
         if (["save", "load", "delete"].includes(action)) {
           if (current?.running) throw new Error("Wait for the active run to finish.");
           workspace.change(action, String(args.name ?? "").trim().slice(0, 48), args.limits ?? {});
+          store.maintainHistory(scope, workspace.limits.retention);
+        } else if (action === "encrypt") {
+          store.maintainHistory(scope, workspace.limits.retention, true);
         } else if (action !== "status") {
           if (!active || active.id !== args.id) throw new Error("Run changed. Refresh the panel.");
           if (action === "stop") active.stop();
+          else if (action === "approve") active.approve(args.token);
           else if (action === "report") report = active.report;
-          else throw new Error("Unknown action.");
+          else if (action === "discard" && !active.running) active.preview = void 0;
+          else if ((action === "apply" || action === "undo") && active.preview && !active.running) {
+            if (action === "apply" && (!config2.active || !isWritablePermission(config2.permissions)))
+              throw new Error("Editing permission is no longer enabled.");
+            active.preview.change(action, args.digest);
+          } else throw new Error("Unknown action.");
         }
-        return { content: [], structuredContent: {
+        return { content: [], _meta: { ...active?.panel(), report }, structuredContent: {
           key,
           limits: workspace.limits,
           profiles: workspace.profiles.map((p) => p.name),
           estimate: estimate(store.loadConfig()),
-          session: active?.snapshot(),
-          report
+          session: active?.snapshot()
         } };
       }
       if (name === "open_panel") {
@@ -20572,7 +20846,7 @@ CLI: codex=${env.codex.installed ? "ok" : "missing"}, agy=${env.agy.installed ? 
         const fullPrompt = sys ? `${sys}
 
 ${userPrompt}` : userPrompt;
-        if (config2.lockOrchestration && config2.orchestratorEnabled) {
+        if (config2.lockOrchestration && (config2.orchestratorEnabled || config2.normal.provider !== provider || config2.normal.model !== model || config2.normal.effort !== effort)) {
           throw new Error("Routing locked. Use run_orchestration.");
         }
         const host = await resolveHostWorkspaceRoot(server);
@@ -20624,8 +20898,14 @@ ${userPrompt}` : userPrompt;
           runner: session,
           repeatLimit: session.limits.repeatLimit
         });
-        session.finish(result.approved !== false, formatResultMarkdown(result));
-        if (activeConfig.saveHistory) {
+        const log = session.events.map((e, i) => [i + 1, e.stage, e.provider, e.model, e.elapsed ?? 0].join(" | "));
+        session.finish(result.approved !== false, [
+          "# BiMo review",
+          formatResultMarkdown(result),
+          "## Model calls",
+          ["No. | Stage | Provider | Model | ms", "--- | --- | --- | --- | ---", ...log].join("\n")
+        ].join("\n\n"));
+        if (activeConfig.saveHistory && store.loadConfig().saveHistory) {
           const record2 = {
             runId: result.runId,
             timestamp: result.timestamp,
@@ -20701,6 +20981,7 @@ ${userPrompt}` : userPrompt;
         const cfg = store.loadConfig();
         const scope = resolveHistoryScope(cfg, hostInfo.scopeRoot);
         const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.min(50, Math.max(1, Math.round(args.limit))) : 8;
+        store.maintainHistory(scope, new Workspace(store, scope).limits.retention);
         const recentRuns = store.loadRecentRuns(limit, scope);
         return {
           content: [{ type: "text", text: `Loaded ${recentRuns.length} run(s).` }],

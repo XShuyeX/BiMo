@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -891,10 +892,67 @@ async function testSessions() {
       return new Promise((_,fail) => r.signal.addEventListener('abort',()=>fail(r.signal.reason)));
     }}, 'first');
     const pending = cancelled.run(req,c);
+    await new Promise(resolve => setImmediate(resolve));
     cancelled.stop();
     await assert.rejects(pending, /Cancelled/);
     assert.equal(cancelled.events[0].status, 'Stopped');
     console.log('[PASS] Profiles, estimates, call budget, reviewer rubric and cancellation');
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+}
+
+async function testPreview() {
+  const { Session, policy } = lib.default ?? lib;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo # preview '));
+  try {
+    const source = path.join(dir,'test project');
+    fs.mkdirSync(source);
+    const git = (...args)=>execFileSync('git',args,{cwd:source,windowsHide:true,stdio:'pipe'});
+    git('init','-q');
+    const file = path.join(source,'demo.txt');
+    fs.writeFileSync(file,'before\n');
+    git('add','demo.txt');
+    git('-c','user.name=Test','-c','user.email=test@example.invalid','-c','commit.gpgsign=false',
+      '-c','core.hooksPath=NUL','commit','-qm','snapshot');
+    const store = new ConfigStore(path.join(dir,'data'));
+    const record = {runId:'fixture', taskPreview:'private-test-note', timestamp:Date.now()-86400000*10};
+    store.appendRun(record,source);
+    const raw = fs.readFileSync(store.getHistoryPath(source),'utf8');
+    assert.ok(raw.startsWith('BIMO-DPAPI-1:') && !raw.includes(record.taskPreview));
+    assert.equal(new ConfigStore(store.dataDir).loadRecentRuns(1,source)[0].runId,record.runId);
+    store.maintainHistory(source,7);
+    assert.equal(store.getHistoryCount(source),0);
+    const cfg = normalizeConfig({permissions:{preset:'workspace-write',workingDir:source}});
+    let calls = 0;
+    const mock = { async run(_, conf) {
+      calls++;
+      const copy = conf.permissions.workingDir;
+      assert.notEqual(copy,source);
+      fs.writeFileSync(path.join(copy,'demo.txt'),'after\n');
+      fs.writeFileSync(path.join(copy,'new.txt'),'new\n');
+      return {text:'OK',durationMs:1,resolvedModel:'fake'};
+    }};
+    const session = new Session(store,policy(),mock,'demo',undefined,source);
+    const wait = session.run({provider:'gpt',prompt:'change demo',model:'mock'},cfg);
+    assert.equal(calls,0);
+    assert.throws(()=>session.approve('wrong token'),/expired/);
+    session.approve(session.panel().approval.token);
+    await wait;
+    session.finish(true);
+    const patch = session.panel().patch;
+    assert.ok(patch.canApply && patch.diff.includes('+after'));
+    assert.equal(fs.readFileSync(file,'utf8'),'before\n');
+    assert.throws(()=>session.preview.change('apply','wrong digest'),/changed/);
+    session.preview.change('apply',patch.digest);
+    assert.match(fs.readFileSync(file,'utf8'),/^after/);
+    const added = path.join(source,'new.txt');
+    const bytes = fs.readFileSync(added);
+    fs.writeFileSync(added,'user edit');
+    assert.throws(()=>session.preview.change('undo',patch.digest),/changed/);
+    fs.writeFileSync(added,bytes);
+    session.preview.change('undo',patch.digest);
+    assert.equal(fs.existsSync(added),false);
+    assert.equal(git('status','--porcelain').toString(),'',git('status','--porcelain').toString() + git('diff').toString());
+    console.log('[PASS] Windows DPAPI, expiry, approval, Git preview, guarded apply and undo');
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 }
 
@@ -1036,6 +1094,18 @@ async function testMcpServerEndToEnd() {
     assert.equal(typeof histGetRes.structuredContent.workspaceScopeHash, 'string');
     assert.equal(histGetRes.structuredContent.hasLegacyHistory, true);
 
+    const invalidClear = await rpc('tools/call', { name:'app_clear_history', arguments:{scope:'typo'} });
+    assert.equal(invalidClear.isError,true);
+    const oldClear = await rpc('tools/call', { name:'app_clear_history', arguments:{includeLegacy:true} });
+    assert.equal(oldClear.structuredContent.scope,'legacy');
+    assert.equal(oldClear.structuredContent.clearedCurrent,false);
+    const control = (action,args={}) => rpc('tools/call',{ name:'app_controls',arguments:{action,...args} });
+    const info = (await control('status')).structuredContent;
+    assert.equal(info.limits.calls,16);
+    assert.equal((await control('save',{key:'stale',limits:{calls:3}})).isError,true);
+    const profile = await control('save',{key:info.key,name:'Demo',limits:{calls:9}});
+    assert.equal(profile.structuredContent.limits.calls,9);
+    assert.deepEqual(profile.structuredContent.profiles,['Demo']);
     const legacyClearRes = await rpc('tools/call', { name: 'app_clear_history', arguments: { scope: 'legacy' } });
     assert.equal(legacyClearRes.structuredContent.scope, 'legacy');
     assert.equal(legacyClearRes.structuredContent.legacyCleared, true);
@@ -1077,4 +1147,5 @@ await testCatalogAndPermissions();
 await testOrchestratorModes();
 await testSecurityAndPrivacyHardening();
 await testSessions();
+await testPreview();
 await testMcpServerEndToEnd();

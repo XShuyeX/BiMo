@@ -2,7 +2,7 @@ name: Windows CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/bimo-1.4.0']
   pull_request:
     branches: [main]
 
@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        node-version: [20.x, 22.x]
+        node-version: [20.x, 22.x, 24.x]
 
     steps:
       - name: Checkout repository
@@ -37,6 +37,10 @@ jobs:
 
       - name: Probe MCP server via CLI doctor
         run: node bin/bimo.mjs doctor --ci
+
+      - name: Build and verify Windows setup
+        shell: powershell
+        run: ./scripts/package-windows.ps1
 
       - name: Check built UI language parity (100% English UI)
         shell: pwsh
