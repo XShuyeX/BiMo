@@ -121,11 +121,11 @@ export function spawnBinary(
       child.once('close', () => options?.signal?.removeEventListener('abort', abort));
       child.stdin?.on('error', () => terminate('CLI closed input early'));
 
-      child.stdout?.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
+      child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+        stdout += chunk;
       });
-      child.stderr?.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
+      child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr += chunk;
       });
 
       child.on('error', (err) => {
@@ -443,7 +443,6 @@ export function buildCodexExecArgs(
 export function buildAgyExecArgs(
   resolvedModel: string,
   effort: string,
-  promptArg: string,
   config: OrchestratorConfig,
 ): string[] {
   const eff = resolveEffectivePermissions(config.permissions);
@@ -460,8 +459,8 @@ export function buildAgyExecArgs(
 
   const dirArgs = eff.workingDir ? ['--add-dir', eff.workingDir] : [];
   return [
-    '-p',
-    promptArg,
+    '--input-format',
+    'stream-json',
     '--disable-slash-commands',
     '--model',
     resolvedModel,
@@ -470,7 +469,7 @@ export function buildAgyExecArgs(
     ...permArgs,
     ...dirArgs,
     '--output-format',
-    'json',
+    'stream-json',
   ];
 }
 
@@ -592,24 +591,23 @@ export class CliModelRunner implements ModelRunner {
     const safeConfig: OrchestratorConfig = { ...config, permissions: safePerms };
     const eff = resolveEffectivePermissions(safePerms);
     // Always pass prompt via stdin so prompts never appear in process argv diagnostics.
-    const promptArg = 'Follow the prompt provided on stdin strictly and concisely.';
-    const args = buildAgyExecArgs(resolvedModel, req.effort, promptArg, safeConfig);
+    const args = buildAgyExecArgs(resolvedModel, req.effort, safeConfig);
 
     const started = Date.now();
     try {
       const { resultPromise } = spawnBinary(agyPath, args, {
         cwd: eff.workingDir && fs.existsSync(eff.workingDir) ? eff.workingDir : undefined,
         signal: req.signal,
-        stdinText: req.prompt,
+        stdinText: encodeAgyTurn(req.prompt),
         timeoutMs: req.timeoutMs ?? 180_000,
       });
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;
 
-      const agyResult = parseAgyJsonResult(stdout);
+      const agyResult = parseAgyStream(stdout);
       if (exitCode !== 0 || agyResult.isError || !agyResult.text) {
         const errDetail = sanitizePathText(
-          agyResult.errorDetail || stderr.trim() || stdout.trim() || `exit code ${exitCode}`,
+          agyResult.errorDetail || 'No successful result from Antigravity',
         );
         const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
         throw new RunnerError(
@@ -631,6 +629,29 @@ export class CliModelRunner implements ModelRunner {
       throw new RunnerError(code, 'gemini', `Antigravity CLI error (${resolvedModel}): ${msg}`);
     }
   }
+}
+
+export function encodeAgyTurn(content: string): string {
+  return JSON.stringify({ event: 'user', message: { content } }) + '\n';
+}
+
+// One user event per process. Do not expose tool traces or echoed prompts as answers.
+export function parseAgyStream(stdout: string): AgyParsedResult {
+  const invalid: AgyParsedResult = { text: '', isError: true, format: 'json',
+    errorDetail: 'Expected one valid Antigravity result event. Check agy stream-json support.' };
+  let turn: AgyParsedResult | undefined;
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line);
+      if (event?.event === 'error') return invalid;
+      if (event?.event !== 'result') continue;
+      if (turn || typeof event.result?.status !== 'string') return invalid;
+      turn = parseAgyJsonResult(JSON.stringify(event.result));
+      if (!turn.isError && typeof event.result.response !== 'string') return invalid;
+    } catch { return invalid; }
+  }
+  return turn ?? invalid;
 }
 
 export interface AgyParsedResult {

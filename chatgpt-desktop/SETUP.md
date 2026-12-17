@@ -1,53 +1,68 @@
-# BiMo — OpenAI Codex & ChatGPT Desktop Setup Guide (Windows Beta)
+# BiMo 1.4.0 · Windows 安装与升级
 
-**BiMo** runs as a **SEP-1865 MCP App** over local `stdio`. **Google Antigravity** and **OpenAI Codex CLI / Codex Desktop App** share the exact same local MCP server binary and configuration under `%USERPROFILE%\.bimo\`.
+[发布页 / Release](https://github.com/XShuyeX/BiMo/releases/tag/v1.4.0) · [README](../README.md) · [安全说明](../SECURITY.md)
 
----
+## 准备环境 / Requirements
 
-## Method A: OpenAI Codex CLI / Codex Desktop App (Recommended — Two-Step Installation)
+- 安装 [Node.js](https://nodejs.org/) 20 或更高版本。需要审核文件修改时，另装 [Git for Windows](https://git-scm.com/download/win)。
+- GPT 用户在 PowerShell 运行 `npm.cmd install -g @openai/codex` 和 `codex.cmd login`。使用订阅时选择 ChatGPT 登录。API 密钥可能按量计费。
+- Gemini 用户安装 [Antigravity CLI](https://antigravity.google/docs/cli/) 并运行 `agy` 登录。额度查询要求 1.5.22+，模型调用还需要 [stream-json 输入和输出](https://antigravity.google/docs/cli/headless/)。本版使用 1.5.32 实测。
+- 双模型任务需要两端 CLI 和相应的模型访问权限。单宿主安装只控制插件注册位置。使用 Google 终端沙箱前请核对 [Windows 系统和补丁要求](https://antigravity.google/docs/sandbox/)。
 
-Codex supports local `stdio` MCP servers natively through its plugin marketplace. Run these two commands in PowerShell:
+## 选择一个安装方式 / Choose one method
 
-```powershell
-codex plugin marketplace add XShuyeX/BiMo
-codex plugin add bimo@bimo
-```
-
-Verify installation and check live authentication status:
+从 [Release](https://github.com/XShuyeX/BiMo/releases/tag/v1.4.0) 下载所选文件及 [SHA256SUMS.txt](https://github.com/XShuyeX/BiMo/releases/download/v1.4.0/SHA256SUMS.txt)。在下载目录打开 PowerShell，替换下面的文件名即可验证其他附件。
 
 ```powershell
-codex plugin list
-codex login status
+$file = 'BiMo-Setup-1.4.0.exe'
+$hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+if (-not ((Get-Content .\SHA256SUMS.txt) -contains "$hash *$file")) { throw 'SHA-256 mismatch' }
 ```
 
-> **Billing note**: Use **Sign in with ChatGPT** (`codex login`) if you intend to use your ChatGPT Plus/Pro subscription rather than a pay-as-you-go OpenAI API key. Run `node bin/bimo.mjs doctor` from the BiMo repo to verify auth mode.
+本版 EXE 未做 Authenticode 签名。校验值用于核对文件完整性，无法独立验证发布者身份。请确认下载来源。升级前保存工作并退出宿主，避免插件文件被占用。
 
----
+### A · Windows EXE
 
-## Method B: ChatGPT Desktop App (Important Limitation)
+双击 [BiMo-Setup-1.4.0.exe](https://github.com/XShuyeX/BiMo/releases/download/v1.4.0/BiMo-Setup-1.4.0.exe)。仅验证内嵌包可运行 `.\BiMo-Setup-1.4.0.exe --verify`。仅注册 Codex 加 `--skip-agy`，仅注册 Antigravity 加 `--skip-codex`。本地插件市场保存在 `%LOCALAPPDATA%\BiMo\packages`，请保留当前版本目录。
 
-Standard ChatGPT custom MCP connectors in ChatGPT Desktop use **remote HTTPS MCP endpoints**, whereas BiMo's plugin server executes local `codex` and `agy` CLI processes over local **`stdio`**:
-- Local `stdio` MCP servers are **not supported directly** as custom connectors in standard ChatGPT Desktop builds.
-- If you want the interactive BiMo control panel with your ChatGPT Plus subscription on Windows, use **Codex Desktop / Codex CLI (Method A)** or **Google Antigravity**.
+### B · ZIP
 
-If you deploy your own authenticated local-to-HTTPS MCP bridge, point it to the standalone bundle built by:
+下载 [bimo-v1.4.0.zip](https://github.com/XShuyeX/BiMo/releases/download/v1.4.0/bimo-v1.4.0.zip)，解压至固定目录。在包含 `bin` 和 `plugins` 的目录中运行：
 
 ```powershell
-node scripts/install-plugin.mjs
+node bin/bimo.mjs install --local-marketplace
 ```
 
-Which installs `plugins/bimo/dist/server.cjs` under `%USERPROFILE%\.gemini\config\plugins\bimo\dist\server.cjs`.
+无需编译。CLI 安装同样支持 `--skip-agy` 或 `--skip-codex`。保留该目录以便 Codex 解析本地市场。
 
----
+### C · PowerShell 在线安装
 
-## Prerequisites Check (Windows)
+下载并核对 [install-windows.ps1](https://github.com/XShuyeX/BiMo/releases/download/v1.4.0/install-windows.ps1)。在允许执行脚本的 PowerShell 环境中运行：
 
-Ensure **Node.js 20+** and both CLIs are installed and signed in:
-- **GPT (`codex`)**: `npm install -g @openai/codex`, then `codex login` (choose **Sign in with ChatGPT**)
-- **Gemini (`agy >= 1.5.22`)**: `irm https://antigravity.google/cli/install.ps1 | iex`, then run `agy` once to complete browser sign-in.
+```powershell
+powershell.exe -NoProfile -File .\install-windows.ps1 -Version v1.4.0
+```
 
-Run BiMo's Windows diagnostic command from the repository root (`0` = ready, `3` = missing Node 20+ / CLI, `4` = sign-in required):
+脚本校验完整 ZIP，再调用 CLI，Codex 使用 GitHub 标签。若策略阻止脚本，请使用 ZIP 方式。无需修改系统执行策略。
+
+## 检查与升级 / Verify and maintain
+
+重启宿主并新建会话，输入“打开 BiMo 控制台”。保持只读，在 **Compare** 模式选择两个决策模型、关闭执行模型，测试“17 + 26 等于几？只返回数字”。正常时两份独立结果均为 43。真实调用会消耗账号额度。
+
+在 ZIP 或 EXE 解压出的版本目录内运行维护命令。仅安装一个宿主时，诊断也加相应的跳过参数。
 
 ```powershell
 node bin/bimo.mjs doctor
+node bin/bimo.mjs update --from-release --version v1.4.0
+node bin/bimo.mjs rollback
+node bin/bimo.mjs uninstall
 ```
+
+- `doctor` 应列出所选宿主的版本和 MCP 启动结果。未登录时使用 `codex.cmd login` 或 `agy`，再重试。版本未变化时先退出旧会话，确认没有多个市场指向不同版本。
+- `update` 使用 GitHub 发布包。保留本地市场时可直接用新版 EXE 或 ZIP 安装。回滚需要已有的备份，Codex 重新注册可能需要网络。卸载插件后个人配置与历史仍由用户管理。
+- 旧记录可在 **Run controls** 中选择 **Encrypt existing workspace history**。新记录由当前 Windows 用户的 DPAPI 保护。导出的 Markdown 是明文。任务内容会交给选中的模型提供商。
+- 可写任务需在面板中批准临时 Git 副本，查看差异后另行应用。若无面板或无法批准，请保持只读。当前只支持干净的仓库根目录和不超过 512 KiB 的文本补丁。
+
+## ChatGPT
+
+BiMo runs over local stdio in Codex and Antigravity. Standard ChatGPT custom MCP connections require a [supported remote connection](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt). Do not expose this server publicly. Use a trusted desktop host with app-only controls for interactive approvals.

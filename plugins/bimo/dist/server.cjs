@@ -8195,11 +8195,11 @@ function spawnBinary(binaryPath, args, options) {
       options?.signal?.addEventListener("abort", abort, { once: true });
       child.once("close", () => options?.signal?.removeEventListener("abort", abort));
       child.stdin?.on("error", () => terminate("CLI closed input early"));
-      child.stdout?.on("data", (chunk) => {
-        stdout += chunk.toString("utf8");
+      child.stdout?.setEncoding("utf8").on("data", (chunk) => {
+        stdout += chunk;
       });
-      child.stderr?.on("data", (chunk) => {
-        stderr += chunk.toString("utf8");
+      child.stderr?.setEncoding("utf8").on("data", (chunk) => {
+        stderr += chunk;
       });
       child.on("error", (err) => {
         if (settled) return;
@@ -8367,7 +8367,7 @@ function buildCodexExecArgs(resolvedModel, effort, tmpOutFile, config2) {
     "-"
   ];
 }
-function buildAgyExecArgs(resolvedModel, effort, promptArg, config2) {
+function buildAgyExecArgs(resolvedModel, effort, config2) {
   const eff = resolveEffectivePermissions(config2.permissions);
   const permArgs = [];
   if (eff.geminiMode === "plan-sandbox") {
@@ -8381,8 +8381,8 @@ function buildAgyExecArgs(resolvedModel, effort, promptArg, config2) {
   }
   const dirArgs = eff.workingDir ? ["--add-dir", eff.workingDir] : [];
   return [
-    "-p",
-    promptArg,
+    "--input-format",
+    "stream-json",
     "--disable-slash-commands",
     "--model",
     resolvedModel,
@@ -8391,7 +8391,7 @@ function buildAgyExecArgs(resolvedModel, effort, promptArg, config2) {
     ...permArgs,
     ...dirArgs,
     "--output-format",
-    "json"
+    "stream-json"
   ];
 }
 var CliModelRunner = class {
@@ -8494,22 +8494,21 @@ var CliModelRunner = class {
     const safePerms = enforcePermissionCeiling(config2.permissions, config2.permissions);
     const safeConfig = { ...config2, permissions: safePerms };
     const eff = resolveEffectivePermissions(safePerms);
-    const promptArg = "Follow the prompt provided on stdin strictly and concisely.";
-    const args = buildAgyExecArgs(resolvedModel, req.effort, promptArg, safeConfig);
+    const args = buildAgyExecArgs(resolvedModel, req.effort, safeConfig);
     const started = Date.now();
     try {
       const { resultPromise } = spawnBinary(agyPath, args, {
         cwd: eff.workingDir && import_node_fs3.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
         signal: req.signal,
-        stdinText: req.prompt,
+        stdinText: encodeAgyTurn(req.prompt),
         timeoutMs: req.timeoutMs ?? 18e4
       });
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;
-      const agyResult = parseAgyJsonResult(stdout);
+      const agyResult = parseAgyStream(stdout);
       if (exitCode !== 0 || agyResult.isError || !agyResult.text) {
         const errDetail = sanitizePathText(
-          agyResult.errorDetail || stderr.trim() || stdout.trim() || `exit code ${exitCode}`
+          agyResult.errorDetail || "No successful result from Antigravity"
         );
         const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
         throw new RunnerError(
@@ -8531,6 +8530,32 @@ var CliModelRunner = class {
     }
   }
 };
+function encodeAgyTurn(content) {
+  return JSON.stringify({ event: "user", message: { content } }) + "\n";
+}
+function parseAgyStream(stdout) {
+  const invalid = {
+    text: "",
+    isError: true,
+    format: "json",
+    errorDetail: "Expected one valid Antigravity result event. Check agy stream-json support."
+  };
+  let turn;
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line);
+      if (event?.event === "error") return invalid;
+      if (event?.event !== "result") continue;
+      if (turn || typeof event.result?.status !== "string") return invalid;
+      turn = parseAgyJsonResult(JSON.stringify(event.result));
+      if (!turn.isError && typeof event.result.response !== "string") return invalid;
+    } catch {
+      return invalid;
+    }
+  }
+  return turn ?? invalid;
+}
 function parseAgyJsonResult(stdout) {
   const trimmed = stdout.trim();
   if (!trimmed) {

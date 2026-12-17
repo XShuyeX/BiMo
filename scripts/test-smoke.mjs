@@ -47,6 +47,8 @@ const {
   resolveAgyModelSlug,
   buildCodexExecArgs,
   buildAgyExecArgs,
+  encodeAgyTurn,
+  parseAgyStream,
   parseReviewVerdict,
   parseCollaborateReview,
   parseCollaborateRound2,
@@ -130,7 +132,11 @@ async function testCatalogAndPermissions() {
   for (const [preset, expectedCodexFlags, expectedAgyFlags] of presets) {
     const cfg = normalizeConfig({ permissions: { preset, customOverride: false, workingDir: '' } });
     const cArgs = buildCodexExecArgs('gpt-6.3-astra', 'ultra', 'out.txt', cfg);
-    const aArgs = buildAgyExecArgs('gemini-4-neon-high', 'high', 'hello', cfg);
+    const aArgs = buildAgyExecArgs('gemini-4-neon-high', 'high', cfg);
+    assert.equal(aArgs.includes('-p'),false);
+    for (const flag of ['--input-format','--output-format']) {
+      assert.equal(aArgs[aArgs.indexOf(flag)+1],'stream-json');
+    }
     for (const flag of expectedCodexFlags) {
       assert.ok(cArgs.includes(flag), `codex preset ${preset} missing ${flag}`);
     }
@@ -150,7 +156,16 @@ async function testCatalogAndPermissions() {
     },
   });
   const cCustom = buildCodexExecArgs('gpt-6.2-sol', 'high', 'out.txt', customCfg);
-  const aCustom = buildAgyExecArgs('gemini-4-carbon-medium', 'medium', 'hello', customCfg);
+  const aCustom = buildAgyExecArgs('gemini-4-carbon-medium', 'medium', customCfg);
+  const content = 'first line\n审核 "quoted"';
+  const frame = encodeAgyTurn(content);
+  assert.deepEqual(JSON.parse(frame), {event:'user', message:{content}});
+  assert.equal(frame.split('\n').length, 2);
+  const done = '{"event":"result","result":{"status":"SUCCESS","response":"43"}}';
+  assert.equal(parseAgyStream(frame + done).text,'43');
+  assert.ok(parseAgyStream(frame).isError);
+  assert.ok(parseAgyStream(done + '\n' + done).isError);
+  assert.ok(parseAgyStream('{"event":"result","result":{"status":"ERROR","error":"failed"}}').isError);
   assert.ok(cCustom.includes('-s') && cCustom.includes('workspace-write'));
   assert.ok(cCustom.includes('-C') && cCustom.includes('C:\\Work\\Demo'));
   assert.ok(aCustom.includes('--mode') && aCustom.includes('auto') && aCustom.includes('--sandbox'));

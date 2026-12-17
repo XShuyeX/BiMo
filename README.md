@@ -12,7 +12,17 @@
   <em>跨端双模型控制台（Windows Beta）：基于本机已登录的 Codex 与 Antigravity CLI 实现单模型切换、双模型协作/对比/监督、硬性权限上限控制与双订阅近实时额度监控。</em>
 </p>
 
-> Windows beta. Use a compatible desktop host for interactive approvals. [Security and privacy](SECURITY.md)
+[Download v1.4.0 / 下载](https://github.com/XShuyeX/BiMo/releases/tag/v1.4.0) · [Windows setup / 安装与升级](chatgpt-desktop/SETUP.md) · [Security / 安全说明](SECURITY.md)
+
+## Quick start / 快速开始
+
+**Windows Beta · v1.4.0** requires Node.js 20+ and the CLI for each model you plan to use. Sign in to Codex and Antigravity for dual-model tasks. Git is required for change previews. This release is unsigned.
+
+1. 下载 [Windows 安装程序](https://github.com/XShuyeX/BiMo/releases/download/v1.4.0/BiMo-Setup-1.4.0.exe) 或 [完整 ZIP](https://github.com/XShuyeX/BiMo/releases/download/v1.4.0/bimo-v1.4.0.zip)，按[指南](chatgpt-desktop/SETUP.md)核对 SHA-256。安装包不包含 Node.js、Codex 或 Antigravity。
+2. 双击 EXE，或将 ZIP 解压到固定目录，在该目录打开 PowerShell 并运行 `node bin/bimo.mjs install --local-marketplace`。请保留本地插件市场所在目录。
+3. 重启宿主并新建会话，输入“打开 BiMo 控制台”。先用只读模式测试，再为可写任务选择干净的 Git 仓库根目录。
+
+**Upgrading from 1.2.x?** Existing settings remain in `%USERPROFILE%\.bimo`. History is optional. Select **Encrypt existing workspace history** to migrate older workspace files. Check **Run controls** before approving any edits.
 
 ---
 
@@ -71,7 +81,7 @@ Prebuilt zero-runtime-dependency bundles (`plugins/bimo/dist/server.cjs` and `pl
   npm install -g @openai/codex
   codex login
   ```
-- **Google Antigravity CLI (`agy >= 1.5.22`)** (required for `agy usage`; signed in with Google AI Pro/Workspace):
+- **Google Antigravity CLI (`agy >= 1.5.22` with [stream-json input and output](https://antigravity.google/docs/cli/headless/))**. Tested with 1.5.32. Sign in with your Google account:
   ```powershell
   irm https://antigravity.google/cli/install.ps1 | iex
   agy
@@ -92,18 +102,18 @@ Run `node bin/bimo.mjs doctor` to inspect your exact Windows build (`compatible`
 
 ### 3. Windows setup / 安装
 
-Run **BiMo-Setup-1.4.0.exe** from the Windows package. It checks its embedded ZIP and launches the bundled CLI. Node.js 20+ and the selected hosts must already be installed. Use `--verify` for an integrity check without installation. Use `--skip-agy` or `--skip-codex` to select just one host. Setup keeps a local marketplace under `%LOCALAPPDATA%\\BiMo\\packages`. Keep the active package directory. Check the publisher signature and checksum before running executables. Local builds may be unsigned.
+See the [Windows installation and upgrade guide](chatgpt-desktop/SETUP.md) for checksums, single-host setup, troubleshooting and rollback. Use the **release ZIP** for the no-build package. GitHub's automatic source archives contain the development tree.
 
-From a downloaded and extracted package or this checkout, keep the directory and run in PowerShell:
+From the extracted ZIP, install the bundled build with one command:
 
 ```powershell
 node bin/bimo.mjs install --local-marketplace
 ```
 
-After the tagged release and SHA256SUMS.txt have been published, the PowerShell bootstrap can also download and verify the complete versioned ZIP:
+For a GitHub-backed Codex marketplace pinned to the v1.4.0 tag, use the verified release script:
 
 ```powershell
-powershell -NoProfile -File .\\scripts\\install-windows.ps1 -Version v1.4.0
+powershell.exe -NoProfile -File .\scripts\install-windows.ps1 -Version v1.4.0
 ```
 
 ### 4. CLI Maintenance & Exit Codes
@@ -125,21 +135,9 @@ node bin/bimo.mjs uninstall              # Ownership-guarded (.bimo-managed.json
 | `4` | Installed cleanly; waiting for CLI sign-in (`codex login` / `agy`) |
 | `5` | Install failed AND automatic rollback failed |
 
-### 5. Host-Specific Registration Notes
+### 5. Host compatibility
 
-- **OpenAI Codex (Two-step installation)**:
-  ```powershell
-  codex plugin marketplace add XShuyeX/BiMo
-  codex plugin add bimo@bimo
-  ```
-- **Google Antigravity**:
-  ```powershell
-  agy plugin install https://github.com/XShuyeX/BiMo/tree/main/plugins/bimo
-  ```
-  *(If Antigravity Desktop is currently open on Windows and `agy plugin install` reports a file-lock error, use `node bin/bimo.mjs install` which updates safely with backup and automatic rollback.)*
-- **ChatGPT Desktop**: See [chatgpt-desktop/SETUP.md](chatgpt-desktop/SETUP.md) for current support notes (standard ChatGPT Desktop custom connectors require remote HTTPS MCP URLs rather than local `stdio`).
-
----
+Codex Desktop and Antigravity can use local stdio plugins. Interactive approvals need a host that can render the panel and return private MCP metadata. For ChatGPT custom connectors see [host limitations](chatgpt-desktop/SETUP.md#chatgpt).
 
 ## Development from Source / 源码开发与测试
 
@@ -150,12 +148,12 @@ npm ci
 npm run typecheck   # TypeScript strict check
 npm run build       # Bundle plugins/bimo/dist/server.cjs & app.html
 npm test            # Security, supervision/consensus, lifecycle, & stdio MCP E2E tests
-node bin/bimo.mjs doctor
+node bin/bimo.mjs doctor --ci
 ```
 
 ## Privacy & Security / 隐私与安全设计
 
-- **Local-first orchestration**: Configuration and quotas stay on your machine under `%USERPROFILE%\.bimo\`. Model inference calls your local `codex` and `agy` CLI sessions using your existing accounts.
+- **Local-first orchestration**: Configuration and quotas stay on your machine under `%USERPROFILE%\.bimo\`. Model inference calls your local `codex` and `agy` CLI sessions using your existing accounts. Prompts and model outputs may be sent to the selected providers.
 - **No direct auth file reading**: `bimo doctor` checks `codex login status` and `codex app-server` rather than opening `~/.codex/auth.json`.
 - **Context brief limit**: `context_brief` is capped at **300 characters** on the server (`MAX_CONTEXT_BRIEF_CHARS = 300`).
 - **Privacy defaults**: Run history persistence is **disabled by default** (`saveHistory: false`), scoped per workspace hash when enabled, excluded from model-visible tool outputs, and verified deleted when cleared. Prompts are passed via `stdin` (never OS process arguments).

@@ -15,7 +15,7 @@ try {
   $parseErrors = $null
   [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'install-windows.ps1'),[ref]$null,[ref]$parseErrors)
   if ($parseErrors.Count -gt 0) { throw $parseErrors[0].Message }
-  $items = @('.agents/plugins/marketplace.json','LICENSE','README.md','SECURITY.md','package.json',
+  $items = @('.agents/plugins/marketplace.json','LICENSE','README.md','SECURITY.md','package.json','chatgpt-desktop/SETUP.md',
     'bin/bimo.mjs','scripts/install-plugin.mjs','scripts/install-windows.ps1',
     'plugins/bimo/.codex-plugin/plugin.json','plugins/bimo/.codex-plugin/mcp.json',
     'plugins/bimo/plugin.json','plugins/bimo/mcp_config.json','plugins/bimo/assets/logo.svg',
