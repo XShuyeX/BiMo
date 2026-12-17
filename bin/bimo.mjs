@@ -20,10 +20,11 @@ function runCommand(bin, args, timeoutMs = 20_000) {
   const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
   if (isWinCmd) {
     const cmdLine = [quoteWinCmdArg(bin), ...args.map(quoteWinCmdArg)].join(' ');
-    return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+    return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${cmdLine}"`], {
       encoding: 'utf8',
       timeout: timeoutMs,
       windowsHide: true,
+      windowsVerbatimArguments: true,
     });
   }
   return spawnSync(bin, args, {
@@ -169,10 +170,15 @@ function probeCodexAuth(codexPath) {
 
     const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(codexPath);
     const child = isWinCmd
-      ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `${quoteWinCmdArg(codexPath)} app-server`], {
-          stdio: ['pipe', 'pipe', 'pipe'],
-          windowsHide: true,
-        })
+      ? spawn(
+          process.env.ComSpec || 'cmd.exe',
+          ['/d', '/s', '/c', `"${quoteWinCmdArg(codexPath)} app-server"`],
+          {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+          },
+        )
       : spawn(codexPath, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 
     let buf = '';
