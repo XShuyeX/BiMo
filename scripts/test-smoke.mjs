@@ -46,11 +46,16 @@ const {
   buildCodexExecArgs,
   buildAgyExecArgs,
   parseReviewVerdict,
+  parseCollaborateReview,
   parseCollaborateRound2,
+  computeProposalId,
+  hasSubstantiveProposal,
+  MIN_SUPERVISE_EXEC_ROUNDS,
   enforcePermissionCeiling,
   resolveEffectivePermissions,
   sanitizePathText,
   parseAgyJsonResult,
+  checkWindowsSandboxSupport,
   CliModelRunner,
   ConfigStore,
   resolveWorkspaceHash,
@@ -192,13 +197,22 @@ async function testOrchestratorModes() {
     if (req.model === 'Gemini 4 Hydrogen') {
       return 'exec-hydrogen-final';
     }
-    if (req.prompt.includes('同伴')) {
+    if (req.prompt.includes('生成单一统一候选方案')) {
       return JSON.stringify({
-        agreed: true,
-        edits: ['merged'],
+        stance: 'unified-candidate',
         mergedPlan: ['stepA', 'stepB'],
         gptSubtasks: ['g1'],
         geminiSubtasks: ['m1'],
+        finalAnswer: 'candidate-summary',
+      });
+    }
+    if (req.prompt.includes('请审核下方同一份候选方案')) {
+      const pidMatch = req.prompt.match(/（版本 (prop_[a-f0-9]+)）/);
+      return JSON.stringify({
+        proposalId: pidMatch ? pidMatch[1] : '',
+        agreed: true,
+        edits: [],
+        requiredChanges: [],
       });
     }
     return JSON.stringify({
@@ -312,6 +326,7 @@ async function testSecurityAndPrivacyHardening() {
   // P0-2: Server mergeConfig locks permissions, workingDir, active, and saveHistory against model overrides
   const savedBase = normalizeConfig({
     active: true,
+    lockOrchestration: false,
     saveHistory: false,
     permissions: {
       preset: 'read-only',
@@ -387,11 +402,68 @@ async function testSecurityAndPrivacyHardening() {
     fs.rmSync(tmpStoreDir, { recursive: true, force: true });
   }
 
+  // Corrupt config fails closed to active: false
+  const corruptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-corrupt-'));
+  try {
+    fs.writeFileSync(path.join(corruptDir, 'config.json'), '{broken json', 'utf8');
+    const corruptStore = new ConfigStore(corruptDir);
+    assert.equal(corruptStore.loadConfig().active, false, 'Corrupt config.json must fail closed to active: false');
+
+    // P0-1: Clear legacy vs clear current separation at ConfigStore level
+    const scopeCfg = corruptStore.saveConfig({ ...DEFAULT_CONFIG, saveHistory: true });
+    assert.equal(scopeCfg.saveHistory, true);
+    corruptStore.appendRun(
+      {
+        runId: 'ws-run-1',
+        timestamp: Date.now(),
+        taskPreview: 'keep workspace history',
+        topology: 'Normal',
+        decisionMode: 'single',
+        approved: true,
+        totalDurationMs: 5,
+        deliverables: [{ id: 'd1', title: 'D1', provider: 'gpt', model: 'gpt-6.3-astra', effort: 'low', durationMs: 5, content: 'ok' }],
+      },
+      'C:\\Work\\ScopedRepo',
+    );
+    fs.writeFileSync(path.join(corruptDir, 'history.jsonl'), '{"id":"legacy-1"}\n', 'utf8');
+    assert.equal(corruptStore.hasLegacyHistory(), true);
+    assert.equal(corruptStore.clearLegacyHistory(), true);
+    assert.equal(corruptStore.hasLegacyHistory(), false);
+    assert.equal(corruptStore.loadRecentRuns(8, 'C:\\Work\\ScopedRepo').length, 1, 'clearLegacyHistory must not delete current workspace history');
+  } finally {
+    fs.rmSync(corruptDir, { recursive: true, force: true });
+  }
+
+  // P1-5: lockOrchestration prevents model override of mode/rounds/models
+  const lockedBase = normalizeConfig({
+    orchestratorEnabled: true,
+    decisionMode: 'supervise',
+    maxRounds: 5,
+    lockOrchestration: true,
+  });
+  const lockedMerged = mergeConfig(lockedBase, {
+    decisionMode: 'compare',
+    maxRounds: 1,
+    orchestratorEnabled: false,
+  });
+  assert.equal(lockedMerged.decisionMode, 'supervise');
+  assert.equal(lockedMerged.maxRounds, 5);
+  assert.equal(lockedMerged.orchestratorEnabled, true);
+  const unlockedBase = normalizeConfig({ ...lockedBase, lockOrchestration: false });
+  const unlockedMerged = mergeConfig(unlockedBase, { decisionMode: 'compare', maxRounds: 2 });
+  assert.equal(unlockedMerged.decisionMode, 'compare');
+  assert.equal(unlockedMerged.maxRounds, 2);
+
+  // P1-4: Windows sandbox detection never fakes live "verified" from build alone
+  const winSandbox = checkWindowsSandboxSupport();
+  assert.notEqual(winSandbox.status, 'verified');
+  assert.ok(['compatible', 'unknown', 'unsupported', 'non_windows'].includes(winSandbox.status));
+
   const sanitized = sanitizePathText('Failed reading C:\\Users\\alice_test\\secret.txt and /Users/bob/app');
   assert.ok(!sanitized.includes('alice_test'), 'Windows user directory was not redacted');
   assert.ok(!sanitized.includes('bob'), 'POSIX user directory was not redacted');
 
-  // P0-4: Fail-closed supervise & collaborate parsers
+  // P0-4 & P0-3: Fail-closed supervise & shared-proposal collaborate parsers
   assert.equal(parseReviewVerdict('').verdict, 'INVALID');
   assert.equal(parseReviewVerdict('{}').verdict, 'INVALID');
   assert.equal(parseReviewVerdict('ERROR').verdict, 'INVALID');
@@ -406,14 +478,25 @@ async function testSecurityAndPrivacyHardening() {
     parseReviewVerdict(JSON.stringify({ verdict: 'PASS', issues: [] })).verdict,
     'PASS',
   );
+  const emptyCard = { stance: 's', plan: [], risks: [], gptSubtasks: [], geminiSubtasks: [] };
+  const sampleCard = { stance: 's', plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] };
+  const expectedPid = computeProposalId(sampleCard);
+  assert.equal(hasSubstantiveProposal(emptyCard), false);
+  assert.equal(hasSubstantiveProposal(sampleCard), true);
+  assert.equal(parseCollaborateReview('not json', expectedPid).valid, false);
+  assert.equal(parseCollaborateReview('{}', expectedPid).valid, false);
+  assert.equal(parseCollaborateReview(JSON.stringify({ agreed: true }), expectedPid).valid, false, 'Bare {"agreed": true} without proposalId/edits must fail');
+  assert.equal(parseCollaborateReview(JSON.stringify({ proposalId: 'prop_wrong', agreed: true, edits: [] }), expectedPid).valid, false);
+  assert.equal(parseCollaborateReview(JSON.stringify({ proposalId: expectedPid, agreed: true, edits: [], requiredChanges: ['fix x'] }), expectedPid).agreed, false);
+  assert.equal(parseCollaborateReview(JSON.stringify({ proposalId: expectedPid, agreed: true, edits: [] }), expectedPid).agreed, true);
   assert.equal(parseCollaborateRound2('not json').valid, false);
-  assert.equal(parseCollaborateRound2('not json').agreed, false);
   assert.equal(parseCollaborateRound2('{}').valid, false);
-  assert.equal(parseCollaborateRound2('{}').agreed, false);
-  assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true })).valid, true);
-  assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true })).agreed, true);
+  assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true, edits: [] })).valid, false, 'Empty agreed without mergedPlan/finalAnswer must fail');
+  assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true, edits: [], mergedPlan: ['step1'] })).agreed, true);
 
-  // P0-4: Collaborate review-round semantics (1..10 rounds)
+  // P0-3: Collaborate shared-proposal review rounds (1..10 rounds)
+  const extractPid = (prompt) => (prompt.match(/（版本 (prop_[a-f0-9]+)）/)?.[1] ?? '');
+
   // 1-round agree -> CONSENSUS, approved=true, executor runs
   const collab1AgreeCfg = normalizeConfig({
     orchestratorEnabled: true,
@@ -431,14 +514,18 @@ async function testSecurityAndPrivacyHardening() {
       collab1AgreeExecRan = true;
       return 'exec-r1-agreed';
     }
-    if (req.prompt.includes('次互审')) {
-      return JSON.stringify({ agreed: true, edits: [], mergedPlan: ['p1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    if (req.prompt.includes('生成单一统一候选方案')) {
+      return JSON.stringify({ stance: 'merged', mergedPlan: ['p1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
+    if (req.prompt.includes('请审核下方同一份候选方案')) {
+      return JSON.stringify({ proposalId: extractPid(req.prompt), agreed: true, edits: [], requiredChanges: [] });
     }
     return JSON.stringify({ stance: `${req.provider}-r1`, plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
   });
   const outCollab1Agree = await runOrchestration({ task: 'r1 agree test', config: collab1AgreeCfg, runner: rCollab1Agree });
   assert.equal(outCollab1Agree.consensusStatus, 'CONSENSUS');
   assert.equal(outCollab1Agree.approved, true);
+  assert.ok(outCollab1Agree.proposalId && outCollab1Agree.proposalId.startsWith('prop_'));
   assert.equal(outCollab1Agree.roundsUsed, 1);
   assert.equal(outCollab1Agree.maxRounds, 1);
   assert.equal(collab1AgreeExecRan, true);
@@ -447,8 +534,11 @@ async function testSecurityAndPrivacyHardening() {
   let collab1DisagreeExecRan = false;
   const rCollab1Disagree = createMockRunner((req) => {
     if (req.model === 'Gemini 4 Hydrogen') collab1DisagreeExecRan = true;
-    if (req.prompt.includes('次互审')) {
-      return JSON.stringify({ agreed: false, edits: ['not ready'], mergedPlan: ['step1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    if (req.prompt.includes('生成单一统一候选方案')) {
+      return JSON.stringify({ stance: 'merged', mergedPlan: ['step1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
+    if (req.prompt.includes('请审核下方同一份候选方案')) {
+      return JSON.stringify({ proposalId: extractPid(req.prompt), agreed: false, edits: ['not ready'], requiredChanges: ['missing rollback'] });
     }
     return JSON.stringify({ stance: `${req.provider}-r1`, plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
   });
@@ -471,18 +561,21 @@ async function testSecurityAndPrivacyHardening() {
   });
   let collab5RoundCounter = 0;
   const rCollab5Early = createMockRunner((req) => {
+    if (req.prompt.includes('生成单一统一候选方案')) {
+      const rm = req.prompt.match(/生成单一统一候选方案 V(\d+)/);
+      const rNum = rm ? Number(rm[1]) : 1;
+      return JSON.stringify({ stance: `merged-r${rNum}`, mergedPlan: [`plan-r${rNum}`], gptSubtasks: [], geminiSubtasks: [], finalAnswer: `consensus-at-round-${rNum}` });
+    }
     const m = req.prompt.match(/第 (\d+)\/5 次互审/);
     if (m) {
       const round = Number(m[1]);
       collab5RoundCounter = Math.max(collab5RoundCounter, round);
       const agreed = round >= 3;
       return JSON.stringify({
+        proposalId: extractPid(req.prompt),
         agreed,
-        edits: agreed ? ['converged'] : [`diff-r${round}`],
-        mergedPlan: [`plan-r${round}`],
-        gptSubtasks: [],
-        geminiSubtasks: [],
-        finalAnswer: `consensus-at-round-${round}`,
+        edits: agreed ? [] : [`diff-r${round}`],
+        requiredChanges: agreed ? [] : [`fix-r${round}`],
       });
     }
     return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: [], finalAnswer: 'draft' });
@@ -508,14 +601,16 @@ async function testSecurityAndPrivacyHardening() {
   let collab5ExecRan = false;
   const rCollab5Exhaust = createMockRunner((req) => {
     if (req.model === 'Gemini 4 Hydrogen') collab5ExecRan = true;
+    if (req.prompt.includes('生成单一统一候选方案')) {
+      return JSON.stringify({ stance: 'merged', mergedPlan: ['p-candidate'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
     const m = req.prompt.match(/第 (\d+)\/5 次互审/);
     if (m) {
       return JSON.stringify({
+        proposalId: extractPid(req.prompt),
         agreed: req.provider === 'gpt',
-        edits: [`issue-${req.provider}-r${m[1]}`],
-        mergedPlan: [`p-${m[1]}`],
-        gptSubtasks: [],
-        geminiSubtasks: ['x'],
+        edits: req.provider === 'gpt' ? [] : [`issue-${req.provider}-r${m[1]}`],
+        requiredChanges: req.provider === 'gpt' ? [] : [`change-${m[1]}`],
       });
     }
     return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
@@ -531,7 +626,10 @@ async function testSecurityAndPrivacyHardening() {
   let collabInvalidExecRan = false;
   const rCollabInvalid = createMockRunner((req) => {
     if (req.model === 'Gemini 4 Hydrogen') collabInvalidExecRan = true;
-    if (req.prompt.includes('次互审')) return 'not-json-round';
+    if (req.prompt.includes('生成单一统一候选方案')) {
+      return JSON.stringify({ stance: 'merged', mergedPlan: ['p1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
+    if (req.prompt.includes('请审核下方同一份候选方案')) return 'not-json-round';
     return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
   });
   const outCollabInvalid = await runOrchestration({ task: 'invalid review', config: collab1AgreeCfg, runner: rCollabInvalid });
@@ -606,7 +704,7 @@ async function testSecurityAndPrivacyHardening() {
   assert.equal(hydrogenCalls, 2, 'Hydrogen must run rework once after post-exec REVISE');
   assert.equal(outSup5WithExec.deliverables[0].content, 'hydrogen-output-v2');
 
-  // P0-4: Supervise maxRounds=1 with executor STILL enforces pre-exec review BEFORE executor runs
+  // P1-1: Supervise with executor enforces minimum 2 rounds (pre-exec + post-exec) so reviewsUsed <= maxRounds (never 2/1r)
   const sup1Cfg = normalizeConfig({
     orchestratorEnabled: true,
     decisionOrder: ['gpt', 'gemini'],
@@ -617,6 +715,7 @@ async function testSecurityAndPrivacyHardening() {
       gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
     },
   });
+  assert.equal(sup1Cfg.maxRounds, MIN_SUPERVISE_EXEC_ROUNDS, 'Supervise with executors must clamp maxRounds >= 2');
   let sup1ExecRan = false;
   const rSup1Reject = createMockRunner((req) => {
     if (req.model === 'Gemini 4 Hydrogen') {
@@ -628,10 +727,25 @@ async function testSecurityAndPrivacyHardening() {
     }
     return JSON.stringify({ verdict: 'REVISE', issues: ['missing rollback check'], fixes: ['add check'] });
   });
-  const outSup1 = await runOrchestration({ task: 'sup 1r gate', config: sup1Cfg, runner: rSup1Reject });
+  const outSup1 = await runOrchestration({ task: 'sup min-2r gate', config: sup1Cfg, runner: rSup1Reject });
   assert.equal(outSup1.approved, false);
+  assert.equal(outSup1.maxRounds, 2);
+  assert.ok(outSup1.roundsUsed <= outSup1.maxRounds, 'reviewsUsed must never exceed maxRounds');
   assert.equal(outSup1.deliverables[0].id, 'supervise_precheck_rejected');
-  assert.equal(sup1ExecRan, false, 'Supervise 1r must block executor when pre-exec review fails');
+  assert.equal(sup1ExecRan, false, 'Supervise must block executor when pre-exec review fails');
+
+  // Verify 2r Supervise with executor PASS uses exact 2/2 budget (pre + post)
+  const rSup2Pass = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') return 'exec-ok';
+    if (req.provider === 'gemini') {
+      return JSON.stringify({ stance: 'draft', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
+    return JSON.stringify({ verdict: 'PASS', issues: [], fixes: [], finalSummary: 'approved' });
+  });
+  const outSup2Pass = await runOrchestration({ task: 'sup 2/2r pass', config: sup1Cfg, runner: rSup2Pass });
+  assert.equal(outSup2Pass.approved, true);
+  assert.equal(outSup2Pass.roundsUsed, 2);
+  assert.equal(outSup2Pass.maxRounds, 2);
 
   // P0-4: Pre-execution supervision gate halts execution when reviewer returns ERROR/invalid
   const haltCfg = normalizeConfig({
@@ -672,6 +786,8 @@ async function testSecurityAndPrivacyHardening() {
   );
   const agyErrParsed = parseAgyJsonResult(JSON.stringify({ status: 'ERROR', error: 'rate limit' }));
   assert.equal(agyErrParsed.isError, true);
+  const agyPlainErr = parseAgyJsonResult('Error: unknown flag --sandbox-broken');
+  assert.equal(agyPlainErr.isError, true, 'Plain-text CLI error output must fail closed');
 
   // P1-5: Decision & compare stages forced read-only; writable split executes sequentially
   const writableSplitCfg = normalizeConfig({
@@ -694,6 +810,7 @@ async function testSecurityAndPrivacyHardening() {
   });
   let inFlightExec = 0;
   let maxConcurrentExec = 0;
+  let sawSplitContextBrief = false;
   const seqRunner = {
     async run(req, config) {
       const eff = resolveEffectivePermissions(config.permissions);
@@ -701,20 +818,29 @@ async function testSecurityAndPrivacyHardening() {
         assert.equal(eff.gptSandbox, 'read-only', 'Decision model must run read-only');
         assert.equal(eff.geminiMode, 'plan-sandbox', 'Decision model must run read-only');
       } else {
+        if (req.prompt.includes('KEEP_BRIEF_TOKEN')) {
+          sawSplitContextBrief = true;
+        }
         inFlightExec++;
         maxConcurrentExec = Math.max(maxConcurrentExec, inFlightExec);
         await new Promise((r) => setTimeout(r, 15));
         inFlightExec--;
         return { text: `ok-${req.provider}`, durationMs: 15, resolvedModel: req.model };
       }
-      if (req.prompt.includes('同伴')) {
+      if (req.prompt.includes('生成单一统一候选方案')) {
+        return {
+          text: JSON.stringify({ stance: 'merged', mergedPlan: ['p1'], gptSubtasks: ['g1'], geminiSubtasks: ['m1'] }),
+          durationMs: 5,
+          resolvedModel: req.model,
+        };
+      }
+      if (req.prompt.includes('请审核下方同一份候选方案')) {
         return {
           text: JSON.stringify({
+            proposalId: extractPid(req.prompt),
             agreed: true,
             edits: [],
-            mergedPlan: ['p1'],
-            gptSubtasks: ['g1'],
-            geminiSubtasks: ['m1'],
+            requiredChanges: [],
           }),
           durationMs: 5,
           resolvedModel: req.model,
@@ -727,8 +853,14 @@ async function testSecurityAndPrivacyHardening() {
       };
     },
   };
-  await runOrchestration({ task: 'sequential split', config: writableSplitCfg, runner: seqRunner });
+  await runOrchestration({
+    task: 'sequential split',
+    contextBrief: 'KEEP_BRIEF_TOKEN',
+    config: writableSplitCfg,
+    runner: seqRunner,
+  });
   assert.equal(maxConcurrentExec, 1, 'Writable 2-executor split must execute sequentially');
+  assert.equal(sawSplitContextBrief, true, 'Split execution must preserve full contextBrief');
 
   console.log('[PASS] Security, privacy, permission-ceiling, and supervise fail-closed unit tests');
 }
@@ -745,9 +877,11 @@ async function testMcpServerEndToEnd() {
   assert.ok(html.includes('type="range"'), 'app.html must include draggable effort range slider');
   assert.ok(html.includes('Collaborate') && html.includes('Compare') && html.includes('Supervise'));
   assert.ok(html.includes('toggle-save-history') && html.includes('clear-history'), 'app.html missing history privacy controls');
+  assert.ok(html.includes('toggle-lock-orchestration'), 'app.html missing Lock routing control');
   assert.ok(html.includes('set-custom-rounds') && html.includes('max="10"'), 'app.html missing custom review rounds control (1-10)');
 
   const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-e2e-'));
+  fs.writeFileSync(path.join(tempDataDir, 'history.jsonl'), '{"id":"legacy-e2e"}\n', 'utf8');
   const child = spawn('node', [SERVER_CJS, `--data-dir=${tempDataDir}`], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -865,9 +999,18 @@ async function testMcpServerEndToEnd() {
     const histGetRes = await rpc('tools/call', { name: 'app_get_history', arguments: {} });
     assert.ok(Array.isArray(histGetRes.structuredContent.recentRuns));
     assert.equal(typeof histGetRes.structuredContent.workspaceScopeHash, 'string');
+    assert.equal(histGetRes.structuredContent.hasLegacyHistory, true);
 
-    const histClearRes = await rpc('tools/call', { name: 'app_clear_history', arguments: { includeLegacy: true } });
+    const legacyClearRes = await rpc('tools/call', { name: 'app_clear_history', arguments: { scope: 'legacy' } });
+    assert.equal(legacyClearRes.structuredContent.scope, 'legacy');
+    assert.equal(legacyClearRes.structuredContent.legacyCleared, true);
+    assert.equal(legacyClearRes.structuredContent.clearedCurrent, false);
+    assert.equal(legacyClearRes.structuredContent.hasLegacyHistory, false);
+
+    const histClearRes = await rpc('tools/call', { name: 'app_clear_history', arguments: { scope: 'current' } });
+    assert.equal(histClearRes.structuredContent.scope, 'current');
     assert.equal(histClearRes.structuredContent.cleared, true);
+    assert.equal(histClearRes.structuredContent.clearedCurrent, true);
     assert.equal(histClearRes.structuredContent.hasLegacyHistory, false);
 
     // P1-1: active=false blocks model execution server-side

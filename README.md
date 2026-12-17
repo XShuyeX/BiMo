@@ -2,7 +2,7 @@
   <img src="plugins/bimo/assets/logo.svg" width="88" height="88" alt="BiMo Logo" />
 </p>
 
-<h1 align="center">BiMo (Windows Beta · v1.2.2)</h1>
+<h1 align="center">BiMo (Windows Beta · v1.2.3)</h1>
 
 <p align="center">
   <strong>Local-first SEP-1865 MCP App orchestrating ChatGPT Plus (Codex) &amp; Gemini Pro (Antigravity) on Windows using your existing CLI logins.</strong>
@@ -23,11 +23,11 @@
 | **Subscription-First Execution** | No separate API key required when using supported ChatGPT Plus (`codex login`) and Google AI Pro (`agy`) sessions. `bimo doctor` checks `codex login status` and warns if Codex uses an API key (never reads `~/.codex/auth.json` directly). |
 | **Normal Mode (Single Model)** | Switch between GPT (`GPT-6.3 Astra`, `GPT-6.2 Sol`, `GPT-6.1 Terra`, `GPT-6 Luna`) and Gemini (`Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 4 Hydrogen`) with full reasoning effort sliders. |
 | **Orchestrator Mode** | Pair **Decision** models (`Astra` / `Sol` + `Neon` / `Carbon`) with **Execution** models (`Astra` / `Sol` / `Terra` / `Luna` + `Neon` / `Carbon` / `Hydrogen`) in `2→1`, `1→2`, or `2→2` topologies. |
-| **Strict Decision Review Rounds (`Collaborate` / `Compare` / `Supervise`, `1–10r`)** | `maxRounds` (`1–10`, quick presets `1r / 2r / 3r / 5r` + custom input) defines explicit **review rounds**: **Collaborate** exchanges compact cards for up to `N` mutual review rounds, outputs immediately on mutual `agreed: true` (`CONSENSUS`), or outputs both proposals + a divergence report (`DISAGREEMENT` / `INVALID`) without executing if unresolved. **Supervise** grants `#1 Reviewer` up to `N` review checks across pre-exec planning and executor rework, outputting immediately on strict JSON `PASS` (`issues: []`) or outputting the deliverable + full issues report when exhausted. |
-| **2-Executor Strategies** | **Split** (runs sequentially when workspace is writable to prevent concurrent file write collisions; parallel in read-only mode) or **Compare** (forces read-only mode when competing executors share a workspace). |
-| **Server-Enforced Permissions** | Presets (`Read-only`, `Workspace`, `Auto`, `Full`) and `workingDir` act as a hard server-side ceiling. Model tool overrides cannot escalate permissions or enable `BiMo` when `Off`. |
+| **Strict Decision Review Rounds (`Collaborate` / `Compare` / `Supervise`, `1–10r`)** | `maxRounds` (`1–10`, quick presets `1r / 2r / 3r / 5r` + custom input) defines explicit **review rounds**: **Collaborate** synthesizes a single candidate proposal (`proposalId`) and verifies that both decision models confirm that exact `proposalId` with `agreed: true`, non-empty content, and zero pending changes (`CONSENSUS`), or halts execution with `DISAGREEMENT` / `INVALID`. **Supervise** grants `#1 Reviewer` up to `N` total review checks (`minimum 2r` when execution models are enabled: pre-exec plan review + post-exec rework gate), outputting immediately on strict JSON `PASS` (`issues: []`) or returning the deliverable + issues report when exhausted. |
+| **2-Executor Strategies** | **Split** (runs sequentially when workspace is writable to prevent concurrent file write collisions; parallel in read-only mode) or **Compare** (forces read-only mode when competing executors share a workspace). Split passes the full compact task and `context_brief`. |
+| **Server-Enforced Permissions & Routing Lock** | Presets (`Read-only`, `Workspace`, `Auto`, `Full`) and `workingDir` act as a hard server-side ceiling. `Lock routing` (`lockOrchestration`, **enabled by default**) also prevents model tool calls from changing decision mode, rounds, topology, or aliases; callers cannot enable `BiMo` when `Off`. |
 | **Near-Real-Time 5h & 7d Quotas** | Reads GPT Plus rolling 5h/weekly quotas via `codex app-server` and Gemini Pro 5h/weekly quotas via `agy usage --output-format json` (`agy >= 1.5.22`, 60-second local cache). |
-| **Opt-In History Privacy** | Run history persistence (`saveHistory`) is **off by default**. Saved history is partitioned per workspace hash (effective `workingDir`, host MCP workspace root, or `cwd`), never returned in model-visible `structuredContent`, verifies disk removal on `Clear`, and offers one-click cleanup for legacy `v1.1.1` `history.jsonl`. |
+| **Opt-In History Privacy** | Run history persistence (`saveHistory`) is **off by default**. Saved history uses lock-guarded JSONL files partitioned per workspace hash (effective `workingDir`, unique/sorted host MCP workspace roots, or `cwd`), is excluded from model-visible `structuredContent`, separates `Clear` (`scope: 'current'`) from `Clear legacy` (`scope: 'legacy'`), and verifies disk removal. |
 
 ---
 
@@ -73,7 +73,7 @@ Per [Google Antigravity Terminal Sandbox documentation](https://antigravity.goog
 | Windows 11 24H2 (`26100`) without Aug 2026+ update | ⚠️ Requires OS update |
 | Windows 11 24H2+ (`>= 26100` updated / `26200+`) | ✅ Supported |
 
-Run `node bin/bimo.mjs doctor` to inspect your exact Windows build and sandbox readiness.
+Run `node bin/bimo.mjs doctor` to inspect your exact Windows build (`compatible` / `unknown` / `unsupported` — never falsely marked live-`verified` from OS version alone).
 
 ### 3. Pinned Release Installation (SHA-256 Verified)
 
@@ -85,25 +85,26 @@ cd BiMo
 node bin/bimo.mjs install
 ```
 
-Or run the pinned release PowerShell installer (`v1.2.2`), which downloads the release tag archive + `SHA256SUMS.txt` into a unique GUID temporary folder and **verifies SHA-256 checksums for `server.cjs` and `app.html` before installing**:
+Or run the pinned release PowerShell installer (`v1.2.3`), which downloads the `install-windows.ps1` / `bimo-v1.2.3.zip` / `dist` release assets + `SHA256SUMS.txt` into a unique GUID temporary folder and **verifies SHA-256 checksums for `install-windows.ps1`, `server.cjs`, and `app.html` before installing**:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Version v1.2.2
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Version v1.2.3
 ```
 
 Or directly from the pinned release tag after inspecting `install-windows.ps1`:
 
 ```powershell
-$ErrorActionPreference='Stop'; $s=Join-Path $env:TEMP ("bimo-"+[guid]::NewGuid().ToString("N")+".ps1"); try { irm https://github.com/XShuyeX/BiMo/releases/download/v1.2.2/install-windows.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Version v1.2.2 } finally { Remove-Item $s -Force -ErrorAction SilentlyContinue }
+$ErrorActionPreference='Stop'; $s=Join-Path $env:TEMP ("bimo-"+[guid]::NewGuid().ToString("N")+".ps1"); try { irm https://github.com/XShuyeX/BiMo/releases/download/v1.2.3/install-windows.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Version v1.2.3 } finally { Remove-Item $s -Force -ErrorAction SilentlyContinue }
 ```
 
 ### 4. CLI Maintenance & Exit Codes
 
 ```powershell
-node bin/bimo.mjs doctor                 # Check Node 20+, Win sandbox build, installed server.cjs MCP probe, Codex/AGY auth
-node bin/bimo.mjs update --from-release  # Check GitHub Releases, verify SHA-256, backup + update both hosts
-node bin/bimo.mjs rollback               # Restore latest Antigravity backup & reconcile Codex plugin per meta.json
-node bin/bimo.mjs uninstall              # Remove local Antigravity and Codex plugin registrations
+node bin/bimo.mjs doctor                 # Independent Antigravity + Codex checks, Windows sandbox status, stdio MCP probe
+node bin/bimo.mjs doctor --skip-agy      # Verify Codex-only installations cleanly
+node bin/bimo.mjs update --from-release  # Download & SHA-256 verify full bimo-vX.Y.Z.zip package, backup + update both hosts
+node bin/bimo.mjs rollback               # Restore latest Antigravity + Codex cache backup & pin marketplace ref
+node bin/bimo.mjs uninstall              # Ownership-guarded (.bimo-managed.json) removal of BiMo-managed files
 ```
 
 | Exit Code | Meaning |

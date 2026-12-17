@@ -6,11 +6,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   RollbackFailedError,
+  UnsafePathError,
+  getCodexCacheRoot,
   getInstallDir,
   getLatestBackup,
   installPluginFiles,
-  readBackupMeta,
   restoreBackup,
+  restoreCodexCacheFromBackup,
+  safeUninstallPluginFiles,
+  verifyArchiveSha256,
   verifySha256Sums,
 } from '../scripts/install-plugin.mjs';
 
@@ -68,9 +72,9 @@ function compareSemver(a, b) {
   return 0;
 }
 
-function readInstalledPluginVersion() {
+function readPluginVersionFromDir(dir) {
   try {
-    const p = path.join(getInstallDir(), 'plugin.json');
+    const p = path.join(dir, 'plugin.json');
     if (fs.existsSync(p)) {
       const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
       if (typeof parsed.version === 'string') return parsed.version;
@@ -79,6 +83,48 @@ function readInstalledPluginVersion() {
     // ignore
   }
   return null;
+}
+
+function detectCodexCacheStatus() {
+  const cacheRoot = getCodexCacheRoot();
+  if (!fs.existsSync(cacheRoot)) {
+    return { installed: false, version: null, cacheDir: null, serverCjs: null };
+  }
+  // Support either direct plugin dir (<cacheRoot>/plugin.json) or versioned layout (<cacheRoot>/<ver>/plugin.json)
+  const directVer = readPluginVersionFromDir(cacheRoot);
+  if (directVer || fs.existsSync(path.join(cacheRoot, 'dist', 'server.cjs'))) {
+    const srv = path.join(cacheRoot, 'dist', 'server.cjs');
+    return {
+      installed: true,
+      version: directVer,
+      cacheDir: cacheRoot,
+      serverCjs: fs.existsSync(srv) ? srv : null,
+    };
+  }
+
+  const versionDirs = fs
+    .readdirSync(cacheRoot, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort((a, b) => compareSemver(b, a));
+
+  for (const verDir of versionDirs) {
+    const full = path.join(cacheRoot, verDir);
+    const srv = path.join(full, 'dist', 'server.cjs');
+    const ver =
+      readPluginVersionFromDir(path.join(full, '.codex-plugin')) ||
+      readPluginVersionFromDir(full) ||
+      verDir;
+    if (fs.existsSync(srv) || ver) {
+      return {
+        installed: true,
+        version: ver,
+        cacheDir: full,
+        serverCjs: fs.existsSync(srv) ? srv : null,
+      };
+    }
+  }
+  return { installed: false, version: null, cacheDir: null, serverCjs: null };
 }
 
 function findBinary(name) {
@@ -148,11 +194,11 @@ function probeWindowsSandbox() {
 
   if (build === null) {
     return {
-      status: 'needs_update_check',
+      status: 'unknown',
       build: null,
       ubr,
       displayVersion,
-      detail: 'Could not determine Windows build number; agy --sandbox requires Windows 11 24H2 (26100+) with Aug 2026+ update.',
+      detail: 'Unknown Windows build; agy --sandbox requires Windows 11 24H2 (26100+) with Aug 2026+ update.',
     };
   }
   if (build < WIN_SANDBOX_MIN_BUILD) {
@@ -161,24 +207,24 @@ function probeWindowsSandbox() {
       build,
       ubr,
       displayVersion,
-      detail: `Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''} < ${WIN_SANDBOX_MIN_BUILD}: agy --sandbox OS isolation is inactive.`,
+      detail: `Unsupported: Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''} < ${WIN_SANDBOX_MIN_BUILD} (agy --sandbox OS isolation inactive).`,
     };
   }
   if (build === WIN_SANDBOX_MIN_BUILD) {
     return {
-      status: 'needs_update_check',
+      status: 'unknown',
       build,
       ubr,
       displayVersion,
-      detail: `Windows 11 24H2 (build ${build}${Number.isFinite(ubr) ? `.${ubr}` : ''}): native agy --sandbox also requires the Aug 2026+ Windows update.`,
+      detail: `Unknown update level: Windows 11 24H2 (${build}${Number.isFinite(ubr) ? `.${ubr}` : ''}); cannot confirm Aug 2026+ update from build number alone.`,
     };
   }
   return {
-    status: 'supported',
+    status: 'compatible',
     build,
     ubr,
     displayVersion,
-    detail: `Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''}${Number.isFinite(ubr) ? `.${ubr}` : ''} meets Windows 11 24H2+ requirement.`,
+    detail: `Compatible: Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''}${Number.isFinite(ubr) ? `.${ubr}` : ''} >= 26100 (runtime enforcement unverified).`,
   };
 }
 
@@ -255,7 +301,7 @@ function probeMcpServer(serverCjsPath) {
         params: {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'bimo-doctor', version: '1.2.2' },
+          clientInfo: { name: 'bimo-doctor', version: '1.2.3' },
         },
       })}\n`,
     );
@@ -269,7 +315,6 @@ function probeCodexAuth(codexPath) {
       return;
     }
 
-    // Use official `codex login status` CLI subcommand rather than reading ~/.codex/auth.json
     const loginRes = runCommand(codexPath, ['login', 'status'], 6000);
     const statusOutput = `${loginRes.stdout || ''}\n${loginRes.stderr || ''}`.trim();
     if (loginRes.status !== 0) {
@@ -363,7 +408,7 @@ function probeCodexAuth(codexPath) {
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'bimo-doctor', version: '1.2.2' } },
+        params: { clientInfo: { name: 'bimo-doctor', version: '1.2.3' } },
       })}\n`,
     );
   });
@@ -393,17 +438,6 @@ function probeAgyAuth(agyPath) {
   }
 }
 
-function detectCodexPluginMeta(codexPath) {
-  if (!codexPath) return { codexInstalled: false, codexVersion: null };
-  const listRes = runCommand(codexPath, ['plugin', 'list'], 10_000);
-  const installed = listRes.status === 0 && /\bbimo\b/i.test(listRes.stdout || '');
-  const verMatch = (listRes.stdout || '').match(/\bbimo[^\r\n]*?(\d+\.\d+\.\d+)/i);
-  return {
-    codexInstalled: installed,
-    codexVersion: verMatch ? verMatch[1] : null,
-  };
-}
-
 async function runDoctor(options = {}) {
   const {
     ciMode = false,
@@ -424,104 +458,130 @@ async function runDoctor(options = {}) {
     hasMissingDep = true;
   }
 
-  const installDir = getInstallDir();
   const repoServer = path.join(ROOT, 'plugins', 'bimo', 'dist', 'server.cjs');
-  const installedServer = path.join(installDir, 'dist', 'server.cjs');
-  const probeTarget = ciMode || repoMode ? repoServer : installedServer;
-
-  if (fs.existsSync(probeTarget)) {
-    const mcpRes = await probeMcpServer(probeTarget);
-    if (mcpRes.ok) {
-      console.log(`[OK]   MCP Server (${mcpRes.detail})`);
+  if (ciMode || repoMode) {
+    if (fs.existsSync(repoServer)) {
+      const mcpRes = await probeMcpServer(repoServer);
+      if (mcpRes.ok) {
+        console.log(`[OK]   MCP Server (${mcpRes.detail})`);
+      } else {
+        console.log(`[FAIL] MCP Server (${mcpRes.detail})`);
+        hasFatal = true;
+      }
     } else {
-      console.log(`[FAIL] MCP Server (${mcpRes.detail})`);
+      console.log('[FAIL] Built repo server.cjs not found. Run: npm run build');
       hasFatal = true;
     }
-  } else {
-    console.log(
-      ciMode || repoMode
-        ? '[FAIL] Built repo server.cjs not found. Run: npm run build'
-        : `[FAIL] Installed plugin server.cjs not found at ${installedServer}. Run: node bin/bimo.mjs install`,
-    );
-    hasFatal = true;
-  }
-
-  if (ciMode) {
-    console.log('[INFO] CI mode: skipping live Codex/Antigravity user login & Windows registry checks');
-    if (hasMissingDep) return EXIT_MISSING_DEP;
-    return hasFatal ? EXIT_FATAL : EXIT_OK;
+    if (ciMode) {
+      console.log('[INFO] CI mode: skipping live Codex/Antigravity user login & Windows registry checks');
+      if (hasMissingDep) return EXIT_MISSING_DEP;
+      return hasFatal ? EXIT_FATAL : EXIT_OK;
+    }
   }
 
   const winSandbox = probeWindowsSandbox();
-  if (winSandbox.status === 'supported') {
+  if (winSandbox.status === 'verified' || winSandbox.status === 'compatible') {
     console.log(`[OK]   Windows Terminal Sandbox (${winSandbox.detail})`);
-  } else if (winSandbox.status === 'needs_update_check') {
-    console.log(`[WARN] Windows Terminal Sandbox (${winSandbox.detail})`);
-  } else if (winSandbox.status === 'unsupported') {
+  } else if (winSandbox.status === 'unknown' || winSandbox.status === 'unsupported') {
     console.log(`[WARN] Windows Terminal Sandbox (${winSandbox.detail})`);
   } else {
     console.log(`[INFO] OS: ${winSandbox.detail}`);
   }
 
-  if (!skipCodex && !skipCliChecks) {
-    const codexPath = findBinary('codex');
-    if (codexPath) {
-      const ver = runCommand(codexPath, ['--version'], 6000);
-      console.log(`[OK]   codex CLI ${(ver.stdout || '').trim() || 'installed'}`);
-      const auth = await probeCodexAuth(codexPath);
-      if (auth.status === 'ok') {
-        console.log(`[OK]   Codex auth (${auth.detail}, mode=${auth.authMode})`);
-        if (auth.authMode === 'api_key' || auth.planType === 'api') {
-          console.log(
-            '[WARN] Codex is authenticated via API key (pay-as-you-go billing). Run `codex login` with ChatGPT Plus if you intend subscription billing.',
-          );
-        }
-      } else if (auth.status === 'unauthenticated') {
-        console.log(`[WARN] Codex auth required: ${auth.detail}`);
-        needsAuth = true;
-      } else {
-        console.log(`[WARN] Codex auth: ${auth.detail}`);
-      }
-    } else {
-      console.log('[FAIL] codex CLI not found (install: npm i -g @openai/codex)');
-      hasMissingDep = true;
-    }
-  }
-
-  if (!skipAgy && !skipCliChecks) {
-    const agyPath = findBinary('agy');
-    if (agyPath) {
-      const verOut = (runCommand(agyPath, ['--version'], 6000).stdout || '').trim();
-      const verNum = verOut.match(/\d+\.\d+\.\d+/)?.[0] || verOut;
-      if (verNum && compareSemver(verNum, MIN_AGY_VERSION) < 0) {
-        console.log(
-          `[FAIL] agy CLI ${verNum} is older than minimum required ${MIN_AGY_VERSION} (run: agy update)`,
-        );
-        hasMissingDep = true;
-      } else {
-        console.log(`[OK]   agy CLI ${verNum || 'installed'} (>= ${MIN_AGY_VERSION})`);
-      }
-      const auth = probeAgyAuth(agyPath);
-      if (auth.status === 'ok') {
-        console.log(`[OK]   Antigravity auth (${auth.detail})`);
-      } else if (auth.status === 'unauthenticated') {
-        console.log(`[WARN] Antigravity auth required: ${auth.detail}`);
-        needsAuth = true;
-      } else {
-        console.log(`[WARN] Antigravity auth: ${auth.detail}`);
-      }
-    } else {
-      console.log('[FAIL] agy CLI not found (see https://antigravity.google/docs/cli)');
-      hasMissingDep = true;
-    }
-  }
-
+  // Independent Antigravity host check (skipped only if --skip-agy)
   if (!skipAgy) {
-    if (fs.existsSync(installDir)) {
-      console.log(`[OK]   Antigravity local plugin present (${readInstalledPluginVersion() || 'unknown'})`);
+    const installDir = getInstallDir();
+    const agyServer = path.join(installDir, 'dist', 'server.cjs');
+    const agyVer = readPluginVersionFromDir(installDir);
+
+    if (fs.existsSync(agyServer)) {
+      console.log(`[OK]   Antigravity plugin installed (${agyVer || 'unknown'})`);
+      const mcpRes = await probeMcpServer(agyServer);
+      if (mcpRes.ok) {
+        console.log(`[OK]   Antigravity MCP Server (${mcpRes.detail})`);
+      } else {
+        console.log(`[FAIL] Antigravity MCP Server (${mcpRes.detail})`);
+        hasFatal = true;
+      }
     } else {
-      console.log('[FAIL] Antigravity local plugin not installed');
+      console.log(`[FAIL] Antigravity plugin server.cjs not found at ${agyServer}. Run: node bin/bimo.mjs install`);
       hasFatal = true;
+    }
+
+    if (!skipCliChecks) {
+      const agyPath = findBinary('agy');
+      if (agyPath) {
+        const verOut = (runCommand(agyPath, ['--version'], 6000).stdout || '').trim();
+        const verNum = verOut.match(/\d+\.\d+\.\d+/)?.[0] || verOut;
+        if (verNum && compareSemver(verNum, MIN_AGY_VERSION) < 0) {
+          console.log(
+            `[FAIL] agy CLI ${verNum} is older than minimum required ${MIN_AGY_VERSION} (run: agy update)`,
+          );
+          hasMissingDep = true;
+        } else {
+          console.log(`[OK]   agy CLI ${verNum || 'installed'} (>= ${MIN_AGY_VERSION})`);
+        }
+        const auth = probeAgyAuth(agyPath);
+        if (auth.status === 'ok') {
+          console.log(`[OK]   Antigravity auth (${auth.detail})`);
+        } else if (auth.status === 'unauthenticated') {
+          console.log(`[WARN] Antigravity auth required: ${auth.detail}`);
+          needsAuth = true;
+        } else {
+          console.log(`[WARN] Antigravity auth: ${auth.detail}`);
+        }
+      } else {
+        console.log('[FAIL] agy CLI not found (see https://antigravity.google/docs/cli)');
+        hasMissingDep = true;
+      }
+    }
+  }
+
+  // Independent Codex host check (skipped only if --skip-codex)
+  if (!skipCodex) {
+    const codexCache = detectCodexCacheStatus();
+    if (codexCache.installed) {
+      console.log(`[OK]   Codex plugin cached (${codexCache.version || 'unknown'})`);
+      if (codexCache.serverCjs) {
+        const codexMcp = await probeMcpServer(codexCache.serverCjs);
+        if (codexMcp.ok) {
+          console.log(`[OK]   Codex MCP Server (${codexMcp.detail})`);
+        } else {
+          console.log(`[FAIL] Codex MCP Server (${codexMcp.detail})`);
+          hasFatal = true;
+        }
+      } else {
+        console.log('[FAIL] Codex cached plugin missing dist/server.cjs');
+        hasFatal = true;
+      }
+    } else {
+      console.log('[FAIL] Codex plugin cache for bimo@bimo not found (run: codex plugin add bimo@bimo)');
+      hasFatal = true;
+    }
+
+    if (!skipCliChecks) {
+      const codexPath = findBinary('codex');
+      if (codexPath) {
+        const ver = runCommand(codexPath, ['--version'], 6000);
+        console.log(`[OK]   codex CLI ${(ver.stdout || '').trim() || 'installed'}`);
+        const auth = await probeCodexAuth(codexPath);
+        if (auth.status === 'ok') {
+          console.log(`[OK]   Codex auth (${auth.detail}, mode=${auth.authMode})`);
+          if (auth.authMode === 'api_key' || auth.planType === 'api') {
+            console.log(
+              '[WARN] Codex is authenticated via API key (pay-as-you-go billing). Run `codex login` with ChatGPT Plus if you intend subscription billing.',
+            );
+          }
+        } else if (auth.status === 'unauthenticated') {
+          console.log(`[WARN] Codex auth required: ${auth.detail}`);
+          needsAuth = true;
+        } else {
+          console.log(`[WARN] Codex auth: ${auth.detail}`);
+        }
+      } else {
+        console.log('[FAIL] codex CLI not found (install: npm i -g @openai/codex)');
+        hasMissingDep = true;
+      }
     }
   }
 
@@ -538,7 +598,7 @@ async function fetchLatestRelease(explicitTag) {
   const res = await fetch(url, {
     headers: {
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'bimo-cli/1.2.2',
+      'User-Agent': 'bimo-cli/1.2.3',
     },
   });
   if (!res.ok) {
@@ -550,38 +610,88 @@ async function fetchLatestRelease(explicitTag) {
 
 async function downloadReleaseSourceCopy(release) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-release-'));
+  const assets = Array.isArray(release?.assets) ? release.assets : [];
+  const findAsset = (pred) => assets.find(pred);
+  const sumsAsset = findAsset((a) => a.name === 'SHA256SUMS.txt');
+  if (!sumsAsset?.browser_download_url) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    throw new Error(`Release ${release?.tag_name} is missing SHA256SUMS.txt`);
+  }
+
+  const downloadText = async (u) => {
+    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.2.3' } });
+    if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
+    return r.text();
+  };
+  const downloadBytes = async (u) => {
+    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.2.3' } });
+    if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
+    return Buffer.from(await r.arrayBuffer());
+  };
+
+  const sumsText = await downloadText(sumsAsset.browser_download_url);
+  const tagName = String(release?.tag_name || '');
+  const fullZipAsset = findAsset(
+    (a) =>
+      typeof a.name === 'string' &&
+      (a.name === `bimo-${tagName}.zip` || /^bimo-v.*\.zip$/i.test(a.name)),
+  );
+
+  if (fullZipAsset?.browser_download_url) {
+    const zipPath = path.join(tmpDir, fullZipAsset.name);
+    fs.writeFileSync(zipPath, await downloadBytes(fullZipAsset.browser_download_url));
+    verifyArchiveSha256(zipPath, sumsText, fullZipAsset.name);
+
+    const extractDir = path.join(tmpDir, 'extracted');
+    fs.mkdirSync(extractDir, { recursive: true });
+    const expandRes =
+      process.platform === 'win32'
+        ? spawnSync(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-Command',
+              `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+            ],
+            { encoding: 'utf8', windowsHide: true },
+          )
+        : spawnSync('unzip', ['-q', zipPath, '-d', extractDir], { encoding: 'utf8' });
+
+    if (expandRes.status !== 0) {
+      throw new Error(`Failed extracting release package: ${expandRes.stderr || expandRes.stdout}`);
+    }
+
+    const candidates = [
+      path.join(extractDir, 'plugins', 'bimo'),
+      path.join(extractDir, 'bimo'),
+      extractDir,
+    ];
+    const pluginCopy = candidates.find((c) => fs.existsSync(path.join(c, 'plugin.json')));
+    if (!pluginCopy) {
+      throw new Error('Extracted release archive missing plugins/bimo/plugin.json');
+    }
+    verifySha256Sums(path.join(pluginCopy, 'dist'), sumsText);
+    return { tmpDir, pluginCopy, tagName };
+  }
+
+  // Fallback for releases without full zip archive
   const pluginCopy = path.join(tmpDir, 'bimo');
   fs.cpSync(path.join(ROOT, 'plugins', 'bimo'), pluginCopy, { recursive: true });
   const distDir = path.join(pluginCopy, 'dist');
   fs.mkdirSync(distDir, { recursive: true });
 
-  const assets = Array.isArray(release?.assets) ? release.assets : [];
-  const findAssetUrl = (name) => assets.find((a) => a.name === name)?.browser_download_url;
-  const sumsUrl = findAssetUrl('SHA256SUMS.txt');
-  const serverUrl = findAssetUrl('server.cjs');
-  const appUrl = findAssetUrl('app.html');
-  if (!sumsUrl || !serverUrl || !appUrl) {
+  const serverAsset = findAsset((a) => a.name === 'server.cjs');
+  const appAsset = findAsset((a) => a.name === 'app.html');
+  if (!serverAsset?.browser_download_url || !appAsset?.browser_download_url) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-    throw new Error(`Release ${release?.tag_name} is missing server.cjs, app.html, or SHA256SUMS.txt`);
+    throw new Error(`Release ${tagName} is missing server.cjs or app.html`);
   }
 
-  const downloadText = async (u) => {
-    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.2.2' } });
-    if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
-    return r.text();
-  };
-  const downloadBytes = async (u) => {
-    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.2.2' } });
-    if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
-    return Buffer.from(await r.arrayBuffer());
-  };
-
-  const sumsText = await downloadText(sumsUrl);
-  fs.writeFileSync(path.join(distDir, 'server.cjs'), await downloadBytes(serverUrl));
-  fs.writeFileSync(path.join(distDir, 'app.html'), await downloadBytes(appUrl));
+  fs.writeFileSync(path.join(distDir, 'server.cjs'), await downloadBytes(serverAsset.browser_download_url));
+  fs.writeFileSync(path.join(distDir, 'app.html'), await downloadBytes(appAsset.browser_download_url));
   verifySha256Sums(distDir, sumsText);
 
-  const ver = String(release.tag_name || '').replace(/^v/, '');
+  const ver = tagName.replace(/^v/, '');
   if (ver) {
     for (const relManifest of ['plugin.json', path.join('.codex-plugin', 'plugin.json')]) {
       const mPath = path.join(pluginCopy, relManifest);
@@ -592,7 +702,7 @@ async function downloadReleaseSourceCopy(release) {
       }
     }
   }
-  return { tmpDir, pluginCopy };
+  return { tmpDir, pluginCopy, tagName };
 }
 
 function getArgValue(argv, flagName) {
@@ -609,18 +719,18 @@ async function main() {
   const flags = new Set(argv.filter((a) => a.startsWith('-')));
 
   if (cmd === 'help' || flags.has('--help') || flags.has('-h')) {
-    console.log(`BiMo Windows CLI (v1.2.2 Beta)
+    console.log(`BiMo Windows CLI (v1.2.3 Beta)
 Usage:
-  bimo install  [--remove-legacy] [--skip-codex] [--skip-agy]
-  bimo update   [--offline] [--from-release] [--version <tag>] [--remove-legacy] [--skip-codex] [--skip-agy]
-  bimo rollback [--skip-codex]
-  bimo uninstall [--skip-codex] [--skip-agy]
-  bimo doctor   [--ci] [--repo] [--skip-codex] [--skip-agy]
+  bimo install   [--remove-legacy] [--skip-codex] [--skip-agy] [--skip-cli-checks]
+  bimo update    [--offline] [--from-release] [--version <tag>] [--remove-legacy] [--skip-codex] [--skip-agy]
+  bimo rollback  [--skip-codex]
+  bimo uninstall [--skip-codex] [--skip-agy] [--skip-cli-checks]
+  bimo doctor    [--ci] [--repo] [--skip-codex] [--skip-agy] [--skip-cli-checks]
 
 Exit codes:
-  0  All requested hosts & checks passed
-  1  Installation or MCP probe failed
-  2  Partial success (e.g. one host failed/locked)
+  0  All targeted hosts & checks passed
+  1  Installation, uninstall guard, or MCP probe failed
+  2  Partial success (one host succeeded, another failed/locked)
   3  Missing required dependency (Node < 20, missing CLI, AGY < 1.5.22)
   4  Installed cleanly, awaiting CLI authentication
   5  Installation failed and automatic rollback also failed`);
@@ -654,16 +764,35 @@ Exit codes:
       meta = res.meta;
       console.log(`[rollback] Restored Antigravity plugin from ${latest} -> ${res.installDir}`);
     } catch (err) {
+      if (err instanceof UnsafePathError) {
+        console.error('[rollback] Safety error:', err.message);
+        process.exit(EXIT_FATAL);
+      }
       console.error('[rollback] Antigravity restore failed:', err instanceof Error ? err.message : String(err));
       process.exit(EXIT_ROLLBACK_FAILED);
     }
 
     if (!skipCodex && meta?.codexInstalled) {
+      const restoredLocalCache = restoreCodexCacheFromBackup(latest);
+      if (restoredLocalCache) {
+        console.log(`[rollback] Restored Codex cache snapshot (${meta.codexVersion || 'unknown'}).`);
+      }
       const codexPath = findBinary('codex');
       if (codexPath) {
+        const refArgs =
+          meta.codexVersion && /^\d+\.\d+\.\d+$/.test(meta.codexVersion)
+            ? ['--ref', `v${meta.codexVersion}`]
+            : [];
+        if (refArgs.length > 0) {
+          let mktRb = runCommand(codexPath, ['plugin', 'marketplace', 'add', 'XShuyeX/BiMo', ...refArgs], 30_000);
+          if (mktRb.status !== 0 && /already/i.test(`${mktRb.stderr || ''}\n${mktRb.stdout || ''}`)) {
+            runCommand(codexPath, ['plugin', 'marketplace', 'remove', 'bimo'], 15_000);
+            mktRb = runCommand(codexPath, ['plugin', 'marketplace', 'add', 'XShuyeX/BiMo', ...refArgs], 30_000);
+          }
+        }
         const res = runCommand(codexPath, ['plugin', 'add', 'bimo@bimo'], 30_000);
         if (res.status === 0) {
-          console.log('[rollback] Reconciled Codex plugin bimo@bimo.');
+          console.log(`[rollback] Reconciled Codex plugin bimo@bimo${meta.codexVersion ? ` (v${meta.codexVersion})` : ''}.`);
         } else {
           console.error('[rollback] Antigravity restored, but Codex reconciliation hit a lock/error. Close Codex Desktop and run `codex plugin add bimo@bimo`.');
           process.exit(EXIT_PARTIAL);
@@ -674,15 +803,20 @@ Exit codes:
   }
 
   if (cmd === 'uninstall') {
-    const installDir = getInstallDir();
     let agyFailed = false;
     let codexFailed = false;
-    if (!skipAgy && fs.existsSync(installDir)) {
+    if (!skipAgy) {
       try {
-        fs.rmSync(installDir, { recursive: true, force: true });
-        console.log(`[uninstall] Removed Antigravity plugin: ${installDir}`);
+        const res = safeUninstallPluginFiles();
+        if (res.skippedMissing) {
+          console.log('[uninstall] Antigravity plugin directory already absent.');
+        } else if (res.leftUnmanagedFiles) {
+          console.log('[uninstall] Removed BiMo-managed files; preserved non-BiMo user files in directory.');
+        } else {
+          console.log(`[uninstall] Safely removed Antigravity BiMo plugin.`);
+        }
       } catch (err) {
-        console.error('[uninstall] Failed removing Antigravity plugin:', err instanceof Error ? err.message : String(err));
+        console.error('[uninstall] Refused or failed removing Antigravity plugin:', err instanceof Error ? err.message : String(err));
         agyFailed = true;
       }
     }
@@ -726,18 +860,18 @@ Exit codes:
 
     let sourceDir = undefined;
     let releaseTmpDir = null;
+    let targetCodexRef = getArgValue(argv, '--version');
     if (cmd === 'update' && !flags.has('--offline')) {
-      const explicitTag = getArgValue(argv, '--version');
       try {
-        const latestRel = await fetchLatestRelease(explicitTag || undefined);
-        const remoteVer = String(latestRel?.tag_name || '').replace(/^v/, '');
-        const localVer = readInstalledPluginVersion() || '0.0.0';
+        const latestRel = await fetchLatestRelease(targetCodexRef || undefined);
+        const localVer = readPluginVersionFromDir(getInstallDir()) || '0.0.0';
         console.log(`[update] Remote release: ${latestRel?.tag_name || 'unknown'} | Local installed: v${localVer}`);
-        if (flags.has('--from-release') || explicitTag) {
+        if (flags.has('--from-release') || targetCodexRef) {
           const downloaded = await downloadReleaseSourceCopy(latestRel);
           releaseTmpDir = downloaded.tmpDir;
           sourceDir = downloaded.pluginCopy;
-          console.log(`[update] Downloaded and verified SHA-256 checksums for ${latestRel.tag_name}.`);
+          targetCodexRef = downloaded.tagName || targetCodexRef;
+          console.log(`[update] Downloaded and verified SHA-256 checksums for ${targetCodexRef}.`);
         }
       } catch (err) {
         console.log(`[warn] Release check/download skipped: ${err instanceof Error ? err.message : String(err)}`);
@@ -747,7 +881,7 @@ Exit codes:
       }
     }
 
-    const codexBefore = detectCodexPluginMeta(codexPath);
+    const codexBefore = detectCodexCacheStatus();
     let agyOk = skipAgy;
     let agyErr = false;
     let codexOk = skipCodex;
@@ -759,7 +893,7 @@ Exit codes:
         const res = installPluginFiles({
           sourceDir,
           removeLegacy: flags.has('--remove-legacy'),
-          codexMeta: codexBefore,
+          codexMeta: { codexInstalled: codexBefore.installed, codexVersion: codexBefore.version },
         });
         lastBackupDir = res.backupDir;
         console.log(`[${cmd}] Antigravity plugin ready: ${res.installDir}`);
@@ -806,7 +940,15 @@ Exit codes:
 
     if (!skipCodex && !skipCliChecks) {
       if (codexPath) {
-        const mktRes = runCommand(codexPath, ['plugin', 'marketplace', 'add', 'XShuyeX/BiMo'], 30_000);
+        const mktArgs = ['plugin', 'marketplace', 'add', 'XShuyeX/BiMo'];
+        if (targetCodexRef) {
+          mktArgs.push('--ref', targetCodexRef);
+        }
+        let mktRes = runCommand(codexPath, mktArgs, 30_000);
+        if (mktRes.status !== 0 && targetCodexRef && /already/i.test(`${mktRes.stderr || ''}\n${mktRes.stdout || ''}`)) {
+          runCommand(codexPath, ['plugin', 'marketplace', 'remove', 'bimo'], 15_000);
+          mktRes = runCommand(codexPath, mktArgs, 30_000);
+        }
         if (mktRes.status !== 0) {
           console.log('[fail] codex plugin marketplace add:', (mktRes.stderr || mktRes.stdout || '').trim());
           codexErr = true;
@@ -831,13 +973,13 @@ Exit codes:
 
     const diagCode = await runDoctor({ skipCodex, skipAgy, skipCliChecks });
 
-    if (agyErr && codexErr) process.exit(EXIT_FATAL);
-    if (agyErr || codexErr) {
-      // If Codex failed after Antigravity succeeded during update, keep exact partial code
-      process.exit(EXIT_PARTIAL);
-    }
+    // Precedence fix: missing required CLI takes priority over partial/warning codes
     if (!skipCliChecks && ((!skipAgy && !agyPath) || (!skipCodex && !codexPath))) {
       process.exit(EXIT_MISSING_DEP);
+    }
+    if (agyErr && codexErr) process.exit(EXIT_FATAL);
+    if (agyErr || codexErr) {
+      process.exit(EXIT_PARTIAL);
     }
     if (diagCode !== EXIT_OK) {
       process.exit(diagCode);

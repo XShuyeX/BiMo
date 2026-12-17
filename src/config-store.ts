@@ -23,6 +23,66 @@ export function resolveDataDir(cliArg?: string): string {
   return path.join(os.homedir(), '.bimo');
 }
 
+function sleepSync(ms: number): void {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback wait
+    }
+  }
+}
+
+function withFileLock<T>(lockPath: string, fn: () => T): T {
+  const dir = path.dirname(lockPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const staleMs = 10_000;
+  let fd: number | null = null;
+
+  for (let attempt = 0; attempt < 150; attempt++) {
+    try {
+      fd = fs.openSync(lockPath, 'wx');
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') {
+        throw err;
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // lock released concurrently
+      }
+      sleepSync(10);
+    }
+  }
+
+  if (fd === null) {
+    throw new Error(`Timed out acquiring lock: ${path.basename(lockPath)}`);
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function atomicWriteJson(filePath: string, payload: unknown): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -88,8 +148,8 @@ export class ConfigStore {
       const parsed = JSON.parse(raw) as Partial<OrchestratorConfig>;
       return normalizeConfig(parsed);
     } catch (err) {
-      console.error('[bimo] Failed to load config.json, falling back to defaults:', err);
-      return normalizeConfig(DEFAULT_CONFIG);
+      console.error('[bimo] Failed to load config.json, falling back to safe Off state:', err);
+      return normalizeConfig({ ...DEFAULT_CONFIG, active: false });
     }
   }
 
@@ -127,15 +187,17 @@ export class ConfigStore {
     try {
       this.ensureDir();
       const targetPath = this.getHistoryPath(workingDir);
-      const existing = this.loadAllRunsRaw(workingDir);
-      existing.push(record);
-      const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
-      const body =
-        trimmed.map((item) => JSON.stringify(item)).join('\n') +
-        (trimmed.length > 0 ? '\n' : '');
-      const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmpPath, body, 'utf8');
-      fs.renameSync(tmpPath, targetPath);
+      withFileLock(`${targetPath}.lock`, () => {
+        const existing = this.loadAllRunsRaw(workingDir);
+        existing.push(record);
+        const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
+        const body =
+          trimmed.map((item) => JSON.stringify(item)).join('\n') +
+          (trimmed.length > 0 ? '\n' : '');
+        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmpPath, body, 'utf8');
+        fs.renameSync(tmpPath, targetPath);
+      });
     } catch (err) {
       console.error('[bimo] Failed to append run history:', err);
     }
@@ -154,10 +216,12 @@ export class ConfigStore {
   public clearHistory(workingDir?: string): boolean {
     try {
       const targetPath = this.getHistoryPath(workingDir);
-      if (fs.existsSync(targetPath)) {
-        fs.unlinkSync(targetPath);
-      }
-      return !fs.existsSync(targetPath);
+      return withFileLock(`${targetPath}.lock`, () => {
+        if (fs.existsSync(targetPath)) {
+          fs.unlinkSync(targetPath);
+        }
+        return !fs.existsSync(targetPath);
+      });
     } catch (err) {
       console.error('[bimo] Failed to clear run history:', err);
       return false;
@@ -170,10 +234,12 @@ export class ConfigStore {
 
   public clearLegacyHistory(): boolean {
     try {
-      if (fs.existsSync(this.legacyHistoryPath)) {
-        fs.unlinkSync(this.legacyHistoryPath);
-      }
-      return !fs.existsSync(this.legacyHistoryPath);
+      return withFileLock(`${this.legacyHistoryPath}.lock`, () => {
+        if (fs.existsSync(this.legacyHistoryPath)) {
+          fs.unlinkSync(this.legacyHistoryPath);
+        }
+        return !fs.existsSync(this.legacyHistoryPath);
+      });
     } catch (err) {
       console.error('[bimo] Failed to clear legacy run history:', err);
       return false;

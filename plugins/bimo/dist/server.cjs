@@ -17164,9 +17164,11 @@ function resolveEffectivePermissions(perms) {
 var MAX_CONTEXT_BRIEF_CHARS = 300;
 var MIN_REVIEW_ROUNDS = 1;
 var MAX_REVIEW_ROUNDS = 10;
+var MIN_SUPERVISE_EXEC_ROUNDS = 2;
 var DEFAULT_CONFIG = {
   active: true,
   orchestratorEnabled: false,
+  lockOrchestration: true,
   saveHistory: false,
   normal: {
     provider: "gpt",
@@ -17301,7 +17303,10 @@ function normalizeConfig(input) {
   }
   const decisionMode = raw.decisionMode === "compare" || raw.decisionMode === "supervise" ? raw.decisionMode : "collaborate";
   const rawRounds = typeof raw.maxRounds === "number" && Number.isFinite(raw.maxRounds) ? Math.round(raw.maxRounds) : DEFAULT_CONFIG.maxRounds;
-  const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(MIN_REVIEW_ROUNDS, rawRounds));
+  const hasAnyExecutor = executionModels.gpt.enabled || executionModels.gemini.enabled;
+  const minAllowedRounds = orchestratorEnabled && decisionMode === "supervise" && hasAnyExecutor ? MIN_SUPERVISE_EXEC_ROUNDS : MIN_REVIEW_ROUNDS;
+  const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(minAllowedRounds, rawRounds));
+  const lockOrchestration = typeof raw.lockOrchestration === "boolean" ? raw.lockOrchestration : DEFAULT_CONFIG.lockOrchestration;
   const executionStrategy = raw.executionStrategy === "compare" ? "compare" : "split";
   const permissions = normalizePermissions(raw.permissions);
   const saveHistory = raw.saveHistory === true;
@@ -17316,6 +17321,7 @@ function normalizeConfig(input) {
   return {
     active,
     orchestratorEnabled,
+    lockOrchestration,
     saveHistory,
     normal: {
       provider: normalProvider,
@@ -17382,6 +17388,7 @@ function sanitizeConfigForModel(config2) {
   return {
     active: config2.active,
     orchestratorEnabled: config2.orchestratorEnabled,
+    lockOrchestration: config2.lockOrchestration,
     saveHistory: config2.saveHistory,
     normal: config2.normal,
     decisionOrder: config2.decisionOrder,
@@ -17495,6 +17502,57 @@ function resolveDataDir(cliArg) {
   }
   return import_node_path.default.join(import_node_os.default.homedir(), ".bimo");
 }
+function sleepSync(ms) {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+    }
+  }
+}
+function withFileLock(lockPath, fn) {
+  const dir = import_node_path.default.dirname(lockPath);
+  import_node_fs.default.mkdirSync(dir, { recursive: true });
+  const staleMs = 1e4;
+  let fd = null;
+  for (let attempt = 0; attempt < 150; attempt++) {
+    try {
+      fd = import_node_fs.default.openSync(lockPath, "wx");
+      break;
+    } catch (err) {
+      const code = err?.code;
+      if (code !== "EEXIST") {
+        throw err;
+      }
+      try {
+        const stat = import_node_fs.default.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          import_node_fs.default.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+      }
+      sleepSync(10);
+    }
+  }
+  if (fd === null) {
+    throw new Error(`Timed out acquiring lock: ${import_node_path.default.basename(lockPath)}`);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      import_node_fs.default.closeSync(fd);
+    } catch {
+    }
+    try {
+      import_node_fs.default.unlinkSync(lockPath);
+    } catch {
+    }
+  }
+}
 function atomicWriteJson(filePath, payload) {
   const dir = import_node_path.default.dirname(filePath);
   import_node_fs.default.mkdirSync(dir, { recursive: true });
@@ -17547,8 +17605,8 @@ var ConfigStore = class {
       const parsed = JSON.parse(raw);
       return normalizeConfig(parsed);
     } catch (err) {
-      console.error("[bimo] Failed to load config.json, falling back to defaults:", err);
-      return normalizeConfig(DEFAULT_CONFIG);
+      console.error("[bimo] Failed to load config.json, falling back to safe Off state:", err);
+      return normalizeConfig({ ...DEFAULT_CONFIG, active: false });
     }
   }
   saveConfig(input) {
@@ -17582,13 +17640,15 @@ var ConfigStore = class {
     try {
       this.ensureDir();
       const targetPath = this.getHistoryPath(workingDir);
-      const existing = this.loadAllRunsRaw(workingDir);
-      existing.push(record2);
-      const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
-      const body = trimmed.map((item) => JSON.stringify(item)).join("\n") + (trimmed.length > 0 ? "\n" : "");
-      const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-      import_node_fs.default.writeFileSync(tmpPath, body, "utf8");
-      import_node_fs.default.renameSync(tmpPath, targetPath);
+      withFileLock(`${targetPath}.lock`, () => {
+        const existing = this.loadAllRunsRaw(workingDir);
+        existing.push(record2);
+        const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
+        const body = trimmed.map((item) => JSON.stringify(item)).join("\n") + (trimmed.length > 0 ? "\n" : "");
+        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+        import_node_fs.default.writeFileSync(tmpPath, body, "utf8");
+        import_node_fs.default.renameSync(tmpPath, targetPath);
+      });
     } catch (err) {
       console.error("[bimo] Failed to append run history:", err);
     }
@@ -17604,10 +17664,12 @@ var ConfigStore = class {
   clearHistory(workingDir) {
     try {
       const targetPath = this.getHistoryPath(workingDir);
-      if (import_node_fs.default.existsSync(targetPath)) {
-        import_node_fs.default.unlinkSync(targetPath);
-      }
-      return !import_node_fs.default.existsSync(targetPath);
+      return withFileLock(`${targetPath}.lock`, () => {
+        if (import_node_fs.default.existsSync(targetPath)) {
+          import_node_fs.default.unlinkSync(targetPath);
+        }
+        return !import_node_fs.default.existsSync(targetPath);
+      });
     } catch (err) {
       console.error("[bimo] Failed to clear run history:", err);
       return false;
@@ -17618,10 +17680,12 @@ var ConfigStore = class {
   }
   clearLegacyHistory() {
     try {
-      if (import_node_fs.default.existsSync(this.legacyHistoryPath)) {
-        import_node_fs.default.unlinkSync(this.legacyHistoryPath);
-      }
-      return !import_node_fs.default.existsSync(this.legacyHistoryPath);
+      return withFileLock(`${this.legacyHistoryPath}.lock`, () => {
+        if (import_node_fs.default.existsSync(this.legacyHistoryPath)) {
+          import_node_fs.default.unlinkSync(this.legacyHistoryPath);
+        }
+        return !import_node_fs.default.existsSync(this.legacyHistoryPath);
+      });
     } catch (err) {
       console.error("[bimo] Failed to clear legacy run history:", err);
       return false;
@@ -17652,6 +17716,7 @@ var ConfigStore = class {
 };
 
 // src/orchestrator.ts
+var import_node_crypto2 = __toESM(require("node:crypto"), 1);
 function makeRunId() {
   return `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -17702,27 +17767,78 @@ function parseDecisionCard(raw) {
     finalAnswer: typeof obj.finalAnswer === "string" ? obj.finalAnswer.trim() : typeof obj.directAnswer === "string" ? obj.directAnswer.trim() : void 0
   };
 }
-function parseCollaborateRound2(raw) {
+function computeProposalId(card) {
+  const canonical = JSON.stringify({
+    stance: card.stance.trim(),
+    plan: card.plan,
+    risks: card.risks,
+    gptSubtasks: card.gptSubtasks,
+    geminiSubtasks: card.geminiSubtasks,
+    finalAnswer: card.finalAnswer?.trim() ?? ""
+  });
+  return `prop_${import_node_crypto2.default.createHash("sha256").update(canonical).digest("hex").slice(0, 10)}`;
+}
+function hasSubstantiveProposal(card) {
+  return card.plan.some((step) => step.trim().length > 0) || Boolean(card.finalAnswer && card.finalAnswer.trim().length > 0);
+}
+function parseCollaborateReview(raw, expectedProposalId, expectedPlan = []) {
   const obj = extractJsonObject(raw);
-  if (!obj || typeof obj.agreed !== "boolean") {
+  if (!obj) {
     return {
       valid: false,
       agreed: false,
-      edits: ['Collaborator output missing valid JSON object or boolean "agreed" field'],
-      mergedPlan: raw.trim() ? [raw.trim().slice(0, 600)] : [],
-      gptSubtasks: [],
-      geminiSubtasks: [],
-      finalAnswer: void 0
+      proposalId: "",
+      edits: ["Collaborator review output missing valid JSON object"],
+      requiredChanges: []
+    };
+  }
+  const proposalId = typeof obj.proposalId === "string" ? obj.proposalId.trim() : "";
+  if (typeof obj.agreed !== "boolean" || !proposalId || !isStringArrayStrict(obj.edits)) {
+    return {
+      valid: false,
+      agreed: false,
+      proposalId,
+      edits: ['Review JSON must include string "proposalId", boolean "agreed", and string[] "edits"'],
+      requiredChanges: []
+    };
+  }
+  if (obj.requiredChanges !== void 0 && !isStringArrayStrict(obj.requiredChanges)) {
+    return {
+      valid: false,
+      agreed: false,
+      proposalId,
+      edits: ['"requiredChanges" must be an array of strings'],
+      requiredChanges: []
+    };
+  }
+  const edits = obj.edits.map((s) => s.trim()).filter((s) => s.length > 0);
+  const requiredChanges = obj.requiredChanges ? obj.requiredChanges.map((s) => s.trim()).filter((s) => s.length > 0) : [];
+  if (proposalId !== expectedProposalId) {
+    return {
+      valid: false,
+      agreed: false,
+      proposalId,
+      edits: [`Reviewed proposalId "${proposalId}" does not match candidate "${expectedProposalId}"`],
+      requiredChanges
+    };
+  }
+  const suppliedPlan = obj.mergedPlan !== void 0 ? toStringArray(obj.mergedPlan) : obj.plan !== void 0 ? toStringArray(obj.plan) : null;
+  const planChanged = suppliedPlan !== null && JSON.stringify(suppliedPlan) !== JSON.stringify(expectedPlan);
+  if (obj.agreed && (requiredChanges.length > 0 || planChanged)) {
+    return {
+      valid: true,
+      agreed: false,
+      proposalId,
+      edits: edits.length > 0 ? edits : ["Reviewer proposed changes while marking agreed=true"],
+      requiredChanges: requiredChanges.length > 0 ? requiredChanges : suppliedPlan ?? []
     };
   }
   return {
     valid: true,
-    agreed: obj.agreed === true,
-    edits: toStringArray(obj.edits),
-    mergedPlan: toStringArray(obj.mergedPlan ?? obj.plan),
-    gptSubtasks: toStringArray(obj.gptSubtasks),
-    geminiSubtasks: toStringArray(obj.geminiSubtasks),
-    finalAnswer: typeof obj.finalAnswer === "string" ? obj.finalAnswer.trim() : void 0
+    agreed: obj.agreed,
+    proposalId,
+    edits,
+    requiredChanges
   };
 }
 function isStringArrayStrict(val) {
@@ -17815,19 +17931,49 @@ function formatPlanText(card) {
   }
   return lines.join("\n\n").trim() || card.finalAnswer || card.stance;
 }
-function splitSubtasks(card, task) {
-  const planLines = card.plan.length > 0 ? card.plan.join("\n- ") : card.stance || task;
+function buildReworkExcerpt(previousOutput, fixes, maxLen = 4e3) {
+  const text = previousOutput.trim();
+  if (text.length <= maxLen) return text;
+  const head = text.slice(0, 1800);
+  const tail = text.slice(-1400);
+  const tokens = fixes.join(" ").split(/[^a-zA-Z0-9_\u4e00-\u9fff]+/).map((t) => t.trim()).filter((t) => t.length >= 2).slice(0, 12);
+  const middleLines = [];
+  if (tokens.length > 0) {
+    const midSlice = text.slice(1800, text.length - 1400);
+    for (const line of midSlice.split(/\r?\n/)) {
+      if (tokens.some((tok) => line.toLowerCase().includes(tok.toLowerCase()))) {
+        middleLines.push(line);
+        if (middleLines.join("\n").length >= 700) break;
+      }
+    }
+  }
+  return [
+    head,
+    middleLines.length > 0 ? `
+... [matched issue context] ...
+${middleLines.join("\n")}
+... [omitted middle excerpt] ...
+` : `
+... [${text.length - 3200} chars omitted] ...
+`,
+    tail
+  ].join("");
+}
+function splitSubtasks(card, taskContext) {
+  const planLines = card.plan.length > 0 ? card.plan.join("\n- ") : card.stance || taskContext;
   const gptItems = card.gptSubtasks.length > 0 ? card.gptSubtasks : ["\u8D1F\u8D23\u903B\u8F91\u4E25\u8C28\u6027\u6838\u67E5\u3001\u8FB9\u754C\u6761\u4EF6\u6821\u9A8C\u4E0E\u7ED3\u6784\u5316\u5173\u952E\u6BB5\u843D\u8F93\u51FA"];
   const geminiItems = card.geminiSubtasks.length > 0 ? card.geminiSubtasks : ["\u8D1F\u8D23\u6574\u4F53\u5185\u5BB9\u6574\u5408\u3001\u8868\u8FBE\u6DA6\u8272\u4E0E\u6613\u8BFB\u6027\u7EC4\u7EC7"];
   return {
-    gptTask: `\u603B\u4EFB\u52A1\uFF1A${task}
+    gptTask: `${taskContext}
+
 \u65E2\u5B9A\u89C4\u5212\uFF1A
 - ${planLines}
 
 \u4F60\uFF08GPT \u6267\u884C\u8282\u70B9\uFF09\u7684\u5B50\u4EFB\u52A1\uFF1A
 - ${gptItems.join("\n- ")}
 \u8BF7\u76F4\u63A5\u8F93\u51FA\u9AD8\u8D28\u91CF\u6210\u54C1\uFF0C\u4FDD\u6301\u7CBE\u70BC\u3002`,
-    geminiTask: `\u603B\u4EFB\u52A1\uFF1A${task}
+    geminiTask: `${taskContext}
+
 \u65E2\u5B9A\u89C4\u5212\uFF1A
 - ${planLines}
 
@@ -17899,7 +18045,7 @@ async function runOrchestration(input) {
 - ${revisionFeedback2.fixes.join("\n- ")}
 
 \u4E0A\u4E00\u7248\u4EA4\u4ED8\u53C2\u8003\uFF1A
-${revisionFeedback2.previousOutput.slice(0, 1500)}` : "";
+${buildReworkExcerpt(revisionFeedback2.previousOutput, revisionFeedback2.fixes)}` : "";
     const execRoundNum = revisionFeedback2?.round ?? 1;
     if (activeExecutors.length === 0) {
       return approvedCards.map((item, idx) => ({
@@ -18039,7 +18185,7 @@ ${planText}${revisionSuffix}
       return results;
     }
     const runSplitItem = async (item, idx) => {
-      const splitBase = splitSubtasks(item.card, task);
+      const splitBase = splitSubtasks(item.card, compactTask);
       const gptTask = `${splitBase.gptTask}${revisionSuffix}`;
       const geminiTask = `${splitBase.geminiTask}${revisionSuffix}`;
       let gptRes;
@@ -18342,8 +18488,8 @@ ${geminiRes.text}`
         ceilingConfig
       )
     ]);
-    let cardA = parseDecisionCard(r1A.text);
-    let cardB = parseDecisionCard(r1B.text);
+    const cardA = parseDecisionCard(r1A.text);
+    const cardB = parseDecisionCard(r1B.text);
     steps.push(
       {
         stage: "decision",
@@ -18367,27 +18513,76 @@ ${geminiRes.text}`
       }
     );
     let consensusCard = cardA;
+    let approvedProposalId = "";
     let consensusStatus = "DISAGREEMENT";
     let consensusApproved = false;
     let roundsUsed = 0;
     let lastRoundInvalid = false;
     const disagreementLog = [];
-    const makeReviewPrompt = (selfCard, peerName, peerCard, reviewRound) => `${compactTask}
-
-\u7B2C ${reviewRound}/${config2.maxRounds} \u6B21\u4E92\u5BA1\uFF1A
-\u4F60\u7684\u5F53\u524D\u5361\u7247\uFF1A${JSON.stringify({ stance: selfCard.stance, plan: selfCard.plan, risks: selfCard.risks })}
-\u540C\u4F34\uFF08${peerName}\uFF09\u7684\u5F53\u524D\u5361\u7247\uFF1A${JSON.stringify({ stance: peerCard.stance, plan: peerCard.plan, risks: peerCard.risks })}
-
-\u8BF7\u53EA\u9488\u5BF9\u5DEE\u5F02\u70B9\u505A\u5BA1\u67E5\u878D\u5408\uFF1A\u82E5\u4F60\u8BA4\u53EF\u8BE5\u878D\u5408\u65B9\u6848\u5373\u53EF\u5C06 agreed \u8BBE\u4E3A true\uFF0C\u5426\u5219\u8BBE\u4E3A false \u5E76\u5728 edits \u5199\u660E\u5206\u6B67\u70B9\u3002\u4E25\u683C\u8F93\u51FA JSON\uFF1A
-{"agreed":true,"edits":["\u5438\u7EB3/\u5206\u6B67\u8BF4\u660E"],"mergedPlan":["\u6B65\u9AA41","\u6B65\u9AA42"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u878D\u5408\u540E\u7684\u5B8C\u6574\u6700\u7EC8\u56DE\u7B54"'}}`;
     for (let reviewRound = 1; reviewRound <= config2.maxRounds; reviewRound++) {
+      const synthesizer = reviewRound % 2 === 1 ? first : second;
+      const synthLabel = reviewRound % 2 === 1 ? firstLabel : secondLabel;
+      const synthPrompt = `${compactTask}
+
+\u8BF7\u6574\u5408\u4EE5\u4E0B\u53CC\u65B9\u63D0\u6848${disagreementLog.length > 0 ? "\u4E0E\u4E0A\u4E00\u8F6E\u5BA1\u6838\u4FEE\u6539\u610F\u89C1" : ""}\uFF0C\u751F\u6210\u5355\u4E00\u7EDF\u4E00\u5019\u9009\u65B9\u6848 V${reviewRound}\uFF08\u4F9B\u53CC\u65B9\u5171\u540C\u5BA1\u6838\uFF09\uFF0C\u4E25\u683C\u8F93\u51FA\u975E\u7A7A JSON\uFF1A
+- ${firstLabel} \u521D\u7A3F\uFF1A${JSON.stringify(cardA)}
+- ${secondLabel} \u521D\u7A3F\uFF1A${JSON.stringify(cardB)}
+${disagreementLog.length > 0 ? `- \u524D\u8F6E\u5BA1\u6838\u53CD\u9988\uFF1A
+${disagreementLog.slice(-3).join("\n")}` : ""}
+
+\u8F93\u51FA JSON\uFF1A
+{"stance":"\u7EDF\u4E00\u7ED3\u8BBA","plan":["\u6B65\u9AA41","\u6B65\u9AA42"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u7EDF\u4E00\u7684\u5B8C\u6574\u6700\u7EC8\u56DE\u7B54"'}}`;
+      const synthRes = await runner.run(
+        {
+          provider: synthesizer.provider,
+          model: synthesizer.slot.model,
+          effort: synthesizer.slot.effort,
+          prompt: synthPrompt
+        },
+        readOnlyConfig,
+        ceilingConfig
+      );
+      const candidateCard = parseDecisionCard(synthRes.text);
+      const proposalId = computeProposalId(candidateCard);
+      roundsUsed = reviewRound;
+      steps.push({
+        stage: "decision",
+        provider: synthesizer.provider,
+        model: synthesizer.slot.model,
+        effort: synthesizer.slot.effort,
+        role: `\u5019\u9009\u65B9\u6848 V${reviewRound} (${synthLabel})`,
+        round: reviewRound,
+        durationMs: synthRes.durationMs,
+        summary: `${proposalId}: ${candidateCard.stance || synthRes.text.slice(0, 80)}`
+      });
+      if (!hasSubstantiveProposal(candidateCard)) {
+        lastRoundInvalid = true;
+        disagreementLog.push(`\u7B2C ${reviewRound} \u6B21\u5BA1\u6838\uFF1A\u5019\u9009\u65B9\u6848 ${proposalId} \u5185\u5BB9\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u786E\u8BA4\u3002`);
+        continue;
+      }
+      const candidatePayload = JSON.stringify({
+        proposalId,
+        stance: candidateCard.stance,
+        plan: candidateCard.plan,
+        risks: candidateCard.risks,
+        gptSubtasks: candidateCard.gptSubtasks,
+        geminiSubtasks: candidateCard.geminiSubtasks,
+        ...candidateCard.finalAnswer ? { finalAnswer: candidateCard.finalAnswer } : {}
+      });
+      const reviewCandidatePrompt = `${compactTask}
+
+\u7B2C ${reviewRound}/${config2.maxRounds} \u6B21\u4E92\u5BA1 \u2014\u2014 \u8BF7\u5BA1\u6838\u4E0B\u65B9\u540C\u4E00\u4EFD\u5019\u9009\u65B9\u6848\uFF08\u7248\u672C ${proposalId}\uFF09\uFF1A
+${candidatePayload}
+
+\u82E5\u4F60\u5B8C\u5168\u8BA4\u53EF\u8BE5\u7248\u672C\uFF08\u4E0D\u5F97\u518D\u9644\u5E26\u672A\u89E3\u51B3\u4FEE\u6539\uFF09\uFF0C\u5C06 "agreed" \u8BBE\u4E3A true \u4E14 "requiredChanges" \u7F6E\u7A7A\u6570\u7EC4 []\uFF1B\u5426\u5219\u8BBE\u4E3A false \u5E76\u5217\u51FA "requiredChanges"\u3002\u5FC5\u987B\u56DE\u4F20\u5B8C\u5168\u4E00\u81F4\u7684 "proposalId"\uFF1A
+{"proposalId":"${proposalId}","agreed":true,"edits":["\u5BA1\u6838\u610F\u89C1"],"requiredChanges":[]}`;
       const [rA, rB] = await Promise.all([
         runner.run(
           {
             provider: first.provider,
             model: first.slot.model,
             effort: first.slot.effort,
-            prompt: makeReviewPrompt(cardA, secondLabel, cardB, reviewRound)
+            prompt: reviewCandidatePrompt
           },
           readOnlyConfig,
           ceilingConfig
@@ -18397,15 +18592,14 @@ ${geminiRes.text}`
             provider: second.provider,
             model: second.slot.model,
             effort: second.slot.effort,
-            prompt: makeReviewPrompt(cardB, firstLabel, cardA, reviewRound)
+            prompt: reviewCandidatePrompt
           },
           readOnlyConfig,
           ceilingConfig
         )
       ]);
-      const parsedA = parseCollaborateRound2(rA.text);
-      const parsedB = parseCollaborateRound2(rB.text);
-      roundsUsed = reviewRound;
+      const parsedA = parseCollaborateReview(rA.text, proposalId, candidateCard.plan);
+      const parsedB = parseCollaborateReview(rB.text, proposalId, candidateCard.plan);
       steps.push(
         {
           stage: "decision",
@@ -18415,7 +18609,7 @@ ${geminiRes.text}`
           role: "\u534F\u4F5C\u5BA1\u6838 #1",
           round: reviewRound,
           durationMs: rA.durationMs,
-          summary: `valid=${parsedA.valid}, agreed=${parsedA.agreed}`
+          summary: `${proposalId} valid=${parsedA.valid}, agreed=${parsedA.agreed}`
         },
         {
           stage: "decision",
@@ -18425,40 +18619,22 @@ ${geminiRes.text}`
           role: "\u534F\u4F5C\u5BA1\u6838 #2",
           round: reviewRound,
           durationMs: rB.durationMs,
-          summary: `valid=${parsedB.valid}, agreed=${parsedB.agreed}`
+          summary: `${proposalId} valid=${parsedB.valid}, agreed=${parsedB.agreed}`
         }
       );
       if (parsedA.valid && parsedB.valid && parsedA.agreed && parsedB.agreed) {
         consensusStatus = "CONSENSUS";
         consensusApproved = true;
-        consensusCard = {
-          stance: cardA.stance || cardB.stance,
-          plan: parsedA.mergedPlan.length > 0 ? parsedA.mergedPlan : parsedB.mergedPlan,
-          risks: [.../* @__PURE__ */ new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
-          gptSubtasks: parsedA.gptSubtasks.length > 0 ? parsedA.gptSubtasks : parsedB.gptSubtasks,
-          geminiSubtasks: parsedB.geminiSubtasks.length > 0 ? parsedB.geminiSubtasks : parsedA.geminiSubtasks,
-          finalAnswer: parsedA.finalAnswer || parsedB.finalAnswer
-        };
+        consensusCard = candidateCard;
+        approvedProposalId = proposalId;
         break;
       }
       lastRoundInvalid = !parsedA.valid || !parsedB.valid;
+      consensusCard = candidateCard;
+      approvedProposalId = proposalId;
       disagreementLog.push(
-        `\u7B2C ${reviewRound} \u6B21\u5BA1\u6838\uFF1A#1(${firstLabel}) agreed=${parsedA.agreed}${parsedA.edits.length ? ` [${parsedA.edits.join("\uFF1B")}]` : ""}\uFF1B#2(${secondLabel}) agreed=${parsedB.agreed}${parsedB.edits.length ? ` [${parsedB.edits.join("\uFF1B")}]` : ""}`
+        `\u7B2C ${reviewRound} \u6B21\u5BA1\u6838 (${proposalId})\uFF1A#1(${firstLabel}) agreed=${parsedA.agreed}, valid=${parsedA.valid}${parsedA.requiredChanges.length || parsedA.edits.length ? ` [${[...parsedA.requiredChanges, ...parsedA.edits].join("\uFF1B")}]` : ""}\uFF1B#2(${secondLabel}) agreed=${parsedB.agreed}, valid=${parsedB.valid}${parsedB.requiredChanges.length || parsedB.edits.length ? ` [${[...parsedB.requiredChanges, ...parsedB.edits].join("\uFF1B")}]` : ""}`
       );
-      cardA = {
-        ...cardA,
-        plan: parsedA.mergedPlan.length > 0 ? parsedA.mergedPlan : cardA.plan,
-        gptSubtasks: parsedA.gptSubtasks.length > 0 ? parsedA.gptSubtasks : cardA.gptSubtasks,
-        geminiSubtasks: parsedA.geminiSubtasks.length > 0 ? parsedA.geminiSubtasks : cardA.geminiSubtasks,
-        finalAnswer: parsedA.finalAnswer || cardA.finalAnswer
-      };
-      cardB = {
-        ...cardB,
-        plan: parsedB.mergedPlan.length > 0 ? parsedB.mergedPlan : cardB.plan,
-        gptSubtasks: parsedB.gptSubtasks.length > 0 ? parsedB.gptSubtasks : cardB.gptSubtasks,
-        geminiSubtasks: parsedB.geminiSubtasks.length > 0 ? parsedB.geminiSubtasks : cardB.geminiSubtasks,
-        finalAnswer: parsedB.finalAnswer || cardB.finalAnswer
-      };
     }
     if (!consensusApproved) {
       consensusStatus = lastRoundInvalid ? "INVALID" : "DISAGREEMENT";
@@ -18471,6 +18647,7 @@ ${geminiRes.text}`
         executionStrategy: hasExecutors ? activeExecutors.length >= 2 ? config2.executionStrategy : "single" : "none",
         approved: false,
         consensusStatus,
+        proposalId: approvedProposalId || void 0,
         roundsUsed,
         maxRounds: config2.maxRounds,
         deliverables: [
@@ -18481,13 +18658,15 @@ ${geminiRes.text}`
             model: `${first.slot.model} \xD7 ${second.slot.model}`,
             effort: `${first.slot.effort}/${second.slot.effort}`,
             content: [
-              `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`${consensusStatus}\`\uFF08\u5DF2\u5B8C\u6210 ${roundsUsed}/${config2.maxRounds} \u6B21\u4E92\u5BA1\uFF0C\u53CC\u65B9\u4ECD\u672A\u8FBE\u6210\u4E00\u81F4\uFF0C\u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09\u3002
+              `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`${consensusStatus}\`\uFF08\u5DF2\u5B8C\u6210 ${roundsUsed}/${config2.maxRounds} \u6B21\u4E92\u5BA1\uFF0C\u53CC\u65B9\u672A\u5BF9\u540C\u4E00\u5019\u9009\u7248\u672C \`${approvedProposalId || "-"}\` \u540C\u65F6\u786E\u8BA4\uFF0C\u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09\u3002
 >
 > **\u5206\u6B67\u8BB0\u5F55**\uFF1A
 ${disagreementLog.map((d) => `> - ${d}`).join("\n")}`,
-              `### 1. ${firstLabel} \u6700\u65B0\u65B9\u6848
+              `### \u5019\u9009\u65B9\u6848\u5FEB\u7167
+${consensusCard.finalAnswer || formatPlanText(consensusCard)}`,
+              `### #1 ${firstLabel} \u521D\u7A3F
 ${cardA.finalAnswer || formatPlanText(cardA)}`,
-              `### 2. ${secondLabel} \u6700\u65B0\u65B9\u6848
+              `### #2 ${secondLabel} \u521D\u7A3F
 ${cardB.finalAnswer || formatPlanText(cardB)}`
             ].join("\n\n---\n\n")
           }
@@ -18506,12 +18685,13 @@ ${cardB.finalAnswer || formatPlanText(cardB)}`
         executionStrategy: "none",
         approved: true,
         consensusStatus: "CONSENSUS",
+        proposalId: approvedProposalId,
         roundsUsed,
         maxRounds: config2.maxRounds,
         deliverables: [
           {
             id: "collab_consensus",
-            title: `\u53CC\u6A21\u578B\u5171\u8BC6\u6210\u679C\uFF08${roundsUsed}/${config2.maxRounds} \u6B21\u5BA1\u6838\u901A\u8FC7 \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09`,
+            title: `\u53CC\u6A21\u578B\u5171\u8BC6\u6210\u679C\uFF08${roundsUsed}/${config2.maxRounds} \u6B21\u5BA1\u6838\u786E\u8BA4 ${approvedProposalId} \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09`,
             providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
             model: `${first.slot.model} \xD7 ${second.slot.model}`,
             effort: `${first.slot.effort}/${second.slot.effort}`,
@@ -18524,7 +18704,7 @@ ${cardB.finalAnswer || formatPlanText(cardB)}`
     }
     const deliverables = await runExecutorStage([
       {
-        sourceTitle: `${firstLabel} \xD7 ${secondLabel} \u5171\u8BC6`,
+        sourceTitle: `${firstLabel} \xD7 ${secondLabel} \u5171\u8BC6 (${approvedProposalId})`,
         card: consensusCard
       }
     ]);
@@ -18537,6 +18717,7 @@ ${cardB.finalAnswer || formatPlanText(cardB)}`
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
       approved: true,
       consensusStatus: "CONSENSUS",
+      proposalId: approvedProposalId,
       roundsUsed,
       maxRounds: config2.maxRounds,
       deliverables,
@@ -18548,13 +18729,14 @@ ${cardB.finalAnswer || formatPlanText(cardB)}`
   const worker = second;
   const reviewerLabel = firstLabel;
   const workerLabel = secondLabel;
+  const effectiveMaxRounds = hasExecutors ? Math.max(MIN_SUPERVISE_EXEC_ROUNDS, config2.maxRounds) : config2.maxRounds;
   let currentDraft = "";
   let lastFixes = [];
   let approved = false;
   let reviewerComment = "";
   let reviewsUsed = 0;
   const issueLog = [];
-  const preExecMaxRounds = !hasExecutors ? config2.maxRounds : config2.maxRounds >= 2 ? config2.maxRounds - 1 : 1;
+  const preExecMaxRounds = !hasExecutors ? effectiveMaxRounds : Math.max(1, effectiveMaxRounds - 1);
   for (let round = 1; round <= preExecMaxRounds; round++) {
     const workerPrompt = round === 1 ? hasExecutors ? `${compactTask}
 
@@ -18593,7 +18775,7 @@ ${currentDraft}
     });
     const auditPrompt = `${compactTask}
 
-\u8BF7\u4F5C\u4E3A\u4E25\u683C\u5BA1\u67E5\u8005\uFF08#1\uFF09\u8FDB\u884C\u7B2C ${reviewsUsed + 1}/${config2.maxRounds} \u6B21\u5BA1\u67E5\uFF0C\u5BA1\u6838\u4E0B\u9762\u6765\u81EA ${workerLabel} \u7684\u4EA7\u51FA\uFF1A
+\u8BF7\u4F5C\u4E3A\u4E25\u683C\u5BA1\u67E5\u8005\uFF08#1\uFF09\u8FDB\u884C\u7B2C ${reviewsUsed + 1}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\uFF0C\u5BA1\u6838\u4E0B\u9762\u6765\u81EA ${workerLabel} \u7684\u4EA7\u51FA\uFF1A
 ---
 ${currentDraft}
 ---
@@ -18633,7 +18815,7 @@ ${currentDraft}
     reviewerComment = `${verdict.verdict === "INVALID" ? "\u5BA1\u67E5\u8F93\u51FA\u65E0\u6548" : "\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
   }
   if (!hasExecutors) {
-    const finalContent = approved ? currentDraft : `> \u26A0\uFE0F \u5DF2\u5B8C\u6210 ${reviewsUsed}/${config2.maxRounds} \u6B21\u5BA1\u67E5\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u6EE1\u610F\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u6E05\u5355\uFF1A
+    const finalContent = approved ? currentDraft : `> \u26A0\uFE0F \u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u6EE1\u610F\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u6E05\u5355\uFF1A
 >
 ${issueLog.map((item) => `> - ${item}`).join("\n")}
 
@@ -18649,12 +18831,12 @@ ${currentDraft}`;
       executionStrategy: "none",
       approved,
       roundsUsed: reviewsUsed,
-      maxRounds: config2.maxRounds,
+      maxRounds: effectiveMaxRounds,
       reviewerComment,
       deliverables: [
         {
           id: "supervise_result",
-          title: approved ? `\u76D1\u7763\u5BA1\u67E5\u901A\u8FC7\uFF08${reviewsUsed}/${config2.maxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel} \uFF5C \u4EA7\u51FA\uFF1A${workerLabel}\uFF09` : `\u76D1\u7763\u672A\u6EE1\u610F\uFF08\u5DF2\u8FBE ${reviewsUsed}/${config2.maxRounds} \u6B21\u5BA1\u67E5\u4E0A\u9650 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
+          title: approved ? `\u76D1\u7763\u5BA1\u67E5\u901A\u8FC7\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel} \uFF5C \u4EA7\u51FA\uFF1A${workerLabel}\uFF09` : `\u76D1\u7763\u672A\u6EE1\u610F\uFF08\u5DF2\u8FBE ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\u4E0A\u9650 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
           providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
@@ -18675,16 +18857,16 @@ ${currentDraft}`;
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
       approved: false,
       roundsUsed: reviewsUsed,
-      maxRounds: config2.maxRounds,
+      maxRounds: effectiveMaxRounds,
       reviewerComment,
       deliverables: [
         {
           id: "supervise_precheck_rejected",
-          title: `\u76D1\u7763\u9884\u5BA1\u672A\u901A\u8FC7\uFF08\u5DF2\u8FBE ${reviewsUsed}/${config2.maxRounds} \u6B21 \xB7 \u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09`,
+          title: `\u76D1\u7763\u9884\u5BA1\u672A\u901A\u8FC7\uFF08\u5DF2\u8FBE ${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09`,
           providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
-          content: `> \u26A0\uFE0F \u6267\u884C\u524D\u65B9\u6848\u5BA1\u67E5\u672A\u901A\u8FC7\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${config2.maxRounds} \u6B21\u5BA1\u67E5\uFF09\uFF0C\u5DF2\u963B\u65AD\u6267\u884C\u5C42\u3002
+          content: `> \u26A0\uFE0F \u6267\u884C\u524D\u65B9\u6848\u5BA1\u67E5\u672A\u901A\u8FC7\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\uFF09\uFF0C\u5DF2\u963B\u65AD\u6267\u884C\u5C42\u3002
 >
 ${issueLog.map((item) => `> - ${item}`).join("\n")}
 
@@ -18698,7 +18880,7 @@ ${currentDraft}`
     };
   }
   const planCard = parseDecisionCard(currentDraft);
-  const postExecMaxRounds = Math.max(1, config2.maxRounds - reviewsUsed);
+  const postExecMaxRounds = Math.max(1, effectiveMaxRounds - reviewsUsed);
   let execDeliverables = [];
   let combinedExecBody = "";
   let revisionFeedback;
@@ -18713,7 +18895,7 @@ ${currentDraft}`
 ${d.content}` : d.content).join("\n\n---\n\n");
     const finalGatePrompt = `${compactTask}
 
-\u4EE5\u4E0B\u662F\u6267\u884C\u5C42\u6839\u636E\u89C4\u5212\u751F\u6210\u7684\u4EA4\u4ED8\u4EF6\uFF0C\u8BF7\u4F5C\u4E3A\u5BA1\u67E5\u8005\uFF08#1\uFF09\u8FDB\u884C\u7B2C ${reviewsUsed + 1}/${config2.maxRounds} \u6B21\u5BA1\u67E5\u9A8C\u6536\uFF1A
+\u4EE5\u4E0B\u662F\u6267\u884C\u5C42\u6839\u636E\u89C4\u5212\u751F\u6210\u7684\u4EA4\u4ED8\u4EF6\uFF0C\u8BF7\u4F5C\u4E3A\u5BA1\u67E5\u8005\uFF08#1\uFF09\u8FDB\u884C\u7B2C ${reviewsUsed + 1}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\u9A8C\u6536\uFF1A
 ---
 ${combinedExecBody}
 ---
@@ -18761,8 +18943,8 @@ ${combinedExecBody}
   if (!approved) {
     const flagged = execDeliverables.map((d) => ({
       ...d,
-      title: `${d.title}\uFF08\u26A0\uFE0F \u5DF2\u8FBE ${reviewsUsed}/${config2.maxRounds} \u6B21\u5BA1\u67E5\u4ECD\u672A\u6EE1\u610F\uFF09`,
-      content: `> \u26A0\uFE0F \u5DF2\u8FBE\u5230\u5BA1\u67E5\u6B21\u6570\u4E0A\u9650\uFF08${reviewsUsed}/${config2.maxRounds} \u6B21\uFF09\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u7ED9\u51FA PASS\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u62A5\u544A\uFF1A
+      title: `${d.title}\uFF08\u26A0\uFE0F \u5DF2\u8FBE ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\u4ECD\u672A\u6EE1\u610F\uFF09`,
+      content: `> \u26A0\uFE0F \u5DF2\u8FBE\u5230\u5BA1\u67E5\u6B21\u6570\u4E0A\u9650\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21\uFF09\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u7ED9\u51FA PASS\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u62A5\u544A\uFF1A
 >
 ${issueLog.map((item) => `> - ${item}`).join("\n")}
 
@@ -18779,7 +18961,7 @@ ${d.content}`
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
       approved: false,
       roundsUsed: reviewsUsed,
-      maxRounds: config2.maxRounds,
+      maxRounds: effectiveMaxRounds,
       reviewerComment,
       deliverables: flagged,
       steps,
@@ -18788,10 +18970,10 @@ ${d.content}`
   }
   const gatedDeliverable = execDeliverables.length === 1 ? {
     ...execDeliverables[0],
-    title: `${execDeliverables[0].title}\uFF08\u7B2C ${reviewsUsed}/${config2.maxRounds} \u6B21\u901A\u8FC7 ${reviewerLabel} \u7EC8\u5BA1\uFF09`
+    title: `${execDeliverables[0].title}\uFF08\u7B2C ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u901A\u8FC7 ${reviewerLabel} \u7EC8\u5BA1\uFF09`
   } : {
     id: "supervise_gated_exec",
-    title: `\u7EC8\u5BA1\u901A\u8FC7\u4EA4\u4ED8\uFF08${reviewsUsed}/${config2.maxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel}\uFF09`,
+    title: `\u7EC8\u5BA1\u901A\u8FC7\u4EA4\u4ED8\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel}\uFF09`,
     providerLabel: execDeliverables.map((d) => d.providerLabel).join(" + "),
     model: execDeliverables.map((d) => d.model).join(" + "),
     effort: execDeliverables.map((d) => d.effort).join("/"),
@@ -18806,7 +18988,7 @@ ${d.content}`
     executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
     approved: true,
     roundsUsed: reviewsUsed,
-    maxRounds: config2.maxRounds,
+    maxRounds: effectiveMaxRounds,
     reviewerComment,
     deliverables: [gatedDeliverable],
     steps,
@@ -19200,7 +19382,7 @@ var CliModelRunner = class {
 function parseAgyJsonResult(stdout) {
   const trimmed = stdout.trim();
   if (!trimmed) {
-    return { text: "", isError: false };
+    return { text: "", isError: false, format: "empty" };
   }
   try {
     const parsed = JSON.parse(trimmed);
@@ -19219,10 +19401,21 @@ function parseAgyJsonResult(stdout) {
     return {
       text,
       isError: hasErrorFlag,
+      format: "json",
       errorDetail: hasErrorFlag ? rawError || text || `status=${statusStr}` : void 0
     };
   } catch {
-    return { text: trimmed, isError: false };
+    const looksLikeCliError = /^(?:error|fatal|usage:|unknown (?:flag|command|option)|invalid (?:argument|flag|model)|unauthenticated)/i.test(
+      trimmed
+    ) || /\b(?:not logged in|authentication required|please sign in|access denied|rate limit exceeded)\b/i.test(
+      trimmed
+    );
+    return {
+      text: trimmed,
+      isError: looksLikeCliError,
+      format: "plain",
+      errorDetail: looksLikeCliError ? trimmed.slice(0, 300) : void 0
+    };
   }
 }
 
@@ -19715,16 +19908,17 @@ ${body}`;
 }
 function mergeConfig(base, override) {
   const lockedPermissions = enforcePermissionCeiling(base.permissions, base.permissions);
-  if (!override) {
-    return {
+  if (!override || base.lockOrchestration) {
+    return normalizeConfig({
       ...base,
       permissions: lockedPermissions
-    };
+    });
   }
   return normalizeConfig({
     ...base,
     ...override,
     active: base.active,
+    lockOrchestration: base.lockOrchestration,
     saveHistory: base.saveHistory,
     normal: { ...base.normal, ...override.normal ?? {} },
     decisionModels: {
@@ -19743,25 +19937,39 @@ async function resolveHostWorkspaceRoot(server) {
   try {
     const caps = server.getClientCapabilities();
     if (!caps?.roots) {
-      return void 0;
+      return { scopeRoot: void 0, rootCount: 0 };
     }
     const result = await Promise.race([
       server.listRoots(),
       new Promise((resolve) => setTimeout(() => resolve(null), 1500))
     ]);
     const roots = result?.roots;
-    if (!Array.isArray(roots)) return void 0;
+    if (!Array.isArray(roots)) return { scopeRoot: void 0, rootCount: 0 };
+    const localPaths = [];
     for (const root of roots) {
       if (typeof root?.uri === "string" && root.uri.startsWith("file://")) {
         try {
-          return (0, import_node_url.fileURLToPath)(root.uri);
+          localPaths.push(import_node_path3.default.resolve((0, import_node_url.fileURLToPath)(root.uri)));
         } catch {
         }
       }
     }
+    if (localPaths.length === 0) return { scopeRoot: void 0, rootCount: 0 };
+    if (localPaths.length === 1) return { scopeRoot: localPaths[0], rootCount: 1 };
+    const cwdNorm = import_node_path3.default.resolve(process.cwd());
+    const cmp = (p) => process.platform === "win32" ? p.toLowerCase() : p;
+    const cwdCmp = cmp(cwdNorm);
+    const matched = localPaths.find(
+      (p) => cwdCmp === cmp(p) || cwdCmp.startsWith(cmp(p) + import_node_path3.default.sep)
+    );
+    if (matched) {
+      return { scopeRoot: matched, rootCount: localPaths.length };
+    }
+    const sorted = [...new Set(localPaths.map(cmp))].sort();
+    return { scopeRoot: sorted.join("|"), rootCount: localPaths.length };
   } catch {
   }
-  return void 0;
+  return { scopeRoot: void 0, rootCount: 0 };
 }
 function resolveHistoryScope(config2, hostRoot) {
   if (config2.permissions.workingDir && config2.permissions.workingDir.trim().length > 0) {
@@ -19772,11 +19980,11 @@ function resolveHistoryScope(config2, hostRoot) {
   }
   return void 0;
 }
-async function buildUiPanelState(store, forceQuotas = false, hostRoot) {
+async function buildUiPanelState(store, forceQuotas = false, hostInfo = { rootCount: 0 }) {
   const config2 = store.loadConfig();
   const env = checkEnvironment();
   const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
-  const scope = resolveHistoryScope(config2, hostRoot);
+  const scope = resolveHistoryScope(config2, hostInfo.scopeRoot);
   const historyCount = store.getHistoryCount(scope);
   return {
     config: config2,
@@ -19786,7 +19994,8 @@ async function buildUiPanelState(store, forceQuotas = false, hostRoot) {
     env,
     historyCount,
     hasLegacyHistory: store.hasLegacyHistory(),
-    workspaceScopeHash: resolveWorkspaceHash(scope)
+    workspaceScopeHash: resolveWorkspaceHash(scope),
+    hostRootCount: hostInfo.rootCount
   };
 }
 function buildModelSafePanelState(state) {
@@ -19805,7 +20014,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "1.2.2"
+      version: "1.2.3"
     },
     {
       capabilities: {
@@ -20012,10 +20221,11 @@ function createBiMoServer(store) {
         },
         {
           name: "app_clear_history",
-          description: "Clear workspace-scoped BiMo run history (and optional legacy history.jsonl) from the UI panel.",
+          description: 'Clear BiMo history strictly by scope: "current" (current workspace only), "legacy" (v1.1.1 history.jsonl only), or "all".',
           inputSchema: {
             type: "object",
             properties: {
+              scope: { type: "string", enum: ["current", "legacy", "all"] },
               includeLegacy: { type: "boolean" }
             }
           },
@@ -20031,8 +20241,8 @@ function createBiMoServer(store) {
     const { name, arguments: args = {} } = request.params;
     try {
       if (name === "open_panel") {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
-        const uiState = await buildUiPanelState(store, false, hostRoot);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
+        const uiState = await buildUiPanelState(store, false, hostInfo);
         const safeState = buildModelSafePanelState(uiState);
         return {
           content: [
@@ -20045,11 +20255,11 @@ function createBiMoServer(store) {
         };
       }
       if (name === "get_active_config") {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
         const config2 = store.loadConfig();
         const env = sanitizeEnvForModel(checkEnvironment());
         const summary = summarizeConfig(config2, { includeWorkingDir: false });
-        const scope = resolveHistoryScope(config2, hostRoot);
+        const scope = resolveHistoryScope(config2, hostInfo.scopeRoot);
         return {
           content: [
             {
@@ -20134,8 +20344,8 @@ ${userPrompt}` : userPrompt;
           config: activeConfig,
           runner
         });
-        const hostRoot = await resolveHostWorkspaceRoot(server);
-        const historyScope = resolveHistoryScope(activeConfig, hostRoot);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
+        const historyScope = resolveHistoryScope(activeConfig, hostInfo.scopeRoot);
         if (activeConfig.saveHistory) {
           const record2 = {
             runId: result.runId,
@@ -20152,7 +20362,7 @@ ${userPrompt}` : userPrompt;
           };
           store.appendRun(record2, historyScope);
         }
-        const uiState = await buildUiPanelState(store, false, hostRoot);
+        const uiState = await buildUiPanelState(store, false, hostInfo);
         const safeState = buildModelSafePanelState(uiState);
         return {
           content: [{ type: "text", text: formatResultMarkdown(result) }],
@@ -20163,18 +20373,18 @@ ${userPrompt}` : userPrompt;
         };
       }
       if (name === "app_get_state") {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
-        const state = await buildUiPanelState(store, false, hostRoot);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
+        const state = await buildUiPanelState(store, false, hostInfo);
         return {
           content: [{ type: "text", text: state.summary }],
           structuredContent: state
         };
       }
       if (name === "app_save_config") {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
         const rawCfg = args.config && typeof args.config === "object" ? args.config : {};
         const saved = store.saveConfig(rawCfg);
-        const scope = resolveHistoryScope(saved, hostRoot);
+        const scope = resolveHistoryScope(saved, hostInfo.scopeRoot);
         const summary = summarizeConfig(saved, { includeWorkingDir: true });
         return {
           content: [{ type: "text", text: summary }],
@@ -20184,7 +20394,8 @@ ${userPrompt}` : userPrompt;
             summary,
             historyCount: store.getHistoryCount(scope),
             hasLegacyHistory: store.hasLegacyHistory(),
-            workspaceScopeHash: resolveWorkspaceHash(scope)
+            workspaceScopeHash: resolveWorkspaceHash(scope),
+            hostRootCount: hostInfo.rootCount
           }
         };
       }
@@ -20203,9 +20414,9 @@ ${userPrompt}` : userPrompt;
         };
       }
       if (name === "app_get_history") {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
         const cfg = store.loadConfig();
-        const scope = resolveHistoryScope(cfg, hostRoot);
+        const scope = resolveHistoryScope(cfg, hostInfo.scopeRoot);
         const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.min(50, Math.max(1, Math.round(args.limit))) : 8;
         const recentRuns = store.loadRecentRuns(limit, scope);
         return {
@@ -20215,30 +20426,36 @@ ${userPrompt}` : userPrompt;
             historyCount: store.getHistoryCount(scope),
             hasLegacyHistory: store.hasLegacyHistory(),
             saveHistory: cfg.saveHistory,
-            workspaceScopeHash: resolveWorkspaceHash(scope)
+            workspaceScopeHash: resolveWorkspaceHash(scope),
+            hostRootCount: hostInfo.rootCount
           }
         };
       }
       if (name === "app_clear_history") {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
         const cfg = store.loadConfig();
-        const scope = resolveHistoryScope(cfg, hostRoot);
-        const cleared = store.clearHistory(scope);
-        const includeLegacy = args.includeLegacy === true;
-        const legacyCleared = includeLegacy ? store.clearLegacyHistory() : false;
+        const scope = resolveHistoryScope(cfg, hostInfo.scopeRoot);
+        const clearScope = args.scope === "legacy" || args.scope === "all" || args.scope === "current" ? args.scope : args.includeLegacy === true ? "all" : "current";
+        const clearedCurrent = clearScope === "current" || clearScope === "all" ? store.clearHistory(scope) : false;
+        const clearedLegacy = clearScope === "legacy" || clearScope === "all" ? store.clearLegacyHistory() : false;
+        const cleared = clearScope === "current" ? clearedCurrent : clearScope === "legacy" ? clearedLegacy : clearedCurrent && clearedLegacy;
+        const remainingRuns = store.loadRecentRuns(8, scope);
         const remainingCount = store.getHistoryCount(scope);
         return {
           content: [
             {
               type: "text",
-              text: cleared ? "History cleared." : "Failed to clear history."
+              text: cleared ? `Cleared history (${clearScope}).` : `Failed to clear history (${clearScope}).`
             }
           ],
           structuredContent: {
+            scope: clearScope,
             cleared,
-            legacyCleared,
+            clearedCurrent,
+            clearedLegacy,
+            legacyCleared: clearedLegacy,
             hasLegacyHistory: store.hasLegacyHistory(),
-            recentRuns: cleared ? [] : store.loadRecentRuns(8, scope),
+            recentRuns: remainingRuns,
             historyCount: remainingCount,
             workspaceScopeHash: resolveWorkspaceHash(scope)
           }

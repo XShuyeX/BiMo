@@ -5,10 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  MANAGED_MARKER_FILE,
+  UnsafePathError,
+  assertSafeInstallTarget,
   computeSha256,
   getLatestBackup,
   installPluginFiles,
   restoreBackup,
+  safeUninstallPluginFiles,
+  verifyArchiveSha256,
   verifyInstalledFiles,
   verifySha256Sums,
 } from './install-plugin.mjs';
@@ -32,9 +37,11 @@ function runCli(args, env) {
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-lifecycle-'));
 const installDir = path.join(tmpRoot, 'plugins', 'bimo');
 const backupsDir = path.join(tmpRoot, 'backups');
+const codexCacheDir = path.join(tmpRoot, 'codex-cache');
 const isoEnv = {
   BIMO_INSTALL_DIR: installDir,
   BIMO_BACKUPS_DIR: backupsDir,
+  BIMO_CODEX_CACHE_DIR: codexCacheDir,
 };
 
 try {
@@ -54,12 +61,24 @@ try {
   const installRes = runCli(['install', '--skip-codex', '--skip-cli-checks'], isoEnv);
   assert.equal(installRes.status, 0, `isolated install failed: ${installRes.stdout}\n${installRes.stderr}`);
   verifyInstalledFiles(installDir);
+  assert.equal(fs.existsSync(path.join(installDir, MANAGED_MARKER_FILE)), true, 'install must write .bimo-managed.json');
 
   // 4. Doctor passes once installed
-  const healthyDocRes = runCli(['doctor', '--skip-cli-checks'], isoEnv);
+  const healthyDocRes = runCli(['doctor', '--skip-cli-checks', '--skip-codex'], isoEnv);
   assert.equal(healthyDocRes.status, 0, `doctor failed after install: ${healthyDocRes.stdout}`);
 
-  // 5. SHA-256 checksum verification: pass on real artifacts & reject tampered artifacts
+  // 4b. P1-2: Codex-only doctor (--skip-agy) succeeds even when Antigravity plugin dir does not exist
+  const codexOnlyCache = path.join(codexCacheDir, '1.2.3');
+  fs.cpSync(PLUGIN_SRC, codexOnlyCache, { recursive: true });
+  const codexOnlyEnv = {
+    ...isoEnv,
+    BIMO_INSTALL_DIR: path.join(tmpRoot, 'absent-agy-plugins', 'bimo'),
+  };
+  const codexOnlyDoc = runCli(['doctor', '--skip-agy', '--skip-cli-checks'], codexOnlyEnv);
+  assert.equal(codexOnlyDoc.status, 0, `Codex-only doctor failed: ${codexOnlyDoc.stdout}\n${codexOnlyDoc.stderr}`);
+  assert.ok(codexOnlyDoc.stdout.includes('Codex MCP'), 'Codex-only doctor must probe Codex MCP');
+
+  // 5. SHA-256 checksum & release zip archive verification: pass & reject tampered artifacts
   const distDir = path.join(installDir, 'dist');
   const hServer = computeSha256(path.join(distDir, 'server.cjs'));
   const hApp = computeSha256(path.join(distDir, 'app.html'));
@@ -67,6 +86,14 @@ try {
   assert.equal(verifySha256Sums(distDir, goodSums), true);
   assert.throws(
     () => verifySha256Sums(distDir, `${'0'.repeat(64)} *server.cjs\n${hApp} *app.html\n`),
+    /SHA-256 checksum mismatch/,
+  );
+  const dummyZip = path.join(tmpRoot, 'bimo-v1.2.3.zip');
+  fs.writeFileSync(dummyZip, 'dummy-zip-archive-bytes', 'utf8');
+  const hZip = computeSha256(dummyZip);
+  assert.equal(verifyArchiveSha256(dummyZip, `${hZip} *bimo-v1.2.3.zip\n`), true);
+  assert.throws(
+    () => verifyArchiveSha256(dummyZip, `${'0'.repeat(64)} *bimo-v1.2.3.zip\n`),
     /SHA-256 checksum mismatch/,
   );
 
@@ -78,6 +105,21 @@ try {
 
   process.env.BIMO_INSTALL_DIR = installDir;
   process.env.BIMO_BACKUPS_DIR = backupsDir;
+  process.env.BIMO_CODEX_CACHE_DIR = codexCacheDir;
+
+  // 5b. P0-2: Ownership & unsafe target guards
+  assert.throws(() => assertSafeInstallTarget(os.homedir(), backupsDir), UnsafePathError);
+  assert.throws(() => assertSafeInstallTarget(path.parse(tmpRoot).root, backupsDir), UnsafePathError);
+  assert.throws(() => assertSafeInstallTarget(backupsDir, backupsDir), UnsafePathError);
+
+  const unmanagedDir = path.join(tmpRoot, 'unmanaged-dir');
+  fs.mkdirSync(unmanagedDir, { recursive: true });
+  fs.writeFileSync(path.join(unmanagedDir, 'user-secret.txt'), 'do not delete', 'utf8');
+  process.env.BIMO_INSTALL_DIR = unmanagedDir;
+  assert.throws(() => safeUninstallPluginFiles(), UnsafePathError);
+  assert.equal(fs.existsSync(path.join(unmanagedDir, 'user-secret.txt')), true);
+  process.env.BIMO_INSTALL_DIR = installDir;
+
   installPluginFiles({ codexMeta: { codexInstalled: false, codexVersion: null } });
 
   const latestBackup = getLatestBackup();
@@ -93,11 +135,16 @@ try {
   assert.equal(rollbackRes.status, 0, `rollback failed: ${rollbackRes.stderr}`);
   assert.equal(JSON.parse(fs.readFileSync(markerPath, 'utf8')).version, '1.2.0-prev');
 
-  // 8. Programmatic restoreBackup + uninstall lifecycle
+  // 8. Programmatic restoreBackup + ownership-guarded uninstall preserves unrelated user files
   restoreBackup(latestBackup);
+  const strayUserFile = path.join(installDir, 'custom-user-note.txt');
+  fs.writeFileSync(strayUserFile, 'keep-me', 'utf8');
   const uninstallRes = runCli(['uninstall', '--skip-codex', '--skip-cli-checks'], isoEnv);
   assert.equal(uninstallRes.status, 0, `uninstall failed: ${uninstallRes.stderr}`);
-  assert.equal(fs.existsSync(installDir), false, 'uninstall must remove isolated install directory');
+  assert.equal(fs.existsSync(path.join(installDir, 'dist', 'server.cjs')), false, 'uninstall must remove managed files');
+  assert.equal(fs.existsSync(path.join(installDir, MANAGED_MARKER_FILE)), false, 'uninstall must remove ownership marker');
+  assert.equal(fs.existsSync(strayUserFile), true, 'uninstall must preserve unrelated user files');
+  fs.rmSync(installDir, { recursive: true, force: true });
 
   // 9. CLI rollback recovers cleanly after uninstall as well
   const recoverRes = runCli(['rollback', '--skip-codex'], isoEnv);

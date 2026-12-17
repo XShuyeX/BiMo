@@ -171,6 +171,7 @@ export type DecisionOrder = ['gpt', 'gemini'] | ['gemini', 'gpt'];
 export interface OrchestratorConfig {
   active: boolean;
   orchestratorEnabled: boolean;
+  lockOrchestration: boolean;
   saveHistory: boolean;
   normal: NormalSelection;
   decisionOrder: DecisionOrder;
@@ -183,13 +184,17 @@ export interface OrchestratorConfig {
   modelAliases: Record<string, string>;
 }
 
+export type ClearHistoryScope = 'current' | 'legacy' | 'all';
+
 export const MAX_CONTEXT_BRIEF_CHARS = 300;
 export const MIN_REVIEW_ROUNDS = 1;
 export const MAX_REVIEW_ROUNDS = 10;
+export const MIN_SUPERVISE_EXEC_ROUNDS = 2;
 
 export const DEFAULT_CONFIG: OrchestratorConfig = {
   active: true,
   orchestratorEnabled: false,
+  lockOrchestration: true,
   saveHistory: false,
   normal: {
     provider: 'gpt',
@@ -297,6 +302,7 @@ export interface OrchestrationResult {
   executionStrategy: ExecutionStrategy | 'single' | 'none';
   approved: boolean | null;
   consensusStatus?: ConsensusStatus;
+  proposalId?: string;
   roundsUsed?: number;
   maxRounds?: number;
   reviewerComment?: string;
@@ -314,6 +320,7 @@ export interface RunRecord {
   decisionMode: DecisionMode | 'single';
   approved: boolean | null;
   consensusStatus?: ConsensusStatus;
+  proposalId?: string;
   roundsUsed?: number;
   maxRounds?: number;
   totalDurationMs: number;
@@ -470,7 +477,17 @@ export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): Orc
     typeof raw.maxRounds === 'number' && Number.isFinite(raw.maxRounds)
       ? Math.round(raw.maxRounds)
       : DEFAULT_CONFIG.maxRounds;
-  const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(MIN_REVIEW_ROUNDS, rawRounds));
+  const hasAnyExecutor = executionModels.gpt.enabled || executionModels.gemini.enabled;
+  const minAllowedRounds =
+    orchestratorEnabled && decisionMode === 'supervise' && hasAnyExecutor
+      ? MIN_SUPERVISE_EXEC_ROUNDS
+      : MIN_REVIEW_ROUNDS;
+  const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(minAllowedRounds, rawRounds));
+
+  const lockOrchestration =
+    typeof raw.lockOrchestration === 'boolean'
+      ? raw.lockOrchestration
+      : DEFAULT_CONFIG.lockOrchestration;
 
   const executionStrategy: ExecutionStrategy =
     raw.executionStrategy === 'compare' ? 'compare' : 'split';
@@ -490,6 +507,7 @@ export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): Orc
   return {
     active,
     orchestratorEnabled,
+    lockOrchestration,
     saveHistory,
     normal: {
       provider: normalProvider,
@@ -604,6 +622,7 @@ export function sanitizeConfigForModel(config: OrchestratorConfig): ModelSafeCon
   return {
     active: config.active,
     orchestratorEnabled: config.orchestratorEnabled,
+    lockOrchestration: config.lockOrchestration,
     saveHistory: config.saveHistory,
     normal: config.normal,
     decisionOrder: config.decisionOrder,

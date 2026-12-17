@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-  Safe Windows installer / updater for BiMo (Windows Beta).
-  Defaults to pinned release v1.2.1 with SHA-256 verification before execution,
+  Safe Windows installer / updater for BiMo (v1.2.3 Windows Beta).
+  Defaults to pinned release v1.2.3 with SHA-256 verification before execution,
   uses a unique GUID temporary directory, checks every exit code, and forwards
   bimo CLI exit codes (0..5).
 #>
 param(
   [ValidateSet('install', 'update', 'rollback', 'uninstall', 'doctor')]
   [string]$Action = 'install',
-  [string]$Version = 'v1.2.2',
+  [string]$Version = 'v1.2.3',
   [string]$Branch = '',
   [switch]$RemoveLegacy,
   [switch]$SkipCodex,
@@ -33,7 +33,7 @@ function Resolve-TargetTag([string]$Requested) {
   if ($Requested -ne 'latest') {
     return $Requested
   }
-  $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'bimo-installer/1.2.2' }
+  $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'bimo-installer/1.2.3' }
   $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/XShuyeX/BiMo/releases' -Headers $headers -UseBasicParsing
   if (-not $rels -or $rels.Count -eq 0) {
     throw 'No GitHub releases found.'
@@ -56,11 +56,13 @@ function Verify-ReleaseChecksums([string]$RepoDir, [string]$Tag, [string]$TempDi
 
   $checks = @(
     @{ Name = 'server.cjs'; Path = (Join-Path $RepoDir 'plugins\bimo\dist\server.cjs') },
-    @{ Name = 'app.html'; Path = (Join-Path $RepoDir 'plugins\bimo\dist\app.html') }
+    @{ Name = 'app.html'; Path = (Join-Path $RepoDir 'plugins\bimo\dist\app.html') },
+    @{ Name = 'install-windows.ps1'; Path = (Join-Path $RepoDir 'scripts\install-windows.ps1') }
   )
 
   foreach ($item in $checks) {
     if (-not $expectedMap.ContainsKey($item.Name)) {
+      if ($item.Name -eq 'install-windows.ps1') { continue }
       throw "SHA256SUMS.txt for $Tag is missing entry for $($item.Name)"
     }
     if (-not (Test-Path $item.Path)) {
@@ -71,7 +73,7 @@ function Verify-ReleaseChecksums([string]$RepoDir, [string]$Tag, [string]$TempDi
       throw "SHA-256 verification FAILED for $($item.Name)! Expected $($expectedMap[$item.Name]), got $actual"
     }
   }
-  Write-Host "[ok] Verified SHA-256 checksums for $Tag artifacts (server.cjs, app.html)."
+  Write-Host "[ok] Verified SHA-256 checksums for $Tag artifacts."
 }
 
 try {
@@ -101,6 +103,7 @@ try {
   Push-Location $repoDir
   try {
     $cliArgs = @('bin/bimo.mjs', $Action, '--offline')
+    if ($resolvedTag) { $cliArgs += @('--version', $resolvedTag) }
     if ($RemoveLegacy) { $cliArgs += '--remove-legacy' }
     if ($SkipCodex) { $cliArgs += '--skip-codex' }
     if ($SkipAgy) { $cliArgs += '--skip-agy' }

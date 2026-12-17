@@ -267,7 +267,7 @@ export interface WindowsSandboxSupport {
   build: number | null;
   ubr: number | null;
   displayVersion: string | null;
-  status: 'supported' | 'needs_update_check' | 'unsupported' | 'non_windows';
+  status: 'verified' | 'compatible' | 'unknown' | 'unsupported' | 'non_windows';
   detail: string;
 }
 
@@ -331,7 +331,7 @@ export function checkWindowsSandboxSupport(): WindowsSandboxSupport {
       build: null,
       ubr,
       displayVersion,
-      status: 'needs_update_check',
+      status: 'unknown',
       detail: 'Unable to determine Windows build number; agy --sandbox requires Windows 11 24H2 (build 26100+) with Aug 2026+ update.',
     };
   }
@@ -343,7 +343,7 @@ export function checkWindowsSandboxSupport(): WindowsSandboxSupport {
       ubr,
       displayVersion,
       status: 'unsupported',
-      detail: `Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''} < 26100; agy --sandbox OS isolation is not active on this OS build.`,
+      detail: `Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''} < 26100; agy --sandbox OS isolation is inactive.`,
     };
   }
 
@@ -353,8 +353,8 @@ export function checkWindowsSandboxSupport(): WindowsSandboxSupport {
       build,
       ubr,
       displayVersion,
-      status: 'needs_update_check',
-      detail: `Windows 11 24H2 (build ${build}${ubr !== null ? `.${ubr}` : ''}); native agy --sandbox also requires the Aug 2026+ Windows update.`,
+      status: 'unknown',
+      detail: `Windows 11 24H2 (build ${build}${ubr !== null ? `.${ubr}` : ''}); cannot confirm Aug 2026+ OS servicing update from build number alone.`,
     };
   }
 
@@ -363,8 +363,8 @@ export function checkWindowsSandboxSupport(): WindowsSandboxSupport {
     build,
     ubr,
     displayVersion,
-    status: 'supported',
-    detail: `Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''}${ubr !== null ? ` UBR ${ubr}` : ''} meets Windows 11 24H2+ build >= 26100 requirement.`,
+    status: 'compatible',
+    detail: `Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''}${ubr !== null ? `.${ubr}` : ''} meets >= 26100 requirement (not live sandbox-verified).`,
   };
 }
 
@@ -620,13 +620,14 @@ export class CliModelRunner implements ModelRunner {
 export interface AgyParsedResult {
   text: string;
   isError: boolean;
+  format: 'json' | 'plain' | 'empty';
   errorDetail?: string;
 }
 
 export function parseAgyJsonResult(stdout: string): AgyParsedResult {
   const trimmed = stdout.trim();
   if (!trimmed) {
-    return { text: '', isError: false };
+    return { text: '', isError: false, format: 'empty' };
   }
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
@@ -659,10 +660,24 @@ export function parseAgyJsonResult(stdout: string): AgyParsedResult {
     return {
       text,
       isError: hasErrorFlag,
+      format: 'json',
       errorDetail: hasErrorFlag ? rawError || text || `status=${statusStr}` : undefined,
     };
   } catch {
-    return { text: trimmed, isError: false };
+    // We invoked agy with --output-format json; plain text CLI error/usage strings must fail closed.
+    const looksLikeCliError =
+      /^(?:error|fatal|usage:|unknown (?:flag|command|option)|invalid (?:argument|flag|model)|unauthenticated)/i.test(
+        trimmed,
+      ) ||
+      /\b(?:not logged in|authentication required|please sign in|access denied|rate limit exceeded)\b/i.test(
+        trimmed,
+      );
+    return {
+      text: trimmed,
+      isError: looksLikeCliError,
+      format: 'plain',
+      errorDetail: looksLikeCliError ? trimmed.slice(0, 300) : undefined,
+    };
   }
 }
 

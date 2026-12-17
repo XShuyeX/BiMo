@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import { ModelRunner } from './runners.js';
 import {
   ConsensusStatus,
   DeliverableItem,
   ExecutionStepTrace,
+  MIN_SUPERVISE_EXEC_ROUNDS,
   OrchestrationResult,
   OrchestratorConfig,
   ProviderId,
@@ -111,27 +113,136 @@ function parseDecisionCard(raw: string): DecisionCard {
   };
 }
 
-export function parseCollaborateRound2(raw: string): CollaborateRound2 {
+export interface CollaborateReviewResult {
+  valid: boolean;
+  agreed: boolean;
+  proposalId: string;
+  edits: string[];
+  requiredChanges: string[];
+}
+
+export function computeProposalId(card: DecisionCard): string {
+  const canonical = JSON.stringify({
+    stance: card.stance.trim(),
+    plan: card.plan,
+    risks: card.risks,
+    gptSubtasks: card.gptSubtasks,
+    geminiSubtasks: card.geminiSubtasks,
+    finalAnswer: card.finalAnswer?.trim() ?? '',
+  });
+  return `prop_${crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 10)}`;
+}
+
+export function hasSubstantiveProposal(card: DecisionCard): boolean {
+  return (
+    card.plan.some((step) => step.trim().length > 0) ||
+    Boolean(card.finalAnswer && card.finalAnswer.trim().length > 0)
+  );
+}
+
+export function parseCollaborateReview(
+  raw: string,
+  expectedProposalId: string,
+  expectedPlan: string[] = [],
+): CollaborateReviewResult {
   const obj = extractJsonObject<Record<string, unknown>>(raw);
-  if (!obj || typeof obj.agreed !== 'boolean') {
+  if (!obj) {
     return {
       valid: false,
       agreed: false,
-      edits: ['Collaborator output missing valid JSON object or boolean "agreed" field'],
+      proposalId: '',
+      edits: ['Collaborator review output missing valid JSON object'],
+      requiredChanges: [],
+    };
+  }
+  const proposalId = typeof obj.proposalId === 'string' ? obj.proposalId.trim() : '';
+  if (typeof obj.agreed !== 'boolean' || !proposalId || !isStringArrayStrict(obj.edits)) {
+    return {
+      valid: false,
+      agreed: false,
+      proposalId,
+      edits: ['Review JSON must include string "proposalId", boolean "agreed", and string[] "edits"'],
+      requiredChanges: [],
+    };
+  }
+  if (obj.requiredChanges !== undefined && !isStringArrayStrict(obj.requiredChanges)) {
+    return {
+      valid: false,
+      agreed: false,
+      proposalId,
+      edits: ['"requiredChanges" must be an array of strings'],
+      requiredChanges: [],
+    };
+  }
+  const edits = obj.edits.map((s) => s.trim()).filter((s) => s.length > 0);
+  const requiredChanges = obj.requiredChanges
+    ? obj.requiredChanges.map((s) => s.trim()).filter((s) => s.length > 0)
+    : [];
+
+  if (proposalId !== expectedProposalId) {
+    return {
+      valid: false,
+      agreed: false,
+      proposalId,
+      edits: [`Reviewed proposalId "${proposalId}" does not match candidate "${expectedProposalId}"`],
+      requiredChanges,
+    };
+  }
+
+  // Claiming agreed=true while requesting changes or submitting a modified plan is not agreement.
+  const suppliedPlan =
+    obj.mergedPlan !== undefined
+      ? toStringArray(obj.mergedPlan)
+      : obj.plan !== undefined
+        ? toStringArray(obj.plan)
+        : null;
+  const planChanged =
+    suppliedPlan !== null &&
+    JSON.stringify(suppliedPlan) !== JSON.stringify(expectedPlan);
+
+  if (obj.agreed && (requiredChanges.length > 0 || planChanged)) {
+    return {
+      valid: true,
+      agreed: false,
+      proposalId,
+      edits: edits.length > 0 ? edits : ['Reviewer proposed changes while marking agreed=true'],
+      requiredChanges: requiredChanges.length > 0 ? requiredChanges : suppliedPlan ?? [],
+    };
+  }
+
+  return {
+    valid: true,
+    agreed: obj.agreed,
+    proposalId,
+    edits,
+    requiredChanges,
+  };
+}
+
+export function parseCollaborateRound2(raw: string): CollaborateRound2 {
+  const obj = extractJsonObject<Record<string, unknown>>(raw);
+  if (!obj || typeof obj.agreed !== 'boolean' || !isStringArrayStrict(obj.edits)) {
+    return {
+      valid: false,
+      agreed: false,
+      edits: ['Collaborator output missing valid JSON object, boolean "agreed", or string[] "edits"'],
       mergedPlan: raw.trim() ? [raw.trim().slice(0, 600)] : [],
       gptSubtasks: [],
       geminiSubtasks: [],
       finalAnswer: undefined,
     };
   }
+  const mergedPlan = toStringArray(obj.mergedPlan ?? obj.plan);
+  const finalAnswer = typeof obj.finalAnswer === 'string' ? obj.finalAnswer.trim() : undefined;
+  const hasContent = mergedPlan.length > 0 || Boolean(finalAnswer);
   return {
-    valid: true,
-    agreed: obj.agreed === true,
+    valid: obj.agreed ? hasContent : true,
+    agreed: obj.agreed && hasContent,
     edits: toStringArray(obj.edits),
-    mergedPlan: toStringArray(obj.mergedPlan ?? obj.plan),
+    mergedPlan,
     gptSubtasks: toStringArray(obj.gptSubtasks),
     geminiSubtasks: toStringArray(obj.geminiSubtasks),
-    finalAnswer: typeof obj.finalAnswer === 'string' ? obj.finalAnswer.trim() : undefined,
+    finalAnswer,
   };
 }
 
@@ -228,11 +339,44 @@ function formatPlanText(card: DecisionCard): string {
   return lines.join('\n\n').trim() || card.finalAnswer || card.stance;
 }
 
+function buildReworkExcerpt(previousOutput: string, fixes: string[], maxLen = 4000): string {
+  const text = previousOutput.trim();
+  if (text.length <= maxLen) return text;
+
+  const head = text.slice(0, 1800);
+  const tail = text.slice(-1400);
+  const tokens = fixes
+    .join(' ')
+    .split(/[^a-zA-Z0-9_\u4e00-\u9fff]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .slice(0, 12);
+
+  const middleLines: string[] = [];
+  if (tokens.length > 0) {
+    const midSlice = text.slice(1800, text.length - 1400);
+    for (const line of midSlice.split(/\r?\n/)) {
+      if (tokens.some((tok) => line.toLowerCase().includes(tok.toLowerCase()))) {
+        middleLines.push(line);
+        if (middleLines.join('\n').length >= 700) break;
+      }
+    }
+  }
+
+  return [
+    head,
+    middleLines.length > 0
+      ? `\n... [matched issue context] ...\n${middleLines.join('\n')}\n... [omitted middle excerpt] ...\n`
+      : `\n... [${text.length - 3200} chars omitted] ...\n`,
+    tail,
+  ].join('');
+}
+
 function splitSubtasks(
   card: DecisionCard,
-  task: string,
+  taskContext: string,
 ): { gptTask: string; geminiTask: string } {
-  const planLines = card.plan.length > 0 ? card.plan.join('\n- ') : card.stance || task;
+  const planLines = card.plan.length > 0 ? card.plan.join('\n- ') : card.stance || taskContext;
   const gptItems =
     card.gptSubtasks.length > 0
       ? card.gptSubtasks
@@ -243,8 +387,8 @@ function splitSubtasks(
       : ['负责整体内容整合、表达润色与易读性组织'];
 
   return {
-    gptTask: `总任务：${task}\n既定规划：\n- ${planLines}\n\n你（GPT 执行节点）的子任务：\n- ${gptItems.join('\n- ')}\n请直接输出高质量成品，保持精炼。`,
-    geminiTask: `总任务：${task}\n既定规划：\n- ${planLines}\n\n你（Gemini 执行节点）的子任务：\n- ${geminiItems.join('\n- ')}\n请直接输出高质量成品，保持精炼。`,
+    gptTask: `${taskContext}\n\n既定规划：\n- ${planLines}\n\n你（GPT 执行节点）的子任务：\n- ${gptItems.join('\n- ')}\n请直接输出高质量成品，保持精炼。`,
+    geminiTask: `${taskContext}\n\n既定规划：\n- ${planLines}\n\n你（Gemini 执行节点）的子任务：\n- ${geminiItems.join('\n- ')}\n请直接输出高质量成品，保持精炼。`,
   };
 }
 
@@ -322,7 +466,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     revisionFeedback?: RevisionFeedback,
   ): Promise<DeliverableItem[]> => {
     const revisionSuffix = revisionFeedback
-      ? `\n\n【来自审查者 ${revisionFeedback.reviewerLabel} 的返工修改要求】：\n- ${revisionFeedback.fixes.join('\n- ')}\n\n上一版交付参考：\n${revisionFeedback.previousOutput.slice(0, 1500)}`
+      ? `\n\n【来自审查者 ${revisionFeedback.reviewerLabel} 的返工修改要求】：\n- ${revisionFeedback.fixes.join('\n- ')}\n\n上一版交付参考：\n${buildReworkExcerpt(revisionFeedback.previousOutput, revisionFeedback.fixes)}`
       : '';
     const execRoundNum = revisionFeedback?.round ?? 1;
 
@@ -473,7 +617,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       item: { sourceTitle: string; card: DecisionCard },
       idx: number,
     ): Promise<DeliverableItem> => {
-      const splitBase = splitSubtasks(item.card, task);
+      const splitBase = splitSubtasks(item.card, compactTask);
       const gptTask = `${splitBase.gptTask}${revisionSuffix}`;
       const geminiTask = `${splitBase.geminiTask}${revisionSuffix}`;
       let gptRes;
@@ -777,7 +921,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     };
   }
 
-  // Mode B: COLLABORATE (初稿提案后，最多进行 maxRounds 次双方互审；双方 agreed: true 即提前达成共识输出，耗尽仍分歧则输出并报告分歧，不进入可写执行)
+  // Mode B: COLLABORATE (初稿后综合为单一候选方案 V_r 并计算 proposalId，双方针对同一候选方案做最多 N 次审核；双方确认同一 proposalId 即 CONSENSUS，否则附分歧报告并阻断执行)
   if (config.decisionMode === 'collaborate') {
     const r1Prompt = `${compactTask}
 
@@ -797,8 +941,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       ),
     ]);
 
-    let cardA = parseDecisionCard(r1A.text);
-    let cardB = parseDecisionCard(r1B.text);
+    const cardA = parseDecisionCard(r1A.text);
+    const cardB = parseDecisionCard(r1B.text);
     steps.push(
       {
         stage: 'decision',
@@ -823,35 +967,82 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     );
 
     let consensusCard: DecisionCard = cardA;
+    let approvedProposalId = '';
     let consensusStatus: ConsensusStatus = 'DISAGREEMENT';
     let consensusApproved = false;
     let roundsUsed = 0;
     let lastRoundInvalid = false;
     const disagreementLog: string[] = [];
 
-    const makeReviewPrompt = (
-      selfCard: DecisionCard,
-      peerName: string,
-      peerCard: DecisionCard,
-      reviewRound: number,
-    ) =>
-      `${compactTask}
-
-第 ${reviewRound}/${config.maxRounds} 次互审：
-你的当前卡片：${JSON.stringify({ stance: selfCard.stance, plan: selfCard.plan, risks: selfCard.risks })}
-同伴（${peerName}）的当前卡片：${JSON.stringify({ stance: peerCard.stance, plan: peerCard.plan, risks: peerCard.risks })}
-
-请只针对差异点做审查融合：若你认可该融合方案即可将 agreed 设为 true，否则设为 false 并在 edits 写明分歧点。严格输出 JSON：
-{"agreed":true,"edits":["吸纳/分歧说明"],"mergedPlan":["步骤1","步骤2"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]${hasExecutors ? '' : ',"finalAnswer":"融合后的完整最终回答"'}}`;
-
     for (let reviewRound = 1; reviewRound <= config.maxRounds; reviewRound++) {
+      const synthesizer = reviewRound % 2 === 1 ? first : second;
+      const synthLabel = reviewRound % 2 === 1 ? firstLabel : secondLabel;
+      const synthPrompt = `${compactTask}
+
+请整合以下双方提案${disagreementLog.length > 0 ? '与上一轮审核修改意见' : ''}，生成单一统一候选方案 V${reviewRound}（供双方共同审核），严格输出非空 JSON：
+- ${firstLabel} 初稿：${JSON.stringify(cardA)}
+- ${secondLabel} 初稿：${JSON.stringify(cardB)}
+${disagreementLog.length > 0 ? `- 前轮审核反馈：\n${disagreementLog.slice(-3).join('\n')}` : ''}
+
+输出 JSON：
+{"stance":"统一结论","plan":["步骤1","步骤2"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]${hasExecutors ? '' : ',"finalAnswer":"统一的完整最终回答"'}}`;
+
+      const synthRes = await runner.run(
+        {
+          provider: synthesizer.provider,
+          model: synthesizer.slot.model,
+          effort: synthesizer.slot.effort,
+          prompt: synthPrompt,
+        },
+        readOnlyConfig,
+        ceilingConfig,
+      );
+      const candidateCard = parseDecisionCard(synthRes.text);
+      const proposalId = computeProposalId(candidateCard);
+      roundsUsed = reviewRound;
+
+      steps.push({
+        stage: 'decision',
+        provider: synthesizer.provider,
+        model: synthesizer.slot.model,
+        effort: synthesizer.slot.effort,
+        role: `候选方案 V${reviewRound} (${synthLabel})`,
+        round: reviewRound,
+        durationMs: synthRes.durationMs,
+        summary: `${proposalId}: ${candidateCard.stance || synthRes.text.slice(0, 80)}`,
+      });
+
+      if (!hasSubstantiveProposal(candidateCard)) {
+        lastRoundInvalid = true;
+        disagreementLog.push(`第 ${reviewRound} 次审核：候选方案 ${proposalId} 内容为空，无法确认。`);
+        continue;
+      }
+
+      const candidatePayload = JSON.stringify({
+        proposalId,
+        stance: candidateCard.stance,
+        plan: candidateCard.plan,
+        risks: candidateCard.risks,
+        gptSubtasks: candidateCard.gptSubtasks,
+        geminiSubtasks: candidateCard.geminiSubtasks,
+        ...(candidateCard.finalAnswer ? { finalAnswer: candidateCard.finalAnswer } : {}),
+      });
+
+      const reviewCandidatePrompt = `${compactTask}
+
+第 ${reviewRound}/${config.maxRounds} 次互审 —— 请审核下方同一份候选方案（版本 ${proposalId}）：
+${candidatePayload}
+
+若你完全认可该版本（不得再附带未解决修改），将 "agreed" 设为 true 且 "requiredChanges" 置空数组 []；否则设为 false 并列出 "requiredChanges"。必须回传完全一致的 "proposalId"：
+{"proposalId":"${proposalId}","agreed":true,"edits":["审核意见"],"requiredChanges":[]}`;
+
       const [rA, rB] = await Promise.all([
         runner.run(
           {
             provider: first.provider,
             model: first.slot.model,
             effort: first.slot.effort,
-            prompt: makeReviewPrompt(cardA, secondLabel, cardB, reviewRound),
+            prompt: reviewCandidatePrompt,
           },
           readOnlyConfig,
           ceilingConfig,
@@ -861,16 +1052,16 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
             provider: second.provider,
             model: second.slot.model,
             effort: second.slot.effort,
-            prompt: makeReviewPrompt(cardB, firstLabel, cardA, reviewRound),
+            prompt: reviewCandidatePrompt,
           },
           readOnlyConfig,
           ceilingConfig,
         ),
       ]);
 
-      const parsedA = parseCollaborateRound2(rA.text);
-      const parsedB = parseCollaborateRound2(rB.text);
-      roundsUsed = reviewRound;
+      const parsedA = parseCollaborateReview(rA.text, proposalId, candidateCard.plan);
+      const parsedB = parseCollaborateReview(rB.text, proposalId, candidateCard.plan);
+
       steps.push(
         {
           stage: 'decision',
@@ -880,7 +1071,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
           role: '协作审核 #1',
           round: reviewRound,
           durationMs: rA.durationMs,
-          summary: `valid=${parsedA.valid}, agreed=${parsedA.agreed}`,
+          summary: `${proposalId} valid=${parsedA.valid}, agreed=${parsedA.agreed}`,
         },
         {
           stage: 'decision',
@@ -890,44 +1081,24 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
           role: '协作审核 #2',
           round: reviewRound,
           durationMs: rB.durationMs,
-          summary: `valid=${parsedB.valid}, agreed=${parsedB.agreed}`,
+          summary: `${proposalId} valid=${parsedB.valid}, agreed=${parsedB.agreed}`,
         },
       );
 
       if (parsedA.valid && parsedB.valid && parsedA.agreed && parsedB.agreed) {
         consensusStatus = 'CONSENSUS';
         consensusApproved = true;
-        consensusCard = {
-          stance: cardA.stance || cardB.stance,
-          plan: parsedA.mergedPlan.length > 0 ? parsedA.mergedPlan : parsedB.mergedPlan,
-          risks: [...new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
-          gptSubtasks: parsedA.gptSubtasks.length > 0 ? parsedA.gptSubtasks : parsedB.gptSubtasks,
-          geminiSubtasks:
-            parsedB.geminiSubtasks.length > 0 ? parsedB.geminiSubtasks : parsedA.geminiSubtasks,
-          finalAnswer: parsedA.finalAnswer || parsedB.finalAnswer,
-        };
+        consensusCard = candidateCard;
+        approvedProposalId = proposalId;
         break;
       }
 
       lastRoundInvalid = !parsedA.valid || !parsedB.valid;
+      consensusCard = candidateCard;
+      approvedProposalId = proposalId;
       disagreementLog.push(
-        `第 ${reviewRound} 次审核：#1(${firstLabel}) agreed=${parsedA.agreed}${parsedA.edits.length ? ` [${parsedA.edits.join('；')}]` : ''}；#2(${secondLabel}) agreed=${parsedB.agreed}${parsedB.edits.length ? ` [${parsedB.edits.join('；')}]` : ''}`,
+        `第 ${reviewRound} 次审核 (${proposalId})：#1(${firstLabel}) agreed=${parsedA.agreed}, valid=${parsedA.valid}${parsedA.requiredChanges.length || parsedA.edits.length ? ` [${[...parsedA.requiredChanges, ...parsedA.edits].join('；')}]` : ''}；#2(${secondLabel}) agreed=${parsedB.agreed}, valid=${parsedB.valid}${parsedB.requiredChanges.length || parsedB.edits.length ? ` [${[...parsedB.requiredChanges, ...parsedB.edits].join('；')}]` : ''}`,
       );
-
-      cardA = {
-        ...cardA,
-        plan: parsedA.mergedPlan.length > 0 ? parsedA.mergedPlan : cardA.plan,
-        gptSubtasks: parsedA.gptSubtasks.length > 0 ? parsedA.gptSubtasks : cardA.gptSubtasks,
-        geminiSubtasks: parsedA.geminiSubtasks.length > 0 ? parsedA.geminiSubtasks : cardA.geminiSubtasks,
-        finalAnswer: parsedA.finalAnswer || cardA.finalAnswer,
-      };
-      cardB = {
-        ...cardB,
-        plan: parsedB.mergedPlan.length > 0 ? parsedB.mergedPlan : cardB.plan,
-        gptSubtasks: parsedB.gptSubtasks.length > 0 ? parsedB.gptSubtasks : cardB.gptSubtasks,
-        geminiSubtasks: parsedB.geminiSubtasks.length > 0 ? parsedB.geminiSubtasks : cardB.geminiSubtasks,
-        finalAnswer: parsedB.finalAnswer || cardB.finalAnswer,
-      };
     }
 
     if (!consensusApproved) {
@@ -945,6 +1116,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
           : 'none',
         approved: false,
         consensusStatus,
+        proposalId: approvedProposalId || undefined,
         roundsUsed,
         maxRounds: config.maxRounds,
         deliverables: [
@@ -955,9 +1127,10 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
             model: `${first.slot.model} × ${second.slot.model}`,
             effort: `${first.slot.effort}/${second.slot.effort}`,
             content: [
-              `> ⚠️ 状态：\`${consensusStatus}\`（已完成 ${roundsUsed}/${config.maxRounds} 次互审，双方仍未达成一致，已阻止进入执行层）。\n>\n> **分歧记录**：\n${disagreementLog.map((d) => `> - ${d}`).join('\n')}`,
-              `### 1. ${firstLabel} 最新方案\n${cardA.finalAnswer || formatPlanText(cardA)}`,
-              `### 2. ${secondLabel} 最新方案\n${cardB.finalAnswer || formatPlanText(cardB)}`,
+              `> ⚠️ 状态：\`${consensusStatus}\`（已完成 ${roundsUsed}/${config.maxRounds} 次互审，双方未对同一候选版本 \`${approvedProposalId || '-'}\` 同时确认，已阻止进入执行层）。\n>\n> **分歧记录**：\n${disagreementLog.map((d) => `> - ${d}`).join('\n')}`,
+              `### 候选方案快照\n${consensusCard.finalAnswer || formatPlanText(consensusCard)}`,
+              `### #1 ${firstLabel} 初稿\n${cardA.finalAnswer || formatPlanText(cardA)}`,
+              `### #2 ${secondLabel} 初稿\n${cardB.finalAnswer || formatPlanText(cardB)}`,
             ].join('\n\n---\n\n'),
           },
         ],
@@ -976,12 +1149,13 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         executionStrategy: 'none',
         approved: true,
         consensusStatus: 'CONSENSUS',
+        proposalId: approvedProposalId,
         roundsUsed,
         maxRounds: config.maxRounds,
         deliverables: [
           {
             id: 'collab_consensus',
-            title: `双模型共识成果（${roundsUsed}/${config.maxRounds} 次审核通过 · ${firstLabel} × ${secondLabel}）`,
+            title: `双模型共识成果（${roundsUsed}/${config.maxRounds} 次审核确认 ${approvedProposalId} · ${firstLabel} × ${secondLabel}）`,
             providerLabel: `${providerName(first.provider)} × ${providerName(second.provider)}`,
             model: `${first.slot.model} × ${second.slot.model}`,
             effort: `${first.slot.effort}/${second.slot.effort}`,
@@ -995,7 +1169,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
 
     const deliverables = await runExecutorStage([
       {
-        sourceTitle: `${firstLabel} × ${secondLabel} 共识`,
+        sourceTitle: `${firstLabel} × ${secondLabel} 共识 (${approvedProposalId})`,
         card: consensusCard,
       },
     ]);
@@ -1009,6 +1183,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
       approved: true,
       consensusStatus: 'CONSENSUS',
+      proposalId: approvedProposalId,
       roundsUsed,
       maxRounds: config.maxRounds,
       deliverables,
@@ -1017,11 +1192,14 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     };
   }
 
-  // Mode C: SUPERVISE (maxRounds = 审查者总审核次数预算；规定次数内审查通过即提前输出，耗尽仍未满意也输出并附完整问题报告)
+  // Mode C: SUPERVISE (effectiveMaxRounds = 审查者总审核次数预算；开启执行模型时强制最低 2 次以确保 pre-exec 与 post-exec 均不超预算)
   const reviewer = first;
   const worker = second;
   const reviewerLabel = firstLabel;
   const workerLabel = secondLabel;
+  const effectiveMaxRounds = hasExecutors
+    ? Math.max(MIN_SUPERVISE_EXEC_ROUNDS, config.maxRounds)
+    : config.maxRounds;
 
   let currentDraft = '';
   let lastFixes: string[] = [];
@@ -1031,10 +1209,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
   const issueLog: string[] = [];
 
   const preExecMaxRounds = !hasExecutors
-    ? config.maxRounds
-    : config.maxRounds >= 2
-      ? config.maxRounds - 1
-      : 1;
+    ? effectiveMaxRounds
+    : Math.max(1, effectiveMaxRounds - 1);
 
   for (let round = 1; round <= preExecMaxRounds; round++) {
     const workerPrompt =
@@ -1068,7 +1244,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
 
     const auditPrompt = `${compactTask}
 
-请作为严格审查者（#1）进行第 ${reviewsUsed + 1}/${config.maxRounds} 次审查，审核下面来自 ${workerLabel} 的产出：
+请作为严格审查者（#1）进行第 ${reviewsUsed + 1}/${effectiveMaxRounds} 次审查，审核下面来自 ${workerLabel} 的产出：
 ---
 ${currentDraft}
 ---
@@ -1113,7 +1289,7 @@ ${currentDraft}
   if (!hasExecutors) {
     const finalContent = approved
       ? currentDraft
-      : `> ⚠️ 已完成 ${reviewsUsed}/${config.maxRounds} 次审查，审查者 **${reviewerLabel}** 仍未满意，现输出结果并附问题清单：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${currentDraft}`;
+      : `> ⚠️ 已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查，审查者 **${reviewerLabel}** 仍未满意，现输出结果并附问题清单：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${currentDraft}`;
     return {
       runId,
       timestamp: Date.now(),
@@ -1123,14 +1299,14 @@ ${currentDraft}
       executionStrategy: 'none',
       approved,
       roundsUsed: reviewsUsed,
-      maxRounds: config.maxRounds,
+      maxRounds: effectiveMaxRounds,
       reviewerComment,
       deliverables: [
         {
           id: 'supervise_result',
           title: approved
-            ? `监督审查通过（${reviewsUsed}/${config.maxRounds} 次 · 审查：${reviewerLabel} ｜ 产出：${workerLabel}）`
-            : `监督未满意（已达 ${reviewsUsed}/${config.maxRounds} 次审查上限 · 附问题报告）`,
+            ? `监督审查通过（${reviewsUsed}/${effectiveMaxRounds} 次 · 审查：${reviewerLabel} ｜ 产出：${workerLabel}）`
+            : `监督未满意（已达 ${reviewsUsed}/${effectiveMaxRounds} 次审查上限 · 附问题报告）`,
           providerLabel: `${reviewerLabel} 监督 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
@@ -1153,16 +1329,16 @@ ${currentDraft}
       executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
       approved: false,
       roundsUsed: reviewsUsed,
-      maxRounds: config.maxRounds,
+      maxRounds: effectiveMaxRounds,
       reviewerComment,
       deliverables: [
         {
           id: 'supervise_precheck_rejected',
-          title: `监督预审未通过（已达 ${reviewsUsed}/${config.maxRounds} 次 · 已阻止进入执行层）`,
+          title: `监督预审未通过（已达 ${reviewsUsed}/${effectiveMaxRounds} 次 · 已阻止进入执行层）`,
           providerLabel: `${reviewerLabel} 监督 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
-          content: `> ⚠️ 执行前方案审查未通过（已完成 ${reviewsUsed}/${config.maxRounds} 次审查），已阻断执行层。\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${currentDraft}`,
+          content: `> ⚠️ 执行前方案审查未通过（已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查），已阻断执行层。\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${currentDraft}`,
         },
       ],
       steps,
@@ -1170,9 +1346,9 @@ ${currentDraft}
     };
   }
 
-  // Pre-exec approved! Use remaining review budget for executor output + #1 Reviewer final gates & rework
+  // Pre-exec approved! Strictly spend only remaining budget (effectiveMaxRounds - reviewsUsed >= 1)
   const planCard = parseDecisionCard(currentDraft);
-  const postExecMaxRounds = Math.max(1, config.maxRounds - reviewsUsed);
+  const postExecMaxRounds = Math.max(1, effectiveMaxRounds - reviewsUsed);
   let execDeliverables: DeliverableItem[] = [];
   let combinedExecBody = '';
   let revisionFeedback: RevisionFeedback | undefined;
@@ -1189,7 +1365,7 @@ ${currentDraft}
 
     const finalGatePrompt = `${compactTask}
 
-以下是执行层根据规划生成的交付件，请作为审查者（#1）进行第 ${reviewsUsed + 1}/${config.maxRounds} 次审查验收：
+以下是执行层根据规划生成的交付件，请作为审查者（#1）进行第 ${reviewsUsed + 1}/${effectiveMaxRounds} 次审查验收：
 ---
 ${combinedExecBody}
 ---
@@ -1241,8 +1417,8 @@ ${combinedExecBody}
   if (!approved) {
     const flagged = execDeliverables.map((d) => ({
       ...d,
-      title: `${d.title}（⚠️ 已达 ${reviewsUsed}/${config.maxRounds} 次审查仍未满意）`,
-      content: `> ⚠️ 已达到审查次数上限（${reviewsUsed}/${config.maxRounds} 次），审查者 **${reviewerLabel}** 仍未给出 PASS，现输出结果并附问题报告：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${d.content}`,
+      title: `${d.title}（⚠️ 已达 ${reviewsUsed}/${effectiveMaxRounds} 次审查仍未满意）`,
+      content: `> ⚠️ 已达到审查次数上限（${reviewsUsed}/${effectiveMaxRounds} 次），审查者 **${reviewerLabel}** 仍未给出 PASS，现输出结果并附问题报告：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${d.content}`,
     }));
     return {
       runId,
@@ -1253,7 +1429,7 @@ ${combinedExecBody}
       executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
       approved: false,
       roundsUsed: reviewsUsed,
-      maxRounds: config.maxRounds,
+      maxRounds: effectiveMaxRounds,
       reviewerComment,
       deliverables: flagged,
       steps,
@@ -1265,11 +1441,11 @@ ${combinedExecBody}
     execDeliverables.length === 1
       ? {
           ...execDeliverables[0],
-          title: `${execDeliverables[0].title}（第 ${reviewsUsed}/${config.maxRounds} 次通过 ${reviewerLabel} 终审）`,
+          title: `${execDeliverables[0].title}（第 ${reviewsUsed}/${effectiveMaxRounds} 次通过 ${reviewerLabel} 终审）`,
         }
       : {
           id: 'supervise_gated_exec',
-          title: `终审通过交付（${reviewsUsed}/${config.maxRounds} 次 · 审查：${reviewerLabel}）`,
+          title: `终审通过交付（${reviewsUsed}/${effectiveMaxRounds} 次 · 审查：${reviewerLabel}）`,
           providerLabel: execDeliverables.map((d) => d.providerLabel).join(' + '),
           model: execDeliverables.map((d) => d.model).join(' + '),
           effort: execDeliverables.map((d) => d.effort).join('/'),
@@ -1285,7 +1461,7 @@ ${combinedExecBody}
     executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
     approved: true,
     roundsUsed: reviewsUsed,
-    maxRounds: config.maxRounds,
+    maxRounds: effectiveMaxRounds,
     reviewerComment,
     deliverables: [gatedDeliverable],
     steps,

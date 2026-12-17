@@ -109,6 +109,7 @@ interface PermissionConfig {
 interface OrchestratorConfig {
   active: boolean;
   orchestratorEnabled: boolean;
+  lockOrchestration: boolean;
   saveHistory: boolean;
   normal: { provider: ProviderId; model: string; effort: string };
   decisionOrder: ['gpt', 'gemini'] | ['gemini', 'gpt'];
@@ -176,6 +177,8 @@ interface PanelState {
   hasLegacyHistory?: boolean;
   workspaceScopeHash?: string;
   cleared?: boolean;
+  clearedCurrent?: boolean;
+  clearedLegacy?: boolean;
   legacyCleared?: boolean;
   latestResult?: {
     topology: string;
@@ -194,6 +197,7 @@ let state: PanelState = {
   config: {
     active: true,
     orchestratorEnabled: false,
+    lockOrchestration: true,
     saveHistory: false,
     normal: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'medium' },
     decisionOrder: ['gpt', 'gemini'],
@@ -249,7 +253,7 @@ function getSkybridge(): OpenAISkybridge | undefined {
 
 let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
 
-const app = new App({ name: 'bimo', version: '1.2.2' });
+const app = new App({ name: 'bimo', version: '1.2.3' });
 
 async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (bridgeMode === 'skybridge') {
@@ -513,6 +517,10 @@ function renderPermissionsMenu(cfg: OrchestratorConfig): string {
             .join('')}
           <div class="dropdown-divider"></div>
           <div class="perm-form">
+            <label class="perm-check" title="Prevent model tool overrides from changing mode, models, or review rounds">
+              <input type="checkbox" data-action="toggle-lock-orchestration" ${cfg.lockOrchestration ? 'checked' : ''} />
+              <span>Lock routing</span>
+            </label>
             <label class="perm-check">
               <input type="checkbox" data-action="toggle-perm-custom" ${p.customOverride ? 'checked' : ''} />
               <span>Per-provider override</span>
@@ -652,29 +660,34 @@ function renderOrchestratorSurfaces(cfg: OrchestratorConfig): string {
             </div>
             ${
               cfg.decisionMode !== 'compare'
-                ? `
-              <div class="seg-mono" title="Review rounds (1-10)">
-                ${[1, 2, 3, 5]
+                ? (() => {
+                    const minRounds = cfg.decisionMode === 'supervise' && activeExecutors > 0 ? 2 : 1;
+                    const presets = minRounds === 2 ? [2, 3, 5] : [1, 2, 3, 5];
+                    const shownRounds = Math.max(minRounds, cfg.maxRounds);
+                    return `
+              <div class="seg-mono" title="Review rounds (${minRounds}-10)">
+                ${presets
                   .map(
                     (n) =>
-                      `<button type="button" class="seg-mono-btn ${cfg.maxRounds === n ? 'is-active' : ''}" data-action="set-max-rounds" data-rounds="${n}">${n}r</button>`,
+                      `<button type="button" class="seg-mono-btn ${shownRounds === n ? 'is-active' : ''}" data-action="set-max-rounds" data-rounds="${n}">${n}r</button>`,
                   )
                   .join('')}
-                <label class="rounds-custom ${![1, 2, 3, 5].includes(cfg.maxRounds) ? 'is-active' : ''}" title="Custom review rounds (1-10)">
+                <label class="rounds-custom ${!presets.includes(shownRounds) ? 'is-active' : ''}" title="Custom review rounds (${minRounds}-10)">
                   <input
                     type="number"
                     class="rounds-input"
-                    min="1"
+                    min="${minRounds}"
                     max="10"
                     step="1"
-                    value="${cfg.maxRounds}"
+                    value="${shownRounds}"
                     data-action="set-custom-rounds"
                     aria-label="Custom review rounds"
                   />
                   <span>r</span>
                 </label>
               </div>
-            `
+            `;
+                  })()
                 : ''
             }
           `
@@ -952,15 +965,10 @@ async function persistAndSync(): Promise<void> {
   render();
   try {
     const res = await callHostTool('app_save_config', { config: state.config });
-    const sc = extractStructuredContent(res);
-    if (sc?.config) {
-      state.config = sc.config;
-    }
-    if (sc?.summary) {
-      state.summary = sc.summary;
-    }
-    if (typeof sc?.historyCount === 'number') {
-      state.historyCount = sc.historyCount;
+    const outcome = applyResultPayload(res);
+    if (outcome.workspaceChanged && historyOpen) {
+      const hRes = await callHostTool('app_get_history', { limit: 8 });
+      applyResultPayload(hRes);
     }
     await syncHostContext();
   } catch (err) {
@@ -1036,6 +1044,11 @@ async function refreshFullStateFromUi(): Promise<void> {
   } catch {
     // ignore background UI refresh error
   }
+}
+
+function getMinAllowedRounds(cfg: OrchestratorConfig): number {
+  const hasExec = cfg.executionModels.gpt.enabled || cfg.executionModels.gemini.enabled;
+  return cfg.orchestratorEnabled && cfg.decisionMode === 'supervise' && hasExec ? 2 : 1;
 }
 
 function setEffortInState(target: string, effort: string): void {
@@ -1128,7 +1141,8 @@ function bindEvents(): void {
     if (target?.dataset.action === 'set-custom-rounds' && ev.key === 'Enter') {
       ev.preventDefault();
       const rawVal = Number((target as HTMLInputElement).value);
-      const clamped = Number.isFinite(rawVal) ? Math.min(10, Math.max(1, Math.round(rawVal))) : 2;
+      const minR = getMinAllowedRounds(state.config);
+      const clamped = Number.isFinite(rawVal) ? Math.min(10, Math.max(minR, Math.round(rawVal))) : Math.max(minR, 2);
       state.config.maxRounds = clamped;
       await persistAndSync();
     }
@@ -1141,7 +1155,8 @@ function bindEvents(): void {
 
     if (action === 'set-custom-rounds') {
       const rawVal = Number((el as HTMLInputElement).value);
-      const clamped = Number.isFinite(rawVal) ? Math.min(10, Math.max(1, Math.round(rawVal))) : 2;
+      const minR = getMinAllowedRounds(state.config);
+      const clamped = Number.isFinite(rawVal) ? Math.min(10, Math.max(minR, Math.round(rawVal))) : Math.max(minR, 2);
       state.config.maxRounds = clamped;
       await persistAndSync();
       return;
@@ -1167,7 +1182,14 @@ function bindEvents(): void {
         state.config.decisionModels[provider].enabled = checked;
       } else {
         state.config.executionModels[provider].enabled = checked;
+        state.config.maxRounds = Math.max(getMinAllowedRounds(state.config), state.config.maxRounds);
       }
+      await persistAndSync();
+      return;
+    }
+
+    if (action === 'toggle-lock-orchestration') {
+      state.config.lockOrchestration = (el as HTMLInputElement).checked;
       await persistAndSync();
       return;
     }
@@ -1271,12 +1293,14 @@ function bindEvents(): void {
 
     if (action === 'set-decision-mode') {
       state.config.decisionMode = btn.dataset.mode as DecisionMode;
+      state.config.maxRounds = Math.max(getMinAllowedRounds(state.config), state.config.maxRounds);
       await persistAndSync();
       return;
     }
 
     if (action === 'set-max-rounds') {
-      state.config.maxRounds = Number(btn.dataset.rounds) || 2;
+      const minR = getMinAllowedRounds(state.config);
+      state.config.maxRounds = Math.max(minR, Number(btn.dataset.rounds) || 2);
       await persistAndSync();
       return;
     }
@@ -1339,9 +1363,9 @@ function bindEvents(): void {
       clearingHistory = true;
       render();
       try {
-        const res = await callHostTool('app_clear_history', {});
+        const res = await callHostTool('app_clear_history', { scope: 'current' });
         const sc = extractStructuredContent(res);
-        if (sc?.cleared === true) {
+        if (sc?.clearedCurrent === true || sc?.cleared === true) {
           state.recentRuns = [];
           state.latestResult = undefined;
           state.historyCount = typeof sc.historyCount === 'number' ? sc.historyCount : 0;
@@ -1367,12 +1391,12 @@ function bindEvents(): void {
       clearingHistory = true;
       render();
       try {
-        const res = await callHostTool('app_clear_history', { includeLegacy: true });
+        const res = await callHostTool('app_clear_history', { scope: 'legacy' });
         const sc = extractStructuredContent(res);
         if (typeof sc?.hasLegacyHistory === 'boolean') {
           state.hasLegacyHistory = sc.hasLegacyHistory;
         }
-        if (sc?.legacyCleared === true) {
+        if (sc?.clearedLegacy === true || sc?.legacyCleared === true) {
           statusMessage = 'Legacy history cleared';
         } else {
           statusMessage = 'Failed to clear legacy history';

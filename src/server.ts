@@ -14,6 +14,7 @@ import { runOrchestration } from './orchestrator.js';
 import { getDualQuotas } from './quota.js';
 import { CliModelRunner, RunnerError, checkEnvironment } from './runners.js';
 import {
+  ClearHistoryScope,
   MAX_CONTEXT_BRIEF_CHARS,
   OrchestrationResult,
   OrchestratorConfig,
@@ -101,18 +102,19 @@ export function mergeConfig(
   override?: Partial<OrchestratorConfig> | null,
 ): OrchestratorConfig {
   const lockedPermissions = enforcePermissionCeiling(base.permissions, base.permissions);
-  if (!override) {
-    return {
+  if (!override || base.lockOrchestration) {
+    return normalizeConfig({
       ...base,
       permissions: lockedPermissions,
-    };
+    });
   }
-  // Security boundary (P0-2 / P1): model tool overrides cannot toggle active, enable history saving,
-  // or escalate permissions / workingDir beyond the user's saved ceiling.
+  // Security boundary (P0-2 / P1): even when lockOrchestration=false, model tool overrides
+  // cannot toggle active, lockOrchestration, saveHistory, or escalate permissions / workingDir.
   return normalizeConfig({
     ...base,
     ...override,
     active: base.active,
+    lockOrchestration: base.lockOrchestration,
     saveHistory: base.saveHistory,
     normal: { ...base.normal, ...(override.normal ?? {}) },
     decisionModels: {
@@ -128,31 +130,49 @@ export function mergeConfig(
   });
 }
 
-async function resolveHostWorkspaceRoot(server: Server): Promise<string | undefined> {
+async function resolveHostWorkspaceRoot(
+  server: Server,
+): Promise<{ scopeRoot?: string; rootCount: number }> {
   try {
     const caps = server.getClientCapabilities();
     if (!caps?.roots) {
-      return undefined;
+      return { scopeRoot: undefined, rootCount: 0 };
     }
     const result = await Promise.race([
       server.listRoots(),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
     ]);
     const roots = result?.roots;
-    if (!Array.isArray(roots)) return undefined;
+    if (!Array.isArray(roots)) return { scopeRoot: undefined, rootCount: 0 };
+    const localPaths: string[] = [];
     for (const root of roots) {
       if (typeof root?.uri === 'string' && root.uri.startsWith('file://')) {
         try {
-          return fileURLToPath(root.uri);
+          localPaths.push(path.resolve(fileURLToPath(root.uri)));
         } catch {
           // ignore malformed file URI
         }
       }
     }
+    if (localPaths.length === 0) return { scopeRoot: undefined, rootCount: 0 };
+    if (localPaths.length === 1) return { scopeRoot: localPaths[0], rootCount: 1 };
+
+    // Multi-root workspace: prefer a root matching process.cwd(), otherwise hash canonical sorted set
+    const cwdNorm = path.resolve(process.cwd());
+    const cmp = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const cwdCmp = cmp(cwdNorm);
+    const matched = localPaths.find(
+      (p) => cwdCmp === cmp(p) || cwdCmp.startsWith(cmp(p) + path.sep),
+    );
+    if (matched) {
+      return { scopeRoot: matched, rootCount: localPaths.length };
+    }
+    const sorted = [...new Set(localPaths.map(cmp))].sort();
+    return { scopeRoot: sorted.join('|'), rootCount: localPaths.length };
   } catch {
     // ignore clients that do not implement roots/list
   }
-  return undefined;
+  return { scopeRoot: undefined, rootCount: 0 };
 }
 
 function resolveHistoryScope(config: OrchestratorConfig, hostRoot?: string): string | undefined {
@@ -165,11 +185,15 @@ function resolveHistoryScope(config: OrchestratorConfig, hostRoot?: string): str
   return undefined;
 }
 
-async function buildUiPanelState(store: ConfigStore, forceQuotas = false, hostRoot?: string) {
+async function buildUiPanelState(
+  store: ConfigStore,
+  forceQuotas = false,
+  hostInfo: { scopeRoot?: string; rootCount: number } = { rootCount: 0 },
+) {
   const config = store.loadConfig();
   const env = checkEnvironment();
   const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
-  const scope = resolveHistoryScope(config, hostRoot);
+  const scope = resolveHistoryScope(config, hostInfo.scopeRoot);
   const historyCount = store.getHistoryCount(scope);
   return {
     config,
@@ -180,6 +204,7 @@ async function buildUiPanelState(store: ConfigStore, forceQuotas = false, hostRo
     historyCount,
     hasLegacyHistory: store.hasLegacyHistory(),
     workspaceScopeHash: resolveWorkspaceHash(scope),
+    hostRootCount: hostInfo.rootCount,
   };
 }
 
@@ -201,7 +226,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.2.2',
+      version: '1.2.3',
     },
     {
       capabilities: {
@@ -415,10 +440,12 @@ export function createBiMoServer(store: ConfigStore) {
         },
         {
           name: 'app_clear_history',
-          description: 'Clear workspace-scoped BiMo run history (and optional legacy history.jsonl) from the UI panel.',
+          description:
+            'Clear BiMo history strictly by scope: "current" (current workspace only), "legacy" (v1.1.1 history.jsonl only), or "all".',
           inputSchema: {
             type: 'object',
             properties: {
+              scope: { type: 'string', enum: ['current', 'legacy', 'all'] },
               includeLegacy: { type: 'boolean' },
             },
           },
@@ -436,8 +463,8 @@ export function createBiMoServer(store: ConfigStore) {
 
     try {
       if (name === 'open_panel') {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
-        const uiState = await buildUiPanelState(store, false, hostRoot);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
+        const uiState = await buildUiPanelState(store, false, hostInfo);
         const safeState = buildModelSafePanelState(uiState);
         return {
           content: [
@@ -451,11 +478,11 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'get_active_config') {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
         const config = store.loadConfig();
         const env = sanitizeEnvForModel(checkEnvironment());
         const summary = summarizeConfig(config, { includeWorkingDir: false });
-        const scope = resolveHistoryScope(config, hostRoot);
+        const scope = resolveHistoryScope(config, hostInfo.scopeRoot);
         return {
           content: [
             {
@@ -550,8 +577,8 @@ export function createBiMoServer(store: ConfigStore) {
           runner,
         });
 
-        const hostRoot = await resolveHostWorkspaceRoot(server);
-        const historyScope = resolveHistoryScope(activeConfig, hostRoot);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
+        const historyScope = resolveHistoryScope(activeConfig, hostInfo.scopeRoot);
 
         if (activeConfig.saveHistory) {
           const record: RunRecord = {
@@ -570,7 +597,7 @@ export function createBiMoServer(store: ConfigStore) {
           store.appendRun(record, historyScope);
         }
 
-        const uiState = await buildUiPanelState(store, false, hostRoot);
+        const uiState = await buildUiPanelState(store, false, hostInfo);
         const safeState = buildModelSafePanelState(uiState);
         return {
           content: [{ type: 'text', text: formatResultMarkdown(result) }],
@@ -582,8 +609,8 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'app_get_state') {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
-        const state = await buildUiPanelState(store, false, hostRoot);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
+        const state = await buildUiPanelState(store, false, hostInfo);
         return {
           content: [{ type: 'text', text: state.summary }],
           structuredContent: state,
@@ -591,13 +618,13 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'app_save_config') {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
         const rawCfg =
           args.config && typeof args.config === 'object'
             ? (args.config as Partial<OrchestratorConfig>)
             : {};
         const saved = store.saveConfig(rawCfg);
-        const scope = resolveHistoryScope(saved, hostRoot);
+        const scope = resolveHistoryScope(saved, hostInfo.scopeRoot);
         const summary = summarizeConfig(saved, { includeWorkingDir: true });
         return {
           content: [{ type: 'text', text: summary }],
@@ -608,6 +635,7 @@ export function createBiMoServer(store: ConfigStore) {
             historyCount: store.getHistoryCount(scope),
             hasLegacyHistory: store.hasLegacyHistory(),
             workspaceScopeHash: resolveWorkspaceHash(scope),
+            hostRootCount: hostInfo.rootCount,
           },
         };
       }
@@ -629,9 +657,9 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'app_get_history') {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
         const cfg = store.loadConfig();
-        const scope = resolveHistoryScope(cfg, hostRoot);
+        const scope = resolveHistoryScope(cfg, hostInfo.scopeRoot);
         const limit =
           typeof args.limit === 'number' && Number.isFinite(args.limit)
             ? Math.min(50, Math.max(1, Math.round(args.limit)))
@@ -645,30 +673,52 @@ export function createBiMoServer(store: ConfigStore) {
             hasLegacyHistory: store.hasLegacyHistory(),
             saveHistory: cfg.saveHistory,
             workspaceScopeHash: resolveWorkspaceHash(scope),
+            hostRootCount: hostInfo.rootCount,
           },
         };
       }
 
       if (name === 'app_clear_history') {
-        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
         const cfg = store.loadConfig();
-        const scope = resolveHistoryScope(cfg, hostRoot);
-        const cleared = store.clearHistory(scope);
-        const includeLegacy = args.includeLegacy === true;
-        const legacyCleared = includeLegacy ? store.clearLegacyHistory() : false;
+        const scope = resolveHistoryScope(cfg, hostInfo.scopeRoot);
+        const clearScope: ClearHistoryScope =
+          args.scope === 'legacy' || args.scope === 'all' || args.scope === 'current'
+            ? args.scope
+            : args.includeLegacy === true
+              ? 'all'
+              : 'current';
+
+        const clearedCurrent =
+          clearScope === 'current' || clearScope === 'all' ? store.clearHistory(scope) : false;
+        const clearedLegacy =
+          clearScope === 'legacy' || clearScope === 'all' ? store.clearLegacyHistory() : false;
+        const cleared =
+          clearScope === 'current'
+            ? clearedCurrent
+            : clearScope === 'legacy'
+              ? clearedLegacy
+              : clearedCurrent && clearedLegacy;
+
+        const remainingRuns = store.loadRecentRuns(8, scope);
         const remainingCount = store.getHistoryCount(scope);
         return {
           content: [
             {
               type: 'text',
-              text: cleared ? 'History cleared.' : 'Failed to clear history.',
+              text: cleared
+                ? `Cleared history (${clearScope}).`
+                : `Failed to clear history (${clearScope}).`,
             },
           ],
           structuredContent: {
+            scope: clearScope,
             cleared,
-            legacyCleared,
+            clearedCurrent,
+            clearedLegacy,
+            legacyCleared: clearedLegacy,
             hasLegacyHistory: store.hasLegacyHistory(),
-            recentRuns: cleared ? [] : store.loadRecentRuns(8, scope),
+            recentRuns: remainingRuns,
             historyCount: remainingCount,
             workspaceScopeHash: resolveWorkspaceHash(scope),
           },
