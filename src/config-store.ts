@@ -45,12 +45,14 @@ export class ConfigStore {
   public readonly configPath: string;
   public readonly quotaCachePath: string;
   public readonly historyPath: string;
+  public readonly legacyHistoryPath: string;
 
   constructor(dataDir?: string) {
     this.dataDir = resolveDataDir(dataDir);
     this.configPath = path.join(this.dataDir, 'config.json');
     this.quotaCachePath = path.join(this.dataDir, 'quota-cache.json');
     this.historyPath = this.getHistoryPath();
+    this.legacyHistoryPath = path.join(this.dataDir, 'history.jsonl');
   }
 
   public getHistoryPath(workingDir?: string): string {
@@ -155,9 +157,25 @@ export class ConfigStore {
       if (fs.existsSync(targetPath)) {
         fs.unlinkSync(targetPath);
       }
-      return true;
+      return !fs.existsSync(targetPath);
     } catch (err) {
       console.error('[bimo] Failed to clear run history:', err);
+      return false;
+    }
+  }
+
+  public hasLegacyHistory(): boolean {
+    return fs.existsSync(this.legacyHistoryPath);
+  }
+
+  public clearLegacyHistory(): boolean {
+    try {
+      if (fs.existsSync(this.legacyHistoryPath)) {
+        fs.unlinkSync(this.legacyHistoryPath);
+      }
+      return !fs.existsSync(this.legacyHistoryPath);
+    } catch (err) {
+      console.error('[bimo] Failed to clear legacy run history:', err);
       return false;
     }
   }

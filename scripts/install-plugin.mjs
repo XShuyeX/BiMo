@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,12 +8,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
 const PLUGIN_SRC = path.join(ROOT, 'plugins', 'bimo');
-const PLUGINS_ROOT = path.join(os.homedir(), '.gemini', 'config', 'plugins');
-const INSTALL_DIR = path.join(PLUGINS_ROOT, 'bimo');
-const OLD_DIR = path.join(PLUGINS_ROOT, 'dual-orchestrator');
-const BACKUPS_ROOT = path.join(os.homedir(), '.bimo', 'backups');
 
-const SKIP_FOR_ANTIGRAVITY = new Set(['.codex-plugin']);
+export function getInstallDir() {
+  if (process.env.BIMO_INSTALL_DIR && process.env.BIMO_INSTALL_DIR.trim()) {
+    return path.resolve(process.env.BIMO_INSTALL_DIR.trim());
+  }
+  return path.join(os.homedir(), '.gemini', 'config', 'plugins', 'bimo');
+}
+
+export function getLegacyDir() {
+  return path.join(path.dirname(getInstallDir()), 'dual-orchestrator');
+}
+
+export function getBackupsRoot() {
+  if (process.env.BIMO_BACKUPS_DIR && process.env.BIMO_BACKUPS_DIR.trim()) {
+    return path.resolve(process.env.BIMO_BACKUPS_DIR.trim());
+  }
+  return path.join(os.homedir(), '.bimo', 'backups');
+}
+
+const SKIP_FOR_ANTIGRAVITY = new Set(['.codex-plugin', 'meta.json']);
 const REQUIRED_FILES = [
   'plugin.json',
   'mcp_config.json',
@@ -20,6 +35,49 @@ const REQUIRED_FILES = [
   path.join('dist', 'app.html'),
   path.join('skills', 'bimo', 'SKILL.md'),
 ];
+
+export class RollbackFailedError extends Error {
+  constructor(message, cause) {
+    super(message);
+    this.name = 'RollbackFailedError';
+    this.cause = cause;
+  }
+}
+
+export function computeSha256(filePath) {
+  const hash = crypto.createHash('sha256');
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest('hex').toLowerCase();
+}
+
+export function verifySha256Sums(distDir, sumsText) {
+  const entries = new Map();
+  for (const rawLine of String(sumsText || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (match) {
+      entries.set(path.basename(match[2].trim()), match[1].toLowerCase());
+    }
+  }
+  for (const fileName of ['server.cjs', 'app.html']) {
+    const expected = entries.get(fileName);
+    if (!expected) {
+      throw new Error(`SHA256SUMS missing entry for ${fileName}`);
+    }
+    const target = path.join(distDir, fileName);
+    if (!fs.existsSync(target)) {
+      throw new Error(`Missing artifact for SHA-256 verification: ${fileName}`);
+    }
+    const actual = computeSha256(target);
+    if (actual !== expected) {
+      throw new Error(
+        `SHA-256 checksum mismatch for ${fileName}: expected ${expected}, got ${actual}`,
+      );
+    }
+  }
+  return true;
+}
 
 function copyRecursive(srcDir, dstDir, isRoot = false) {
   fs.mkdirSync(dstDir, { recursive: true });
@@ -37,7 +95,7 @@ function copyRecursive(srcDir, dstDir, isRoot = false) {
   }
 }
 
-function verifyInstalledFiles(targetDir) {
+export function verifyInstalledFiles(targetDir) {
   for (const rel of REQUIRED_FILES) {
     const full = path.join(targetDir, rel);
     if (!fs.existsSync(full)) {
@@ -50,23 +108,25 @@ function verifyInstalledFiles(targetDir) {
   }
 }
 
-function createBackup(sourceDir) {
-  if (!fs.existsSync(sourceDir)) {
-    return null;
+function readPluginVersion(dir) {
+  try {
+    const p = path.join(dir, 'plugin.json');
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (typeof parsed.version === 'string') return parsed.version;
+    }
+  } catch {
+    // ignore
   }
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const backupDir = path.join(BACKUPS_ROOT, `bimo-${stamp}`);
-  copyRecursive(sourceDir, backupDir, false);
-  pruneOldBackups(5);
-  return backupDir;
+  return null;
 }
 
-function pruneOldBackups(keepCount) {
-  if (!fs.existsSync(BACKUPS_ROOT)) return;
+function pruneOldBackups(backupsRoot, keepCount) {
+  if (!fs.existsSync(backupsRoot)) return;
   const dirs = fs
-    .readdirSync(BACKUPS_ROOT, { withFileTypes: true })
+    .readdirSync(backupsRoot, { withFileTypes: true })
     .filter((d) => d.isDirectory() && d.name.startsWith('bimo-'))
-    .map((d) => path.join(BACKUPS_ROOT, d.name))
+    .map((d) => path.join(backupsRoot, d.name))
     .sort()
     .reverse();
 
@@ -77,6 +137,25 @@ function pruneOldBackups(keepCount) {
       // ignore cleanup failures on locked backup dirs
     }
   }
+}
+
+function createBackup(sourceDir, codexMeta = null) {
+  if (!fs.existsSync(sourceDir)) {
+    return null;
+  }
+  const backupsRoot = getBackupsRoot();
+  const stamp = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}-${Math.random().toString(16).slice(2, 6)}`;
+  const backupDir = path.join(backupsRoot, `bimo-${stamp}`);
+  copyRecursive(sourceDir, backupDir, false);
+  const meta = {
+    version: readPluginVersion(sourceDir),
+    createdAt: new Date().toISOString(),
+    codexInstalled: Boolean(codexMeta?.codexInstalled),
+    codexVersion: codexMeta?.codexVersion ?? null,
+  };
+  fs.writeFileSync(path.join(backupDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+  pruneOldBackups(backupsRoot, 5);
+  return backupDir;
 }
 
 function cleanTargetFiles(targetDir) {
@@ -94,65 +173,88 @@ function cleanTargetFiles(targetDir) {
 }
 
 export function getLatestBackup() {
-  if (!fs.existsSync(BACKUPS_ROOT)) return null;
+  const backupsRoot = getBackupsRoot();
+  if (!fs.existsSync(backupsRoot)) return null;
   const dirs = fs
-    .readdirSync(BACKUPS_ROOT, { withFileTypes: true })
+    .readdirSync(backupsRoot, { withFileTypes: true })
     .filter((d) => d.isDirectory() && d.name.startsWith('bimo-'))
-    .map((d) => path.join(BACKUPS_ROOT, d.name))
+    .map((d) => path.join(backupsRoot, d.name))
     .sort()
     .reverse();
   return dirs[0] ?? null;
+}
+
+export function readBackupMeta(backupDir) {
+  try {
+    const metaPath = path.join(backupDir, 'meta.json');
+    if (fs.existsSync(metaPath)) {
+      return JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    }
+  } catch {
+    // ignore malformed backup metadata
+  }
+  return null;
 }
 
 export function restoreBackup(backupDir) {
   if (!backupDir || !fs.existsSync(backupDir)) {
     throw new Error('No BiMo plugin backup snapshot found to restore.');
   }
-  cleanTargetFiles(INSTALL_DIR);
-  copyRecursive(backupDir, INSTALL_DIR, false);
-  verifyInstalledFiles(INSTALL_DIR);
-  return INSTALL_DIR;
+  const installDir = getInstallDir();
+  cleanTargetFiles(installDir);
+  copyRecursive(backupDir, installDir, true);
+  verifyInstalledFiles(installDir);
+  return {
+    installDir,
+    meta: readBackupMeta(backupDir),
+  };
 }
 
 export function installPluginFiles(options = {}) {
-  const { removeLegacy = false } = options;
+  const { removeLegacy = false, sourceDir = PLUGIN_SRC, codexMeta = null } = options;
+  const installDir = getInstallDir();
+  const legacyDir = getLegacyDir();
+  const backupsRoot = getBackupsRoot();
 
-  if (!fs.existsSync(PLUGIN_SRC)) {
-    throw new Error(`Plugin source directory not found: ${PLUGIN_SRC}`);
+  if (!fs.existsSync(sourceDir)) {
+    throw new Error(`Plugin source directory not found: ${sourceDir}`);
   }
-  verifyInstalledFiles(PLUGIN_SRC);
+  verifyInstalledFiles(sourceDir);
 
-  const backupDir = createBackup(INSTALL_DIR);
+  const backupDir = createBackup(installDir, codexMeta);
   try {
-    cleanTargetFiles(INSTALL_DIR);
-    copyRecursive(PLUGIN_SRC, INSTALL_DIR, true);
-    verifyInstalledFiles(INSTALL_DIR);
+    cleanTargetFiles(installDir);
+    copyRecursive(sourceDir, installDir, true);
+    verifyInstalledFiles(installDir);
   } catch (err) {
     if (backupDir && fs.existsSync(backupDir)) {
       try {
         restoreBackup(backupDir);
         console.error(`[install] Error occurred; rolled back BiMo plugin from backup: ${backupDir}`);
       } catch (rbErr) {
-        console.error('[install] Rollback also encountered an error:', rbErr);
+        throw new RollbackFailedError(
+          `Install failed AND automatic rollback from ${backupDir} failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`,
+          err,
+        );
       }
     }
     throw err;
   }
 
-  if (removeLegacy && fs.existsSync(OLD_DIR)) {
+  if (removeLegacy && fs.existsSync(legacyDir)) {
     const legacyBackup = path.join(
-      BACKUPS_ROOT,
+      backupsRoot,
       `dual-orchestrator-${new Date().toISOString().replace(/[:.]/g, '-')}`,
     );
-    copyRecursive(OLD_DIR, legacyBackup, false);
-    fs.rmSync(OLD_DIR, { recursive: true, force: true });
+    copyRecursive(legacyDir, legacyBackup, false);
+    fs.rmSync(legacyDir, { recursive: true, force: true });
     console.log(`[install] Legacy dual-orchestrator moved to backup and removed: ${legacyBackup}`);
   }
 
   return {
-    installDir: INSTALL_DIR,
+    installDir,
     backupDir,
-    serverCjs: path.join(INSTALL_DIR, 'dist', 'server.cjs'),
+    serverCjs: path.join(installDir, 'dist', 'server.cjs'),
   };
 }
 
@@ -163,8 +265,8 @@ if (isDirectRun) {
   const args = new Set(process.argv.slice(2));
   if (args.has('--rollback')) {
     const latest = getLatestBackup();
-    const restored = restoreBackup(latest);
-    console.log(`[rollback] Restored BiMo plugin from ${latest} -> ${restored}`);
+    const res = restoreBackup(latest);
+    console.log(`[rollback] Restored BiMo plugin from ${latest} -> ${res.installDir}`);
   } else {
     const res = installPluginFiles({ removeLegacy: args.has('--remove-legacy') });
     console.log(`[install] Installed BiMo plugin to: ${res.installDir}`);

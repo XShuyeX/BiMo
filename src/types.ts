@@ -183,7 +183,7 @@ export interface OrchestratorConfig {
   modelAliases: Record<string, string>;
 }
 
-export const MAX_CONTEXT_BRIEF_CHARS = 400;
+export const MAX_CONTEXT_BRIEF_CHARS = 300;
 
 export const DEFAULT_CONFIG: OrchestratorConfig = {
   active: true,
@@ -284,6 +284,8 @@ export interface DeliverableItem {
   content: string;
 }
 
+export type ConsensusStatus = 'CONSENSUS' | 'DISAGREEMENT' | 'ARBITRATED' | 'INVALID';
+
 export interface OrchestrationResult {
   runId: string;
   timestamp: number;
@@ -292,6 +294,7 @@ export interface OrchestrationResult {
   decisionMode: DecisionMode | 'single';
   executionStrategy: ExecutionStrategy | 'single' | 'none';
   approved: boolean | null;
+  consensusStatus?: ConsensusStatus;
   reviewerComment?: string;
   deliverables: DeliverableItem[];
   steps: ExecutionStepTrace[];
@@ -306,6 +309,7 @@ export interface RunRecord {
   topology: string;
   decisionMode: DecisionMode | 'single';
   approved: boolean | null;
+  consensusStatus?: ConsensusStatus;
   totalDurationMs: number;
   deliverables: DeliverableItem[];
 }
@@ -578,7 +582,19 @@ export function sanitizePathText(text: string): string {
     .replace(/\/(?:Users|home)\/[^/\s'"`<>|]+/g, '<USER_HOME>');
 }
 
-export function sanitizeConfigForModel(config: OrchestratorConfig): Record<string, unknown> {
+export interface ModelSafePermissions {
+  preset: PermissionPreset;
+  customOverride: boolean;
+  gptSandbox: GptPermissionMode;
+  geminiMode: GeminiPermissionMode;
+  hasWorkingDir: boolean;
+}
+
+export interface ModelSafeConfig extends Omit<OrchestratorConfig, 'permissions'> {
+  permissions: ModelSafePermissions;
+}
+
+export function sanitizeConfigForModel(config: OrchestratorConfig): ModelSafeConfig {
   return {
     active: config.active,
     orchestratorEnabled: config.orchestratorEnabled,

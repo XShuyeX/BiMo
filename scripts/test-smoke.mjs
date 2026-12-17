@@ -36,6 +36,7 @@ esbuild.buildSync({
 const lib = await import(`file://${tmpTestBundle.replace(/\\/g, '/')}`);
 const {
   DEFAULT_CONFIG,
+  MAX_CONTEXT_BRIEF_CHARS,
   normalizeConfig,
   getTopologyTag,
   runOrchestration,
@@ -334,12 +335,18 @@ async function testSecurityAndPrivacyHardening() {
   assert.equal(mergedOverride.permissions.gptSandbox, 'read-only');
   assert.equal(mergedOverride.permissions.workingDir, 'C:\\Work\\SafeRoot');
 
-  // P0-3: Privacy defaults + workspace-isolated history + path redaction
+  // P0-3: Privacy defaults + workspace-isolated history + legacy cleanup + path redaction
   assert.equal(DEFAULT_CONFIG.saveHistory, false);
+  assert.equal(MAX_CONTEXT_BRIEF_CHARS, 300);
   const tmpStoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-store-'));
   try {
     const store = new ConfigStore(tmpStoreDir);
     assert.notEqual(resolveWorkspaceHash('C:\\Work\\RepoA'), resolveWorkspaceHash('C:\\Work\\RepoB'));
+    assert.equal(store.hasLegacyHistory(), false);
+    fs.writeFileSync(store.legacyHistoryPath, '{"runId":"legacy1"}\n', 'utf8');
+    assert.equal(store.hasLegacyHistory(), true);
+    assert.equal(store.clearLegacyHistory(), true);
+    assert.equal(store.hasLegacyHistory(), false);
     store.appendRun(
       {
         runId: 'r1',
@@ -383,6 +390,9 @@ async function testSecurityAndPrivacyHardening() {
   assert.equal(parseReviewVerdict('').verdict, 'INVALID');
   assert.equal(parseReviewVerdict('{}').verdict, 'INVALID');
   assert.equal(parseReviewVerdict('ERROR').verdict, 'INVALID');
+  assert.equal(parseReviewVerdict(JSON.stringify({ verdict: 'PASS' })).verdict, 'INVALID');
+  assert.equal(parseReviewVerdict(JSON.stringify({ verdict: 'PASS', issues: 'bug' })).verdict, 'INVALID');
+  assert.equal(parseReviewVerdict(JSON.stringify({ verdict: 'PASS', issues: [], fixes: 'oops' })).verdict, 'INVALID');
   assert.equal(
     parseReviewVerdict(JSON.stringify({ verdict: 'PASS', issues: ['missing validation'] })).verdict,
     'REVISE',
@@ -391,9 +401,134 @@ async function testSecurityAndPrivacyHardening() {
     parseReviewVerdict(JSON.stringify({ verdict: 'PASS', issues: [] })).verdict,
     'PASS',
   );
+  assert.equal(parseCollaborateRound2('not json').valid, false);
   assert.equal(parseCollaborateRound2('not json').agreed, false);
+  assert.equal(parseCollaborateRound2('{}').valid, false);
   assert.equal(parseCollaborateRound2('{}').agreed, false);
+  assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true })).valid, true);
   assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true })).agreed, true);
+
+  // P0-4: Collaborate maxRounds=1 returns DISAGREEMENT & halts execution
+  const collab1Cfg = normalizeConfig({
+    orchestratorEnabled: true,
+    decisionOrder: ['gpt', 'gemini'],
+    decisionMode: 'collaborate',
+    maxRounds: 1,
+    executionModels: {
+      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
+      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
+  });
+  let collab1ExecRan = false;
+  const rCollab1 = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') collab1ExecRan = true;
+    return JSON.stringify({ stance: `${req.provider}-r1`, plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+  });
+  const outCollab1 = await runOrchestration({ task: 'r1 test', config: collab1Cfg, runner: rCollab1 });
+  assert.equal(outCollab1.consensusStatus, 'DISAGREEMENT');
+  assert.equal(outCollab1.approved, false);
+  assert.equal(collab1ExecRan, false, 'Collaborate maxRounds=1 must not invoke executor');
+
+  // P0-4: Collaborate maxRounds=2 disagreement or invalid JSON halts execution
+  const collab2Cfg = normalizeConfig({
+    orchestratorEnabled: true,
+    decisionOrder: ['gpt', 'gemini'],
+    decisionMode: 'collaborate',
+    maxRounds: 2,
+    executionModels: {
+      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
+      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
+  });
+  let collab2ExecRan = false;
+  const rCollabDisagree = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') collab2ExecRan = true;
+    if (req.prompt.includes('同伴')) {
+      return JSON.stringify({
+        agreed: req.provider === 'gpt',
+        edits: ['conflict'],
+        mergedPlan: ['p'],
+        gptSubtasks: [],
+        geminiSubtasks: ['x'],
+      });
+    }
+    return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+  });
+  const outCollabDisagree = await runOrchestration({ task: 'disagree test', config: collab2Cfg, runner: rCollabDisagree });
+  assert.equal(outCollabDisagree.consensusStatus, 'DISAGREEMENT');
+  assert.equal(outCollabDisagree.approved, false);
+  assert.equal(collab2ExecRan, false, 'Collaborate disagreement must not invoke executor');
+
+  const rCollabInvalid = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') collab2ExecRan = true;
+    if (req.prompt.includes('同伴')) return 'not-json-round2';
+    return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+  });
+  const outCollabInvalid = await runOrchestration({ task: 'invalid r2', config: collab2Cfg, runner: rCollabInvalid });
+  assert.equal(outCollabInvalid.consensusStatus, 'INVALID');
+  assert.equal(outCollabInvalid.approved, false);
+  assert.equal(collab2ExecRan, false, 'Collaborate invalid round 2 must not invoke executor');
+
+  // P0-4: Collaborate maxRounds=3 arbitrated sets approved=false and halts writable executor
+  const collab3WritableCfg = normalizeConfig({
+    orchestratorEnabled: true,
+    decisionOrder: ['gpt', 'gemini'],
+    decisionMode: 'collaborate',
+    maxRounds: 3,
+    executionModels: {
+      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
+      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
+    permissions: {
+      preset: 'workspace-write',
+      customOverride: false,
+      gptSandbox: 'workspace-write',
+      geminiMode: 'accept-edits-sandbox',
+      workingDir: 'C:\\Work\\Allowed',
+    },
+  });
+  let collab3ExecRan = false;
+  const rCollab3 = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') collab3ExecRan = true;
+    if (req.prompt.includes('终局仲裁')) {
+      return JSON.stringify({ stance: 'arbitrated', plan: ['a1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
+    if (req.prompt.includes('同伴')) {
+      return JSON.stringify({ agreed: false, edits: ['still disagree'], mergedPlan: ['a'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
+    return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+  });
+  const outCollab3 = await runOrchestration({ task: 'arbitrate test', config: collab3WritableCfg, runner: rCollab3 });
+  assert.equal(outCollab3.consensusStatus, 'ARBITRATED');
+  assert.equal(outCollab3.approved, false);
+  assert.equal(collab3ExecRan, false, 'Arbitrated non-consensus must halt writable executor');
+
+  // P0-4: Supervise maxRounds=1 with executor STILL enforces pre-exec review BEFORE executor runs
+  const sup1Cfg = normalizeConfig({
+    orchestratorEnabled: true,
+    decisionOrder: ['gpt', 'gemini'],
+    decisionMode: 'supervise',
+    maxRounds: 1,
+    executionModels: {
+      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
+      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
+  });
+  let sup1ExecRan = false;
+  const rSup1Reject = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') {
+      sup1ExecRan = true;
+      return 'exec-should-never-run';
+    }
+    if (req.provider === 'gemini') {
+      return JSON.stringify({ stance: 'draft', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
+    return JSON.stringify({ verdict: 'REVISE', issues: ['missing rollback check'], fixes: ['add check'] });
+  });
+  const outSup1 = await runOrchestration({ task: 'sup 1r gate', config: sup1Cfg, runner: rSup1Reject });
+  assert.equal(outSup1.approved, false);
+  assert.equal(outSup1.deliverables[0].id, 'supervise_precheck_rejected');
+  assert.equal(sup1ExecRan, false, 'Supervise 1r must block executor when pre-exec review fails');
 
   // P0-4: Pre-execution supervision gate halts execution when reviewer returns ERROR/invalid
   const haltCfg = normalizeConfig({
@@ -612,19 +747,24 @@ async function testMcpServerEndToEnd() {
 
     const activeRes = await rpc('tools/call', { name: 'get_active_config', arguments: {} });
     assert.equal(activeRes.structuredContent.config.decisionMode, 'supervise');
+    assert.equal(activeRes.structuredContent.configSanitized, true);
     assert.equal(activeRes.structuredContent.config.permissions.hasWorkingDir, true);
     assert.equal(activeRes.structuredContent.config.permissions.workingDir, undefined);
     assert.equal(activeRes.structuredContent.env.codex.path, undefined);
 
     const openRes = await rpc('tools/call', { name: 'open_panel', arguments: {} });
+    assert.equal(openRes.structuredContent.configSanitized, true);
     assert.equal(openRes.structuredContent.recentRuns, undefined, 'open_panel must not expose recentRuns to model');
     assert.equal(openRes.structuredContent.dataDir, undefined, 'open_panel must not expose dataDir to model');
+    assert.equal(openRes.structuredContent.hasLegacyHistory, undefined, 'open_panel must not expose legacy history info to model');
 
     const histGetRes = await rpc('tools/call', { name: 'app_get_history', arguments: {} });
     assert.ok(Array.isArray(histGetRes.structuredContent.recentRuns));
+    assert.equal(typeof histGetRes.structuredContent.workspaceScopeHash, 'string');
 
-    const histClearRes = await rpc('tools/call', { name: 'app_clear_history', arguments: {} });
+    const histClearRes = await rpc('tools/call', { name: 'app_clear_history', arguments: { includeLegacy: true } });
     assert.equal(histClearRes.structuredContent.cleared, true);
+    assert.equal(histClearRes.structuredContent.hasLegacyHistory, false);
 
     // P1-1: active=false blocks model execution server-side
     await rpc('tools/call', { name: 'app_save_config', arguments: { config: { active: false } } });

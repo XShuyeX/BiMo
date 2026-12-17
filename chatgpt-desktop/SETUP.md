@@ -42,11 +42,11 @@ Which installs `plugins/bimo/dist/server.cjs` under `%USERPROFILE%\.gemini\confi
 
 ## Prerequisites Check (Windows)
 
-Ensure both CLIs are installed and signed in:
+Ensure **Node.js 20+** and both CLIs are installed and signed in:
 - **GPT (`codex`)**: `npm install -g @openai/codex`, then `codex login` (choose **Sign in with ChatGPT**)
-- **Gemini (`agy`)**: `irm https://antigravity.google/cli/install.ps1 | iex`, then run `agy` once to complete browser sign-in.
+- **Gemini (`agy >= 1.5.22`)**: `irm https://antigravity.google/cli/install.ps1 | iex`, then run `agy` once to complete browser sign-in.
 
-Run BiMo's Windows diagnostic command from the repository root:
+Run BiMo's Windows diagnostic command from the repository root (`0` = ready, `3` = missing Node 20+ / CLI, `4` = sign-in required):
 
 ```powershell
 node bin/bimo.mjs doctor

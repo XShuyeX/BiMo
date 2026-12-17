@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -8,7 +9,7 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import { ConfigStore } from './config-store.js';
+import { ConfigStore, resolveWorkspaceHash } from './config-store.js';
 import { runOrchestration } from './orchestrator.js';
 import { getDualQuotas } from './quota.js';
 import { CliModelRunner, RunnerError, checkEnvironment } from './runners.js';
@@ -72,6 +73,12 @@ function formatResultMarkdown(res: OrchestrationResult): string {
   if (res.decisionMode === 'supervise') {
     const badge = res.approved ? '✅ 审查通过' : '⚠️ 未通过（已达轮次上限）';
     headerLines.push(`> 监督状态：${badge}${res.reviewerComment ? ` — ${res.reviewerComment}` : ''}`);
+  } else if (res.decisionMode === 'collaborate' && res.consensusStatus) {
+    const badge =
+      res.consensusStatus === 'CONSENSUS'
+        ? '✅ CONSENSUS'
+        : `⚠️ ${res.consensusStatus}`;
+    headerLines.push(`> 协作状态：${badge}`);
   }
 
   const body = res.deliverables
@@ -117,27 +124,70 @@ export function mergeConfig(
   });
 }
 
-async function buildUiPanelState(store: ConfigStore, forceQuotas = false) {
+async function resolveHostWorkspaceRoot(server: Server): Promise<string | undefined> {
+  try {
+    const caps = server.getClientCapabilities();
+    if (!caps?.roots) {
+      return undefined;
+    }
+    const result = await Promise.race([
+      server.listRoots(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+    ]);
+    const roots = result?.roots;
+    if (!Array.isArray(roots)) return undefined;
+    for (const root of roots) {
+      if (typeof root?.uri === 'string' && root.uri.startsWith('file://')) {
+        try {
+          return fileURLToPath(root.uri);
+        } catch {
+          // ignore malformed file URI
+        }
+      }
+    }
+  } catch {
+    // ignore clients that do not implement roots/list
+  }
+  return undefined;
+}
+
+function resolveHistoryScope(config: OrchestratorConfig, hostRoot?: string): string | undefined {
+  if (config.permissions.workingDir && config.permissions.workingDir.trim().length > 0) {
+    return config.permissions.workingDir;
+  }
+  if (hostRoot && hostRoot.trim().length > 0) {
+    return hostRoot;
+  }
+  return undefined;
+}
+
+async function buildUiPanelState(store: ConfigStore, forceQuotas = false, hostRoot?: string) {
   const config = store.loadConfig();
   const env = checkEnvironment();
   const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
-  const historyCount = store.getHistoryCount(config.permissions.workingDir);
+  const scope = resolveHistoryScope(config, hostRoot);
+  const historyCount = store.getHistoryCount(scope);
   return {
     config,
+    configSanitized: false,
     summary: summarizeConfig(config, { includeWorkingDir: true }),
     quotas,
     env,
     historyCount,
+    hasLegacyHistory: store.hasLegacyHistory(),
+    workspaceScopeHash: resolveWorkspaceHash(scope),
   };
 }
 
 function buildModelSafePanelState(state: Awaited<ReturnType<typeof buildUiPanelState>>) {
   return {
     config: sanitizeConfigForModel(state.config),
+    configSanitized: true,
     summary: summarizeConfig(state.config, { includeWorkingDir: false }),
     quotas: sanitizeQuotasForModel(state.quotas),
     env: sanitizeEnvForModel(state.env),
     historyCount: state.historyCount,
+    workspaceScopeHash: state.workspaceScopeHash,
   };
 }
 
@@ -147,7 +197,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.2.0',
+      version: '1.2.1',
     },
     {
       capabilities: {
@@ -361,8 +411,13 @@ export function createBiMoServer(store: ConfigStore) {
         },
         {
           name: 'app_clear_history',
-          description: 'Clear workspace-scoped BiMo run history from the UI panel.',
-          inputSchema: { type: 'object', properties: {} },
+          description: 'Clear workspace-scoped BiMo run history (and optional legacy history.jsonl) from the UI panel.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              includeLegacy: { type: 'boolean' },
+            },
+          },
           _meta: {
             ui: { visibility: ['app'] },
             'openai/widgetAccessible': true,
@@ -377,7 +432,8 @@ export function createBiMoServer(store: ConfigStore) {
 
     try {
       if (name === 'open_panel') {
-        const uiState = await buildUiPanelState(store, false);
+        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const uiState = await buildUiPanelState(store, false, hostRoot);
         const safeState = buildModelSafePanelState(uiState);
         return {
           content: [
@@ -391,9 +447,11 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'get_active_config') {
+        const hostRoot = await resolveHostWorkspaceRoot(server);
         const config = store.loadConfig();
         const env = sanitizeEnvForModel(checkEnvironment());
         const summary = summarizeConfig(config, { includeWorkingDir: false });
+        const scope = resolveHistoryScope(config, hostRoot);
         return {
           content: [
             {
@@ -403,8 +461,10 @@ export function createBiMoServer(store: ConfigStore) {
           ],
           structuredContent: {
             config: sanitizeConfigForModel(config),
+            configSanitized: true,
             summary,
             env,
+            workspaceScopeHash: resolveWorkspaceHash(scope),
           },
         };
       }
@@ -486,6 +546,9 @@ export function createBiMoServer(store: ConfigStore) {
           runner,
         });
 
+        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const historyScope = resolveHistoryScope(activeConfig, hostRoot);
+
         if (activeConfig.saveHistory) {
           const record: RunRecord = {
             runId: result.runId,
@@ -494,13 +557,14 @@ export function createBiMoServer(store: ConfigStore) {
             topology: result.topology,
             decisionMode: result.decisionMode,
             approved: result.approved,
+            consensusStatus: result.consensusStatus,
             totalDurationMs: result.totalDurationMs,
             deliverables: result.deliverables,
           };
-          store.appendRun(record, activeConfig.permissions.workingDir);
+          store.appendRun(record, historyScope);
         }
 
-        const uiState = await buildUiPanelState(store, false);
+        const uiState = await buildUiPanelState(store, false, hostRoot);
         const safeState = buildModelSafePanelState(uiState);
         return {
           content: [{ type: 'text', text: formatResultMarkdown(result) }],
@@ -512,7 +576,8 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'app_get_state') {
-        const state = await buildUiPanelState(store, false);
+        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const state = await buildUiPanelState(store, false, hostRoot);
         return {
           content: [{ type: 'text', text: state.summary }],
           structuredContent: state,
@@ -520,18 +585,23 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'app_save_config') {
+        const hostRoot = await resolveHostWorkspaceRoot(server);
         const rawCfg =
           args.config && typeof args.config === 'object'
             ? (args.config as Partial<OrchestratorConfig>)
             : {};
         const saved = store.saveConfig(rawCfg);
+        const scope = resolveHistoryScope(saved, hostRoot);
         const summary = summarizeConfig(saved, { includeWorkingDir: true });
         return {
           content: [{ type: 'text', text: summary }],
           structuredContent: {
             config: saved,
+            configSanitized: false,
             summary,
-            historyCount: store.getHistoryCount(saved.permissions.workingDir),
+            historyCount: store.getHistoryCount(scope),
+            hasLegacyHistory: store.hasLegacyHistory(),
+            workspaceScopeHash: resolveWorkspaceHash(scope),
           },
         };
       }
@@ -553,31 +623,48 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'app_get_history') {
+        const hostRoot = await resolveHostWorkspaceRoot(server);
         const cfg = store.loadConfig();
+        const scope = resolveHistoryScope(cfg, hostRoot);
         const limit =
           typeof args.limit === 'number' && Number.isFinite(args.limit)
             ? Math.min(50, Math.max(1, Math.round(args.limit)))
             : 8;
-        const recentRuns = store.loadRecentRuns(limit, cfg.permissions.workingDir);
+        const recentRuns = store.loadRecentRuns(limit, scope);
         return {
           content: [{ type: 'text', text: `Loaded ${recentRuns.length} run(s).` }],
           structuredContent: {
             recentRuns,
-            historyCount: store.getHistoryCount(cfg.permissions.workingDir),
+            historyCount: store.getHistoryCount(scope),
+            hasLegacyHistory: store.hasLegacyHistory(),
             saveHistory: cfg.saveHistory,
+            workspaceScopeHash: resolveWorkspaceHash(scope),
           },
         };
       }
 
       if (name === 'app_clear_history') {
+        const hostRoot = await resolveHostWorkspaceRoot(server);
         const cfg = store.loadConfig();
-        const cleared = store.clearHistory(cfg.permissions.workingDir);
+        const scope = resolveHistoryScope(cfg, hostRoot);
+        const cleared = store.clearHistory(scope);
+        const includeLegacy = args.includeLegacy === true;
+        const legacyCleared = includeLegacy ? store.clearLegacyHistory() : false;
+        const remainingCount = store.getHistoryCount(scope);
         return {
-          content: [{ type: 'text', text: cleared ? 'History cleared.' : 'Failed to clear history.' }],
+          content: [
+            {
+              type: 'text',
+              text: cleared ? 'History cleared.' : 'Failed to clear history.',
+            },
+          ],
           structuredContent: {
             cleared,
-            recentRuns: [],
-            historyCount: store.getHistoryCount(cfg.permissions.workingDir),
+            legacyCleared,
+            hasLegacyHistory: store.hasLegacyHistory(),
+            recentRuns: cleared ? [] : store.loadRecentRuns(8, scope),
+            historyCount: remainingCount,
+            workspaceScopeHash: resolveWorkspaceHash(scope),
           },
         };
       }

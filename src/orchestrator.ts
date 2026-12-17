@@ -1,5 +1,6 @@
 import { ModelRunner } from './runners.js';
 import {
+  ConsensusStatus,
   DeliverableItem,
   ExecutionStepTrace,
   OrchestrationResult,
@@ -30,7 +31,8 @@ interface DecisionCard {
   finalAnswer?: string;
 }
 
-interface CollaborateRound2 {
+export interface CollaborateRound2 {
+  valid: boolean;
   agreed: boolean;
   edits: string[];
   mergedPlan: string[];
@@ -111,10 +113,11 @@ function parseDecisionCard(raw: string): DecisionCard {
 
 export function parseCollaborateRound2(raw: string): CollaborateRound2 {
   const obj = extractJsonObject<Record<string, unknown>>(raw);
-  if (!obj) {
+  if (!obj || typeof obj.agreed !== 'boolean') {
     return {
+      valid: false,
       agreed: false,
-      edits: ['Collaborator output did not contain valid JSON'],
+      edits: ['Collaborator output missing valid JSON object or boolean "agreed" field'],
       mergedPlan: raw.trim() ? [raw.trim().slice(0, 600)] : [],
       gptSubtasks: [],
       geminiSubtasks: [],
@@ -122,6 +125,7 @@ export function parseCollaborateRound2(raw: string): CollaborateRound2 {
     };
   }
   return {
+    valid: true,
     agreed: obj.agreed === true,
     edits: toStringArray(obj.edits),
     mergedPlan: toStringArray(obj.mergedPlan ?? obj.plan),
@@ -131,19 +135,39 @@ export function parseCollaborateRound2(raw: string): CollaborateRound2 {
   };
 }
 
+function isStringArrayStrict(val: unknown): val is string[] {
+  return Array.isArray(val) && val.every((item) => typeof item === 'string');
+}
+
 export function parseReviewVerdict(raw: string): ReviewVerdict {
   const obj = extractJsonObject<Record<string, unknown>>(raw);
   if (!obj) {
     return {
       verdict: 'INVALID',
       issues: ['Reviewer response missing valid JSON object'],
-      fixes: ['Output strict JSON with "verdict": "PASS" | "REVISE"'],
+      fixes: ['Output strict JSON with "verdict": "PASS" | "REVISE" and "issues": string[]'],
       finalSummary: undefined,
     };
   }
   const verdictRaw = typeof obj.verdict === 'string' ? obj.verdict.trim().toUpperCase() : '';
-  const issues = toStringArray(obj.issues);
-  const fixes = toStringArray(obj.fixes);
+  if (!isStringArrayStrict(obj.issues)) {
+    return {
+      verdict: 'INVALID',
+      issues: ['Reviewer JSON missing required string array field "issues"'],
+      fixes: ['Include "issues": [] (array of strings)'],
+      finalSummary: undefined,
+    };
+  }
+  if (obj.fixes !== undefined && !isStringArrayStrict(obj.fixes)) {
+    return {
+      verdict: 'INVALID',
+      issues: ['Reviewer JSON "fixes" field must be an array of strings'],
+      fixes: ['Return "fixes" as an array of strings'],
+      finalSummary: undefined,
+    };
+  }
+  const issues = obj.issues.map((s) => s.trim()).filter((s) => s.length > 0);
+  const fixes = obj.fixes ? obj.fixes.map((s) => s.trim()).filter((s) => s.length > 0) : [];
   const finalSummary =
     typeof obj.finalSummary === 'string' ? obj.finalSummary.trim() : undefined;
 
@@ -783,10 +807,45 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       },
     );
 
+    if (config.maxRounds < 2) {
+      return {
+        runId,
+        timestamp: Date.now(),
+        topology,
+        orchestratorEnabled: true,
+        decisionMode: 'collaborate',
+        executionStrategy: hasExecutors
+          ? activeExecutors.length >= 2
+            ? config.executionStrategy
+            : 'single'
+          : 'none',
+        approved: false,
+        consensusStatus: 'DISAGREEMENT',
+        deliverables: [
+          {
+            id: 'collab_no_consensus',
+            title: `未达成双模型共识（仅 1 轮 · ${firstLabel} × ${secondLabel}）`,
+            providerLabel: `${providerName(first.provider)} × ${providerName(second.provider)}`,
+            model: `${first.slot.model} × ${second.slot.model}`,
+            effort: `${first.slot.effort}/${second.slot.effort}`,
+            content: [
+              '> ⚠️ `maxRounds = 1` 仅完成了独立首轮提案，未进行第 2 轮互认确认（`agreed: true`），已阻断自动执行。请将轮次设为 2 或 3 以允许协作收敛。',
+              `### 1. ${firstLabel} 提案\n${cardA.finalAnswer || formatPlanText(cardA)}`,
+              `### 2. ${secondLabel} 提案\n${cardB.finalAnswer || formatPlanText(cardB)}`,
+            ].join('\n\n---\n\n'),
+          },
+        ],
+        steps,
+        totalDurationMs: Date.now() - startedAt,
+      };
+    }
+
     let consensusCard: DecisionCard = cardA;
-    if (config.maxRounds >= 2) {
-      const makeR2Prompt = (selfCard: DecisionCard, peerName: string, peerCard: DecisionCard) =>
-        `${compactTask}
+    let consensusStatus: ConsensusStatus = 'DISAGREEMENT';
+    let consensusApproved = false;
+
+    const makeR2Prompt = (selfCard: DecisionCard, peerName: string, peerCard: DecisionCard) =>
+      `${compactTask}
 
 你的初版卡片：${JSON.stringify({ stance: selfCard.stance, plan: selfCard.plan, risks: selfCard.risks })}
 同伴（${peerName}）的简短卡片：${JSON.stringify({ stance: peerCard.stance, plan: peerCard.plan, risks: peerCard.risks })}
@@ -794,103 +853,196 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
 请只针对差异点做最简短的融合，输出双方可认可的共识 JSON（不要复述背景）：
 {"agreed":true,"edits":["吸纳/修正点"],"mergedPlan":["最终步骤1","最终步骤2"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]${hasExecutors ? '' : ',"finalAnswer":"融合后的完整最终回答"'}}`;
 
-      const [r2A, r2B] = await Promise.all([
-        runner.run(
-          {
-            provider: first.provider,
-            model: first.slot.model,
-            effort: first.slot.effort,
-            prompt: makeR2Prompt(cardA, secondLabel, cardB),
-          },
-          readOnlyConfig,
-          ceilingConfig,
-        ),
-        runner.run(
-          {
-            provider: second.provider,
-            model: second.slot.model,
-            effort: second.slot.effort,
-            prompt: makeR2Prompt(cardB, firstLabel, cardA),
-          },
-          readOnlyConfig,
-          ceilingConfig,
-        ),
-      ]);
-
-      const parsedR2A = parseCollaborateRound2(r2A.text);
-      const parsedR2B = parseCollaborateRound2(r2B.text);
-      steps.push(
+    const [r2A, r2B] = await Promise.all([
+      runner.run(
         {
-          stage: 'decision',
           provider: first.provider,
           model: first.slot.model,
           effort: first.slot.effort,
-          role: '协作融合 #1',
-          round: 2,
-          durationMs: r2A.durationMs,
-          summary: `agreed=${parsedR2A.agreed}`,
+          prompt: makeR2Prompt(cardA, secondLabel, cardB),
         },
+        readOnlyConfig,
+        ceilingConfig,
+      ),
+      runner.run(
         {
-          stage: 'decision',
           provider: second.provider,
           model: second.slot.model,
           effort: second.slot.effort,
-          role: '协作融合 #2',
-          round: 2,
-          durationMs: r2B.durationMs,
-          summary: `agreed=${parsedR2B.agreed}`,
+          prompt: makeR2Prompt(cardB, firstLabel, cardA),
         },
-      );
+        readOnlyConfig,
+        ceilingConfig,
+      ),
+    ]);
 
-      if (parsedR2A.agreed && parsedR2B.agreed) {
-        consensusCard = {
-          stance: cardA.stance || cardB.stance,
-          plan: parsedR2A.mergedPlan.length > 0 ? parsedR2A.mergedPlan : parsedR2B.mergedPlan,
-          risks: [...new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
-          gptSubtasks: parsedR2A.gptSubtasks.length > 0 ? parsedR2A.gptSubtasks : parsedR2B.gptSubtasks,
-          geminiSubtasks:
-            parsedR2B.geminiSubtasks.length > 0 ? parsedR2B.geminiSubtasks : parsedR2A.geminiSubtasks,
-          finalAnswer: parsedR2A.finalAnswer || parsedR2B.finalAnswer,
-        };
-      } else if (config.maxRounds >= 3) {
-        const tieBreakPrompt = `${compactTask}
+    const parsedR2A = parseCollaborateRound2(r2A.text);
+    const parsedR2B = parseCollaborateRound2(r2B.text);
+    steps.push(
+      {
+        stage: 'decision',
+        provider: first.provider,
+        model: first.slot.model,
+        effort: first.slot.effort,
+        role: '协作融合 #1',
+        round: 2,
+        durationMs: r2A.durationMs,
+        summary: `valid=${parsedR2A.valid}, agreed=${parsedR2A.agreed}`,
+      },
+      {
+        stage: 'decision',
+        provider: second.provider,
+        model: second.slot.model,
+        effort: second.slot.effort,
+        role: '协作融合 #2',
+        round: 2,
+        durationMs: r2B.durationMs,
+        summary: `valid=${parsedR2B.valid}, agreed=${parsedR2B.agreed}`,
+      },
+    );
+
+    if (parsedR2A.valid && parsedR2B.valid && parsedR2A.agreed && parsedR2B.agreed) {
+      consensusStatus = 'CONSENSUS';
+      consensusApproved = true;
+      consensusCard = {
+        stance: cardA.stance || cardB.stance,
+        plan: parsedR2A.mergedPlan.length > 0 ? parsedR2A.mergedPlan : parsedR2B.mergedPlan,
+        risks: [...new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
+        gptSubtasks: parsedR2A.gptSubtasks.length > 0 ? parsedR2A.gptSubtasks : parsedR2B.gptSubtasks,
+        geminiSubtasks:
+          parsedR2B.geminiSubtasks.length > 0 ? parsedR2B.geminiSubtasks : parsedR2A.geminiSubtasks,
+        finalAnswer: parsedR2A.finalAnswer || parsedR2B.finalAnswer,
+      };
+    } else if (config.maxRounds < 3) {
+      const round2Invalid = !parsedR2A.valid || !parsedR2B.valid;
+      const failStatus: ConsensusStatus = round2Invalid ? 'INVALID' : 'DISAGREEMENT';
+      return {
+        runId,
+        timestamp: Date.now(),
+        topology,
+        orchestratorEnabled: true,
+        decisionMode: 'collaborate',
+        executionStrategy: hasExecutors
+          ? activeExecutors.length >= 2
+            ? config.executionStrategy
+            : 'single'
+          : 'none',
+        approved: false,
+        consensusStatus: failStatus,
+        deliverables: [
+          {
+            id: 'collab_no_consensus',
+            title: round2Invalid
+              ? `协作第 2 轮返回无效 JSON（未达成共识 · ${firstLabel} × ${secondLabel}）`
+              : `双模型存在分歧，未达成共识（${firstLabel} × ${secondLabel}）`,
+            providerLabel: `${providerName(first.provider)} × ${providerName(second.provider)}`,
+            model: `${first.slot.model} × ${second.slot.model}`,
+            effort: `${first.slot.effort}/${second.slot.effort}`,
+            content: [
+              `> ⚠️ 状态：\`${failStatus}\`（#1 agreed=${parsedR2A.agreed}, valid=${parsedR2A.valid}; #2 agreed=${parsedR2B.agreed}, valid=${parsedR2B.valid}）。未达成双模型 \`agreed: true\` 共识，已阻止自动进入执行层。`,
+              `### 1. ${firstLabel} 立场与意见\n${parsedR2A.edits.join('\n') || formatPlanText(cardA)}`,
+              `### 2. ${secondLabel} 立场与意见\n${parsedR2B.edits.join('\n') || formatPlanText(cardB)}`,
+            ].join('\n\n---\n\n'),
+          },
+        ],
+        steps,
+        totalDurationMs: Date.now() - startedAt,
+      };
+    } else {
+      const tieBreakPrompt = `${compactTask}
 
 双方第2轮融合仍存在分歧：
 - ${firstLabel}: ${JSON.stringify(parsedR2A)}
 - ${secondLabel}: ${JSON.stringify(parsedR2B)}
 
-请做终局折中定稿，输出严格 JSON：
-{"stance":"最终共识","plan":["最终步骤"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]${hasExecutors ? '' : ',"finalAnswer":"双方共识的完整最终交付"'}}`;
-        const r3 = await runner.run(
-          {
-            provider: first.provider,
-            model: first.slot.model,
-            effort: first.slot.effort,
-            prompt: tieBreakPrompt,
-          },
-          readOnlyConfig,
-          ceilingConfig,
-        );
-        consensusCard = parseDecisionCard(r3.text);
+请做终局仲裁定稿，输出严格 JSON：
+{"stance":"仲裁方案","plan":["步骤"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]${hasExecutors ? '' : ',"finalAnswer":"仲裁后的完整交付"'}}`;
+      const r3 = await runner.run(
+        {
+          provider: first.provider,
+          model: first.slot.model,
+          effort: first.slot.effort,
+          prompt: tieBreakPrompt,
+        },
+        readOnlyConfig,
+        ceilingConfig,
+      );
+      const r3Obj = extractJsonObject<Record<string, unknown>>(r3.text);
+      if (!r3Obj) {
         steps.push({
           stage: 'decision',
           provider: first.provider,
           model: first.slot.model,
           effort: first.slot.effort,
-          role: '协作终局收敛 #1',
+          role: '协作仲裁失败 #1',
           round: 3,
           durationMs: r3.durationMs,
-          summary: consensusCard.stance || '完成终局收敛',
+          summary: 'INVALID JSON',
         });
-      } else {
-        consensusCard = {
-          stance: cardA.stance || cardB.stance,
-          plan: parsedR2A.mergedPlan.length > 0 ? parsedR2A.mergedPlan : cardA.plan,
-          risks: [...new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
-          gptSubtasks: parsedR2A.gptSubtasks.length > 0 ? parsedR2A.gptSubtasks : cardA.gptSubtasks,
-          geminiSubtasks:
-            parsedR2B.geminiSubtasks.length > 0 ? parsedR2B.geminiSubtasks : cardB.geminiSubtasks,
-          finalAnswer: parsedR2A.finalAnswer || parsedR2B.finalAnswer,
+        return {
+          runId,
+          timestamp: Date.now(),
+          topology,
+          orchestratorEnabled: true,
+          decisionMode: 'collaborate',
+          executionStrategy: hasExecutors
+            ? activeExecutors.length >= 2
+              ? config.executionStrategy
+              : 'single'
+            : 'none',
+          approved: false,
+          consensusStatus: 'INVALID',
+          deliverables: [
+            {
+              id: 'collab_invalid',
+              title: `协作第 3 轮仲裁输出无效 JSON（已终止 · ${firstLabel}）`,
+              providerLabel: providerName(first.provider),
+              model: first.slot.model,
+              effort: first.slot.effort,
+              content: `> ⚠️ 状态：\`INVALID\`。第 3 轮仲裁者 **${firstLabel}** 未输出有效 JSON，已中止后续执行。\n\n---\n\n${r3.text}`,
+            },
+          ],
+          steps,
+          totalDurationMs: Date.now() - startedAt,
+        };
+      }
+
+      consensusCard = parseDecisionCard(r3.text);
+      consensusStatus = 'ARBITRATED';
+      consensusApproved = false;
+      steps.push({
+        stage: 'decision',
+        provider: first.provider,
+        model: first.slot.model,
+        effort: first.slot.effort,
+        role: '协作单边仲裁 #1',
+        round: 3,
+        durationMs: r3.durationMs,
+        summary: consensusCard.stance || '已生成单边仲裁方案（非双模型共识）',
+      });
+
+      if (hasExecutors && isWritablePermission(ceilingConfig.permissions)) {
+        return {
+          runId,
+          timestamp: Date.now(),
+          topology,
+          orchestratorEnabled: true,
+          decisionMode: 'collaborate',
+          executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
+          approved: false,
+          consensusStatus: 'ARBITRATED',
+          deliverables: [
+            {
+              id: 'collab_arbitrated_halted',
+              title: `协作未达成双模型共识 · 仲裁方案已阻断可写执行（${firstLabel} 仲裁）`,
+              providerLabel: providerName(first.provider),
+              model: first.slot.model,
+              effort: first.slot.effort,
+              content: `> ⚠️ 状态：\`ARBITRATED\`（非双模型共识）。当前处于可写权限模式，已阻止非共识仲裁方案自动修改工作区文件。\n\n---\n\n${consensusCard.finalAnswer || formatPlanText(consensusCard)}`,
+            },
+          ],
+          steps,
+          totalDurationMs: Date.now() - startedAt,
         };
       }
     }
@@ -903,15 +1055,22 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         orchestratorEnabled: true,
         decisionMode: 'collaborate',
         executionStrategy: 'none',
-        approved: true,
+        approved: consensusApproved,
+        consensusStatus,
         deliverables: [
           {
-            id: 'collab_consensus',
-            title: `双模型共识成果（${firstLabel} × ${secondLabel}）`,
+            id: consensusStatus === 'CONSENSUS' ? 'collab_consensus' : 'collab_arbitrated',
+            title:
+              consensusStatus === 'CONSENSUS'
+                ? `双模型共识成果（${firstLabel} × ${secondLabel}）`
+                : `仲裁方案（非双模型共识 · ${firstLabel} 仲裁）`,
             providerLabel: `${providerName(first.provider)} × ${providerName(second.provider)}`,
             model: `${first.slot.model} × ${second.slot.model}`,
             effort: `${first.slot.effort}/${second.slot.effort}`,
-            content: consensusCard.finalAnswer || formatPlanText(consensusCard),
+            content:
+              consensusStatus === 'CONSENSUS'
+                ? consensusCard.finalAnswer || formatPlanText(consensusCard)
+                : `> ⚠️ 状态：\`${consensusStatus}\`（由 ${firstLabel} 单边仲裁，非双模型共同同意）。\n\n---\n\n${consensusCard.finalAnswer || formatPlanText(consensusCard)}`,
           },
         ],
         steps,
@@ -919,9 +1078,24 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       };
     }
 
-    const deliverables = await runExecutorStage([
-      { sourceTitle: `${firstLabel} × ${secondLabel} 共识`, card: consensusCard },
+    const rawDeliverables = await runExecutorStage([
+      {
+        sourceTitle:
+          consensusStatus === 'CONSENSUS'
+            ? `${firstLabel} × ${secondLabel} 共识`
+            : `[Arbitrated] ${firstLabel}`,
+        card: consensusCard,
+      },
     ]);
+    const deliverables =
+      consensusStatus === 'ARBITRATED'
+        ? rawDeliverables.map((d) => ({
+            ...d,
+            title: `[Arbitrated — Not Dual Consensus] ${d.title}`,
+            content: `> ⚠️ 状态：\`ARBITRATED\`（基于 ${firstLabel} 单边仲裁于只读模式执行，非双模型共识）。\n\n---\n\n${d.content}`,
+          }))
+        : rawDeliverables;
+
     return {
       runId,
       timestamp: Date.now(),
@@ -929,7 +1103,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       orchestratorEnabled: true,
       decisionMode: 'collaborate',
       executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-      approved: true,
+      approved: consensusApproved,
+      consensusStatus,
       deliverables,
       steps,
       totalDurationMs: Date.now() - startedAt,
@@ -949,80 +1124,14 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
 
   const preExecMaxRounds = hasExecutors ? Math.max(1, config.maxRounds - 1) : config.maxRounds;
 
-  if (!hasExecutors || config.maxRounds >= 2) {
-    for (let round = 1; round <= preExecMaxRounds; round++) {
-      const workerPrompt =
-        round === 1
-          ? hasExecutors
-            ? `${compactTask}\n\n请作为方案产出者提出紧凑的执行方案（≤240字），将接受 ${reviewerLabel} 严格审查。输出 JSON：\n{"stance":"核心方案","plan":["步骤1","步骤2"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]}`
-            : `${compactTask}\n\n请作为主干产出者直接给出完整高质量回答（将由 ${reviewerLabel} 严格审查）。`
-          : `任务：${task}\n\n你上一版产出：\n${currentDraft}\n\n审查者（${reviewerLabel}）打回要求：\n- ${lastFixes.join('\n- ')}\n\n请精准针对上述问题修改并给出完整更新版。`;
+  for (let round = 1; round <= preExecMaxRounds; round++) {
+    const workerPrompt =
+      round === 1
+        ? hasExecutors
+          ? `${compactTask}\n\n请作为方案产出者提出紧凑的执行方案（≤240字），将接受 ${reviewerLabel} 严格审查。输出 JSON：\n{"stance":"核心方案","plan":["步骤1","步骤2"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]}`
+          : `${compactTask}\n\n请作为主干产出者直接给出完整高质量回答（将由 ${reviewerLabel} 严格审查）。`
+        : `任务：${task}\n\n你上一版产出：\n${currentDraft}\n\n审查者（${reviewerLabel}）打回要求：\n- ${lastFixes.join('\n- ')}\n\n请精准针对上述问题修改并给出完整更新版。`;
 
-      const workerRes = await runner.run(
-        {
-          provider: worker.provider,
-          model: worker.slot.model,
-          effort: worker.slot.effort,
-          prompt: workerPrompt,
-        },
-        readOnlyConfig,
-        ceilingConfig,
-      );
-      currentDraft = workerRes.text;
-      steps.push({
-        stage: 'decision',
-        provider: worker.provider,
-        model: worker.slot.model,
-        effort: worker.slot.effort,
-        role: '被监督产出者 #2',
-        round,
-        durationMs: workerRes.durationMs,
-        summary: currentDraft.slice(0, 100),
-      });
-
-      const auditPrompt = `${compactTask}
-
-请作为严格审查者（#1）审核下面来自 ${workerLabel} 的产出：
----
-${currentDraft}
----
-请严格检查事实、逻辑漏洞、边界条件和完整性，只输出 JSON：
-{"verdict":"PASS 或 REVISE","issues":["发现的问题（若PASS可为空）"],"fixes":["需要修改的具体要求（简明要点）"],"finalSummary":"若PASS可附带一句简短确认或补充"}`;
-
-      const auditRes = await runner.run(
-        {
-          provider: reviewer.provider,
-          model: reviewer.slot.model,
-          effort: reviewer.slot.effort,
-          prompt: auditPrompt,
-        },
-        readOnlyConfig,
-        ceilingConfig,
-      );
-      const verdict = parseReviewVerdict(auditRes.text);
-      steps.push({
-        stage: 'supervise_gate',
-        provider: reviewer.provider,
-        model: reviewer.slot.model,
-        effort: reviewer.slot.effort,
-        role: '审查者 #1',
-        round,
-        durationMs: auditRes.durationMs,
-        summary: `${verdict.verdict}: ${verdict.issues.join('；') || '通过'}`,
-      });
-
-      if (verdict.verdict === 'PASS') {
-        approved = true;
-        reviewerComment = verdict.finalSummary || `${reviewerLabel} 审查通过`;
-        break;
-      }
-      approved = false;
-      lastFixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
-      reviewerComment = `${verdict.verdict === 'INVALID' ? '审查输出无效' : '待修正'}：${lastFixes.join('；')}`;
-    }
-  } else {
-    // hasExecutors && maxRounds === 1: Worker drafts compact plan once, then Executors run, then Reviewer gates final deliverable!
-    const workerPrompt = `${compactTask}\n\n请提出紧凑执行方案（≤220字），输出 JSON：\n{"stance":"核心方案","plan":["步骤1","步骤2"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]}`;
     const workerRes = await runner.run(
       {
         provider: worker.provider,
@@ -1039,11 +1148,51 @@ ${currentDraft}
       provider: worker.provider,
       model: worker.slot.model,
       effort: worker.slot.effort,
-      role: '被监督规划者 #2',
-      round: 1,
+      role: '被监督产出者 #2',
+      round,
       durationMs: workerRes.durationMs,
       summary: currentDraft.slice(0, 100),
     });
+
+    const auditPrompt = `${compactTask}
+
+请作为严格审查者（#1）审核下面来自 ${workerLabel} 的产出：
+---
+${currentDraft}
+---
+请严格检查事实、逻辑漏洞、边界条件和完整性，只输出 JSON（issues 必须为字符串数组）：
+{"verdict":"PASS 或 REVISE","issues":["发现的问题（若PASS必须为空数组 []）"],"fixes":["需要修改的具体要求（简明要点）"],"finalSummary":"若PASS可附带一句简短确认或补充"}`;
+
+    const auditRes = await runner.run(
+      {
+        provider: reviewer.provider,
+        model: reviewer.slot.model,
+        effort: reviewer.slot.effort,
+        prompt: auditPrompt,
+      },
+      readOnlyConfig,
+      ceilingConfig,
+    );
+    const verdict = parseReviewVerdict(auditRes.text);
+    steps.push({
+      stage: 'supervise_gate',
+      provider: reviewer.provider,
+      model: reviewer.slot.model,
+      effort: reviewer.slot.effort,
+      role: '审查者 #1',
+      round,
+      durationMs: auditRes.durationMs,
+      summary: `${verdict.verdict}: ${verdict.issues.join('；') || '通过'}`,
+    });
+
+    if (verdict.verdict === 'PASS') {
+      approved = true;
+      reviewerComment = verdict.finalSummary || `${reviewerLabel} 审查通过`;
+      break;
+    }
+    approved = false;
+    lastFixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
+    reviewerComment = `${verdict.verdict === 'INVALID' ? '审查输出无效' : '待修正'}：${lastFixes.join('；')}`;
   }
 
   if (!hasExecutors) {
@@ -1076,8 +1225,8 @@ ${currentDraft}
     };
   }
 
-  // Halt before execution if pre-execution supervision loop ran and did not return PASS
-  if (config.maxRounds >= 2 && !approved) {
+  // Always halt before execution if pre-execution supervision did not strictly PASS (including maxRounds === 1)
+  if (!approved) {
     return {
       runId,
       timestamp: Date.now(),

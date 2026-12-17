@@ -159,19 +159,26 @@ interface RunRecord {
   topology: string;
   decisionMode: string;
   approved: boolean | null;
+  consensusStatus?: string;
   totalDurationMs: number;
   deliverables: DeliverableItem[];
 }
 
 interface PanelState {
   config: OrchestratorConfig;
+  configSanitized?: boolean;
   summary: string;
   quotas: DualQuotaSnapshot | null;
   recentRuns: RunRecord[];
   historyCount?: number;
+  hasLegacyHistory?: boolean;
+  workspaceScopeHash?: string;
+  cleared?: boolean;
+  legacyCleared?: boolean;
   latestResult?: {
     topology: string;
     decisionMode: string;
+    consensusStatus?: string;
     approved: boolean | null;
     reviewerComment?: string;
     deliverables: DeliverableItem[];
@@ -223,6 +230,7 @@ let openMenuId: string | null = null;
 let historyOpen = false;
 let runnerOpen = false;
 let hasNativeComposer = true;
+let lastWorkspaceScopeHash = '';
 
 interface OpenAISkybridge {
   toolOutput?: unknown;
@@ -237,7 +245,7 @@ function getSkybridge(): OpenAISkybridge | undefined {
 
 let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
 
-const app = new App({ name: 'bimo', version: '1.2.0' });
+const app = new App({ name: 'bimo', version: '1.2.1' });
 
 async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (bridgeMode === 'skybridge') {
@@ -249,8 +257,8 @@ async function callHostTool(name: string, args: Record<string, unknown>): Promis
   return app.callServerTool({ name, arguments: args });
 }
 
-function esc(str: string): string {
-  return str
+function esc(str: unknown): string {
+  return String(str ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -721,6 +729,7 @@ function renderRunnerAndHistory(): string {
       <div class="surface">
         <div class="section-top">
           <span class="section-label">Recent Runs${savedCount > 0 ? ` (${savedCount})` : ''}</span>
+          ${latest?.consensusStatus ? `<span class="micro-tag">${esc(latest.consensusStatus)}</span>` : ''}
           ${latest?.approved === true ? '<span class="micro-tag">Approved</span>' : ''}
           ${latest?.approved === false ? '<span class="micro-tag">Not Passed</span>' : ''}
           <span style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;">
@@ -730,6 +739,17 @@ function renderRunnerAndHistory(): string {
               data-action="toggle-save-history"
               title="Persist run outputs locally for this workspace (off by default)"
             >${cfg.saveHistory ? 'Save: On' : 'Save: Off'}</button>
+            ${
+              state.hasLegacyHistory
+                ? `<button
+              type="button"
+              class="micro-tag"
+              data-action="clear-legacy-history"
+              title="Delete legacy pre-v1.2.0 ~/.bimo/history.jsonl file"
+              ${clearingHistory ? 'disabled' : ''}
+            >Clear legacy</button>`
+                : ''
+            }
             <button
               type="button"
               class="micro-tag"
@@ -889,7 +909,7 @@ async function syncHostContext(): Promise<void> {
     const modeLabel = state.config.orchestratorEnabled
       ? `${state.config.decisionMode}`
       : `${state.config.normal.model} (${state.config.normal.effort})`;
-    const directive = `BiMo routing: ${modeLabel} | Perm: ${state.config.permissions.preset}${safeDirFlag}\nRun via bimo run_orchestration (pass concise brief <=400 chars only, never full history).`;
+    const directive = `BiMo routing: ${modeLabel} | Perm: ${state.config.permissions.preset}${safeDirFlag}\nRun via bimo run_orchestration (pass concise brief <=300 chars only, never full history).`;
     await app.updateModelContext({
       content: [
         {
@@ -939,22 +959,65 @@ function extractStructuredContent(raw: unknown): Partial<PanelState> | null {
   if (obj.structuredContent && typeof obj.structuredContent === 'object') {
     return obj.structuredContent as Partial<PanelState>;
   }
-  if (obj.config || obj.quotas || obj.latestResult || obj.recentRuns || typeof obj.historyCount === 'number') {
+  if (
+    obj.config ||
+    obj.quotas ||
+    obj.latestResult ||
+    obj.recentRuns ||
+    typeof obj.historyCount === 'number' ||
+    typeof obj.cleared === 'boolean' ||
+    typeof obj.hasLegacyHistory === 'boolean'
+  ) {
     return obj as Partial<PanelState>;
   }
   return null;
 }
 
-function applyResultPayload(raw: unknown): void {
+function isFullUiConfig(cfg: unknown): cfg is OrchestratorConfig {
+  if (!cfg || typeof cfg !== 'object') return false;
+  const perms = (cfg as { permissions?: { workingDir?: unknown } }).permissions;
+  return Boolean(perms && typeof perms.workingDir === 'string');
+}
+
+function applyResultPayload(raw: unknown): { needsUiRefresh: boolean; workspaceChanged: boolean } {
   const sc = extractStructuredContent(raw);
-  if (!sc) return;
-  if (sc.config) state.config = sc.config;
-  if (sc.summary) state.summary = sc.summary;
+  if (!sc) return { needsUiRefresh: false, workspaceChanged: false };
+
+  let workspaceChanged = false;
+  if (typeof sc.workspaceScopeHash === 'string' && sc.workspaceScopeHash) {
+    if (lastWorkspaceScopeHash && lastWorkspaceScopeHash !== sc.workspaceScopeHash) {
+      workspaceChanged = true;
+      state.recentRuns = [];
+      state.latestResult = undefined;
+    }
+    lastWorkspaceScopeHash = sc.workspaceScopeHash;
+  }
+
+  const sanitized = sc.configSanitized === true || (sc.config !== undefined && !isFullUiConfig(sc.config));
+  if (sc.config && !sanitized) {
+    state.config = sc.config;
+    if (sc.summary) state.summary = sc.summary;
+  } else if (sc.summary && !sanitized) {
+    state.summary = sc.summary;
+  }
+
   if (sc.quotas) state.quotas = sc.quotas;
   if (sc.recentRuns) state.recentRuns = sc.recentRuns;
   if (typeof sc.historyCount === 'number') state.historyCount = sc.historyCount;
+  if (typeof sc.hasLegacyHistory === 'boolean') state.hasLegacyHistory = sc.hasLegacyHistory;
   if (sc.latestResult) state.latestResult = sc.latestResult;
   render();
+
+  return { needsUiRefresh: sanitized, workspaceChanged };
+}
+
+async function refreshFullStateFromUi(): Promise<void> {
+  try {
+    const res = await callHostTool('app_get_state', {});
+    applyResultPayload(res);
+  } catch {
+    // ignore background UI refresh error
+  }
 }
 
 function setEffortInState(target: string, effort: string): void {
@@ -1242,11 +1305,44 @@ function bindEvents(): void {
       clearingHistory = true;
       render();
       try {
-        await callHostTool('app_clear_history', {});
-        state.recentRuns = [];
-        state.latestResult = undefined;
-        state.historyCount = 0;
-        statusMessage = 'History cleared';
+        const res = await callHostTool('app_clear_history', {});
+        const sc = extractStructuredContent(res);
+        if (sc?.cleared === true) {
+          state.recentRuns = [];
+          state.latestResult = undefined;
+          state.historyCount = typeof sc.historyCount === 'number' ? sc.historyCount : 0;
+          if (typeof sc.hasLegacyHistory === 'boolean') {
+            state.hasLegacyHistory = sc.hasLegacyHistory;
+          }
+          statusMessage = 'History cleared';
+        } else {
+          if (sc?.recentRuns) state.recentRuns = sc.recentRuns;
+          if (typeof sc?.historyCount === 'number') state.historyCount = sc.historyCount;
+          statusMessage = 'Failed to clear history';
+        }
+      } catch (err) {
+        statusMessage = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      } finally {
+        clearingHistory = false;
+        render();
+      }
+      return;
+    }
+
+    if (action === 'clear-legacy-history') {
+      clearingHistory = true;
+      render();
+      try {
+        const res = await callHostTool('app_clear_history', { includeLegacy: true });
+        const sc = extractStructuredContent(res);
+        if (typeof sc?.hasLegacyHistory === 'boolean') {
+          state.hasLegacyHistory = sc.hasLegacyHistory;
+        }
+        if (sc?.legacyCleared === true) {
+          statusMessage = 'Legacy history cleared';
+        } else {
+          statusMessage = 'Failed to clear legacy history';
+        }
       } catch (err) {
         statusMessage = `Error: ${err instanceof Error ? err.message : String(err)}`;
       } finally {
@@ -1291,7 +1387,10 @@ function bindEvents(): void {
       try {
         const res = await callHostTool('run_orchestration', { task });
         historyOpen = true;
-        applyResultPayload(res);
+        const outcome = applyResultPayload(res);
+        if (outcome.needsUiRefresh) {
+          await refreshFullStateFromUi();
+        }
         if ((res as { isError?: boolean }).isError) {
           const msg =
             (res as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? 'Failed';
@@ -1314,7 +1413,13 @@ async function boot(): Promise<void> {
     statusMessage = 'Running...';
   };
   app.ontoolresult = (result) => {
-    applyResultPayload(result);
+    const outcome = applyResultPayload(result);
+    if (outcome.needsUiRefresh) {
+      void refreshFullStateFromUi();
+    }
+    if (outcome.workspaceChanged && historyOpen) {
+      void callHostTool('app_get_history', { limit: 8 }).then((hRes) => applyResultPayload(hRes));
+    }
     statusMessage = 'Synced';
   };
   app.onhostcontextchanged = (ctx) => {

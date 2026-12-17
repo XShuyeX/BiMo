@@ -262,6 +262,112 @@ export function checkEnvironment(): EnvStatus {
   };
 }
 
+export interface WindowsSandboxSupport {
+  platform: NodeJS.Platform;
+  build: number | null;
+  ubr: number | null;
+  displayVersion: string | null;
+  status: 'supported' | 'needs_update_check' | 'unsupported' | 'non_windows';
+  detail: string;
+}
+
+export function checkWindowsSandboxSupport(): WindowsSandboxSupport {
+  if (process.platform !== 'win32') {
+    return {
+      platform: process.platform,
+      build: null,
+      ubr: null,
+      displayVersion: null,
+      status: 'non_windows',
+      detail: `Non-Windows platform (${process.platform})`,
+    };
+  }
+
+  let build: number | null = null;
+  let ubr: number | null = null;
+  let displayVersion: string | null = null;
+
+  try {
+    const queryValue = (valueName: string): string | null => {
+      const res = spawnSync(
+        'reg.exe',
+        ['query', 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion', '/v', valueName],
+        { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true },
+      );
+      if (res.status !== 0 || !res.stdout) return null;
+      const line = res.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.startsWith(valueName));
+      if (!line) return null;
+      const parts = line.split(/\s+/);
+      return parts[parts.length - 1] ?? null;
+    };
+
+    const rawBuild = queryValue('CurrentBuildNumber');
+    if (rawBuild && /^\d+$/.test(rawBuild)) {
+      build = Number(rawBuild);
+    }
+    const rawUbr = queryValue('UBR');
+    if (rawUbr) {
+      ubr = rawUbr.startsWith('0x') ? Number.parseInt(rawUbr, 16) : Number(rawUbr);
+      if (!Number.isFinite(ubr)) ubr = null;
+    }
+    displayVersion = queryValue('DisplayVersion');
+  } catch {
+    // Fallback to os.release()
+  }
+
+  if (build === null) {
+    const relParts = os.release().split('.');
+    if (relParts[2] && /^\d+$/.test(relParts[2])) {
+      build = Number(relParts[2]);
+    }
+  }
+
+  if (build === null) {
+    return {
+      platform: 'win32',
+      build: null,
+      ubr,
+      displayVersion,
+      status: 'needs_update_check',
+      detail: 'Unable to determine Windows build number; agy --sandbox requires Windows 11 24H2 (build 26100+) with Aug 2026+ update.',
+    };
+  }
+
+  if (build < 26100) {
+    return {
+      platform: 'win32',
+      build,
+      ubr,
+      displayVersion,
+      status: 'unsupported',
+      detail: `Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''} < 26100; agy --sandbox OS isolation is not active on this OS build.`,
+    };
+  }
+
+  if (build === 26100) {
+    return {
+      platform: 'win32',
+      build,
+      ubr,
+      displayVersion,
+      status: 'needs_update_check',
+      detail: `Windows 11 24H2 (build ${build}${ubr !== null ? `.${ubr}` : ''}); native agy --sandbox also requires the Aug 2026+ Windows update.`,
+    };
+  }
+
+  return {
+    platform: 'win32',
+    build,
+    ubr,
+    displayVersion,
+    status: 'supported',
+    detail: `Windows build ${build}${displayVersion ? ` (${displayVersion})` : ''}${ubr !== null ? ` UBR ${ubr}` : ''} meets Windows 11 24H2+ build >= 26100 requirement.`,
+  };
+}
+
 export function resolveConfiguredModel(model: string, config: OrchestratorConfig): string {
   const alias = config.modelAliases?.[model];
   return alias && alias.trim().length > 0 ? alias.trim() : model;

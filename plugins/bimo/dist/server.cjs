@@ -7261,6 +7261,7 @@ __export(server_exports, {
 module.exports = __toCommonJS(server_exports);
 var import_node_fs3 = __toESM(require("node:fs"), 1);
 var import_node_path3 = __toESM(require("node:path"), 1);
+var import_node_url = require("node:url");
 
 // node_modules/zod/v4/core/util.js
 var util_exports = {};
@@ -17160,7 +17161,7 @@ function resolveEffectivePermissions(perms) {
     workingDir: perms.workingDir.trim()
   };
 }
-var MAX_CONTEXT_BRIEF_CHARS = 400;
+var MAX_CONTEXT_BRIEF_CHARS = 300;
 var DEFAULT_CONFIG = {
   active: true,
   orchestratorEnabled: false,
@@ -17509,11 +17510,13 @@ var ConfigStore = class {
   configPath;
   quotaCachePath;
   historyPath;
+  legacyHistoryPath;
   constructor(dataDir) {
     this.dataDir = resolveDataDir(dataDir);
     this.configPath = import_node_path.default.join(this.dataDir, "config.json");
     this.quotaCachePath = import_node_path.default.join(this.dataDir, "quota-cache.json");
     this.historyPath = this.getHistoryPath();
+    this.legacyHistoryPath = import_node_path.default.join(this.dataDir, "history.jsonl");
   }
   getHistoryPath(workingDir) {
     return import_node_path.default.join(this.dataDir, `history-${resolveWorkspaceHash(workingDir)}.jsonl`);
@@ -17602,9 +17605,23 @@ var ConfigStore = class {
       if (import_node_fs.default.existsSync(targetPath)) {
         import_node_fs.default.unlinkSync(targetPath);
       }
-      return true;
+      return !import_node_fs.default.existsSync(targetPath);
     } catch (err) {
       console.error("[bimo] Failed to clear run history:", err);
+      return false;
+    }
+  }
+  hasLegacyHistory() {
+    return import_node_fs.default.existsSync(this.legacyHistoryPath);
+  }
+  clearLegacyHistory() {
+    try {
+      if (import_node_fs.default.existsSync(this.legacyHistoryPath)) {
+        import_node_fs.default.unlinkSync(this.legacyHistoryPath);
+      }
+      return !import_node_fs.default.existsSync(this.legacyHistoryPath);
+    } catch (err) {
+      console.error("[bimo] Failed to clear legacy run history:", err);
       return false;
     }
   }
@@ -17685,10 +17702,11 @@ function parseDecisionCard(raw) {
 }
 function parseCollaborateRound2(raw) {
   const obj = extractJsonObject(raw);
-  if (!obj) {
+  if (!obj || typeof obj.agreed !== "boolean") {
     return {
+      valid: false,
       agreed: false,
-      edits: ["Collaborator output did not contain valid JSON"],
+      edits: ['Collaborator output missing valid JSON object or boolean "agreed" field'],
       mergedPlan: raw.trim() ? [raw.trim().slice(0, 600)] : [],
       gptSubtasks: [],
       geminiSubtasks: [],
@@ -17696,6 +17714,7 @@ function parseCollaborateRound2(raw) {
     };
   }
   return {
+    valid: true,
     agreed: obj.agreed === true,
     edits: toStringArray(obj.edits),
     mergedPlan: toStringArray(obj.mergedPlan ?? obj.plan),
@@ -17704,19 +17723,38 @@ function parseCollaborateRound2(raw) {
     finalAnswer: typeof obj.finalAnswer === "string" ? obj.finalAnswer.trim() : void 0
   };
 }
+function isStringArrayStrict(val) {
+  return Array.isArray(val) && val.every((item) => typeof item === "string");
+}
 function parseReviewVerdict(raw) {
   const obj = extractJsonObject(raw);
   if (!obj) {
     return {
       verdict: "INVALID",
       issues: ["Reviewer response missing valid JSON object"],
-      fixes: ['Output strict JSON with "verdict": "PASS" | "REVISE"'],
+      fixes: ['Output strict JSON with "verdict": "PASS" | "REVISE" and "issues": string[]'],
       finalSummary: void 0
     };
   }
   const verdictRaw = typeof obj.verdict === "string" ? obj.verdict.trim().toUpperCase() : "";
-  const issues = toStringArray(obj.issues);
-  const fixes = toStringArray(obj.fixes);
+  if (!isStringArrayStrict(obj.issues)) {
+    return {
+      verdict: "INVALID",
+      issues: ['Reviewer JSON missing required string array field "issues"'],
+      fixes: ['Include "issues": [] (array of strings)'],
+      finalSummary: void 0
+    };
+  }
+  if (obj.fixes !== void 0 && !isStringArrayStrict(obj.fixes)) {
+    return {
+      verdict: "INVALID",
+      issues: ['Reviewer JSON "fixes" field must be an array of strings'],
+      fixes: ['Return "fixes" as an array of strings'],
+      finalSummary: void 0
+    };
+  }
+  const issues = obj.issues.map((s) => s.trim()).filter((s) => s.length > 0);
+  const fixes = obj.fixes ? obj.fixes.map((s) => s.trim()).filter((s) => s.length > 0) : [];
   const finalSummary = typeof obj.finalSummary === "string" ? obj.finalSummary.trim() : void 0;
   if (verdictRaw === "PASS") {
     if (issues.length > 0) {
@@ -18316,108 +18354,231 @@ ${geminiRes.text}`
         summary: cardB.stance || r1B.text.slice(0, 100)
       }
     );
+    if (config2.maxRounds < 2) {
+      return {
+        runId,
+        timestamp: Date.now(),
+        topology,
+        orchestratorEnabled: true,
+        decisionMode: "collaborate",
+        executionStrategy: hasExecutors ? activeExecutors.length >= 2 ? config2.executionStrategy : "single" : "none",
+        approved: false,
+        consensusStatus: "DISAGREEMENT",
+        deliverables: [
+          {
+            id: "collab_no_consensus",
+            title: `\u672A\u8FBE\u6210\u53CC\u6A21\u578B\u5171\u8BC6\uFF08\u4EC5 1 \u8F6E \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09`,
+            providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
+            model: `${first.slot.model} \xD7 ${second.slot.model}`,
+            effort: `${first.slot.effort}/${second.slot.effort}`,
+            content: [
+              "> \u26A0\uFE0F `maxRounds = 1` \u4EC5\u5B8C\u6210\u4E86\u72EC\u7ACB\u9996\u8F6E\u63D0\u6848\uFF0C\u672A\u8FDB\u884C\u7B2C 2 \u8F6E\u4E92\u8BA4\u786E\u8BA4\uFF08`agreed: true`\uFF09\uFF0C\u5DF2\u963B\u65AD\u81EA\u52A8\u6267\u884C\u3002\u8BF7\u5C06\u8F6E\u6B21\u8BBE\u4E3A 2 \u6216 3 \u4EE5\u5141\u8BB8\u534F\u4F5C\u6536\u655B\u3002",
+              `### 1. ${firstLabel} \u63D0\u6848
+${cardA.finalAnswer || formatPlanText(cardA)}`,
+              `### 2. ${secondLabel} \u63D0\u6848
+${cardB.finalAnswer || formatPlanText(cardB)}`
+            ].join("\n\n---\n\n")
+          }
+        ],
+        steps,
+        totalDurationMs: Date.now() - startedAt
+      };
+    }
     let consensusCard = cardA;
-    if (config2.maxRounds >= 2) {
-      const makeR2Prompt = (selfCard, peerName, peerCard) => `${compactTask}
+    let consensusStatus = "DISAGREEMENT";
+    let consensusApproved = false;
+    const makeR2Prompt = (selfCard, peerName, peerCard) => `${compactTask}
 
 \u4F60\u7684\u521D\u7248\u5361\u7247\uFF1A${JSON.stringify({ stance: selfCard.stance, plan: selfCard.plan, risks: selfCard.risks })}
 \u540C\u4F34\uFF08${peerName}\uFF09\u7684\u7B80\u77ED\u5361\u7247\uFF1A${JSON.stringify({ stance: peerCard.stance, plan: peerCard.plan, risks: peerCard.risks })}
 
 \u8BF7\u53EA\u9488\u5BF9\u5DEE\u5F02\u70B9\u505A\u6700\u7B80\u77ED\u7684\u878D\u5408\uFF0C\u8F93\u51FA\u53CC\u65B9\u53EF\u8BA4\u53EF\u7684\u5171\u8BC6 JSON\uFF08\u4E0D\u8981\u590D\u8FF0\u80CC\u666F\uFF09\uFF1A
 {"agreed":true,"edits":["\u5438\u7EB3/\u4FEE\u6B63\u70B9"],"mergedPlan":["\u6700\u7EC8\u6B65\u9AA41","\u6700\u7EC8\u6B65\u9AA42"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u878D\u5408\u540E\u7684\u5B8C\u6574\u6700\u7EC8\u56DE\u7B54"'}}`;
-      const [r2A, r2B] = await Promise.all([
-        runner.run(
-          {
-            provider: first.provider,
-            model: first.slot.model,
-            effort: first.slot.effort,
-            prompt: makeR2Prompt(cardA, secondLabel, cardB)
-          },
-          readOnlyConfig,
-          ceilingConfig
-        ),
-        runner.run(
-          {
-            provider: second.provider,
-            model: second.slot.model,
-            effort: second.slot.effort,
-            prompt: makeR2Prompt(cardB, firstLabel, cardA)
-          },
-          readOnlyConfig,
-          ceilingConfig
-        )
-      ]);
-      const parsedR2A = parseCollaborateRound2(r2A.text);
-      const parsedR2B = parseCollaborateRound2(r2B.text);
-      steps.push(
+    const [r2A, r2B] = await Promise.all([
+      runner.run(
         {
-          stage: "decision",
           provider: first.provider,
           model: first.slot.model,
           effort: first.slot.effort,
-          role: "\u534F\u4F5C\u878D\u5408 #1",
-          round: 2,
-          durationMs: r2A.durationMs,
-          summary: `agreed=${parsedR2A.agreed}`
+          prompt: makeR2Prompt(cardA, secondLabel, cardB)
         },
+        readOnlyConfig,
+        ceilingConfig
+      ),
+      runner.run(
         {
-          stage: "decision",
           provider: second.provider,
           model: second.slot.model,
           effort: second.slot.effort,
-          role: "\u534F\u4F5C\u878D\u5408 #2",
-          round: 2,
-          durationMs: r2B.durationMs,
-          summary: `agreed=${parsedR2B.agreed}`
-        }
-      );
-      if (parsedR2A.agreed && parsedR2B.agreed) {
-        consensusCard = {
-          stance: cardA.stance || cardB.stance,
-          plan: parsedR2A.mergedPlan.length > 0 ? parsedR2A.mergedPlan : parsedR2B.mergedPlan,
-          risks: [.../* @__PURE__ */ new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
-          gptSubtasks: parsedR2A.gptSubtasks.length > 0 ? parsedR2A.gptSubtasks : parsedR2B.gptSubtasks,
-          geminiSubtasks: parsedR2B.geminiSubtasks.length > 0 ? parsedR2B.geminiSubtasks : parsedR2A.geminiSubtasks,
-          finalAnswer: parsedR2A.finalAnswer || parsedR2B.finalAnswer
-        };
-      } else if (config2.maxRounds >= 3) {
-        const tieBreakPrompt = `${compactTask}
+          prompt: makeR2Prompt(cardB, firstLabel, cardA)
+        },
+        readOnlyConfig,
+        ceilingConfig
+      )
+    ]);
+    const parsedR2A = parseCollaborateRound2(r2A.text);
+    const parsedR2B = parseCollaborateRound2(r2B.text);
+    steps.push(
+      {
+        stage: "decision",
+        provider: first.provider,
+        model: first.slot.model,
+        effort: first.slot.effort,
+        role: "\u534F\u4F5C\u878D\u5408 #1",
+        round: 2,
+        durationMs: r2A.durationMs,
+        summary: `valid=${parsedR2A.valid}, agreed=${parsedR2A.agreed}`
+      },
+      {
+        stage: "decision",
+        provider: second.provider,
+        model: second.slot.model,
+        effort: second.slot.effort,
+        role: "\u534F\u4F5C\u878D\u5408 #2",
+        round: 2,
+        durationMs: r2B.durationMs,
+        summary: `valid=${parsedR2B.valid}, agreed=${parsedR2B.agreed}`
+      }
+    );
+    if (parsedR2A.valid && parsedR2B.valid && parsedR2A.agreed && parsedR2B.agreed) {
+      consensusStatus = "CONSENSUS";
+      consensusApproved = true;
+      consensusCard = {
+        stance: cardA.stance || cardB.stance,
+        plan: parsedR2A.mergedPlan.length > 0 ? parsedR2A.mergedPlan : parsedR2B.mergedPlan,
+        risks: [.../* @__PURE__ */ new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
+        gptSubtasks: parsedR2A.gptSubtasks.length > 0 ? parsedR2A.gptSubtasks : parsedR2B.gptSubtasks,
+        geminiSubtasks: parsedR2B.geminiSubtasks.length > 0 ? parsedR2B.geminiSubtasks : parsedR2A.geminiSubtasks,
+        finalAnswer: parsedR2A.finalAnswer || parsedR2B.finalAnswer
+      };
+    } else if (config2.maxRounds < 3) {
+      const round2Invalid = !parsedR2A.valid || !parsedR2B.valid;
+      const failStatus = round2Invalid ? "INVALID" : "DISAGREEMENT";
+      return {
+        runId,
+        timestamp: Date.now(),
+        topology,
+        orchestratorEnabled: true,
+        decisionMode: "collaborate",
+        executionStrategy: hasExecutors ? activeExecutors.length >= 2 ? config2.executionStrategy : "single" : "none",
+        approved: false,
+        consensusStatus: failStatus,
+        deliverables: [
+          {
+            id: "collab_no_consensus",
+            title: round2Invalid ? `\u534F\u4F5C\u7B2C 2 \u8F6E\u8FD4\u56DE\u65E0\u6548 JSON\uFF08\u672A\u8FBE\u6210\u5171\u8BC6 \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09` : `\u53CC\u6A21\u578B\u5B58\u5728\u5206\u6B67\uFF0C\u672A\u8FBE\u6210\u5171\u8BC6\uFF08${firstLabel} \xD7 ${secondLabel}\uFF09`,
+            providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
+            model: `${first.slot.model} \xD7 ${second.slot.model}`,
+            effort: `${first.slot.effort}/${second.slot.effort}`,
+            content: [
+              `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`${failStatus}\`\uFF08#1 agreed=${parsedR2A.agreed}, valid=${parsedR2A.valid}; #2 agreed=${parsedR2B.agreed}, valid=${parsedR2B.valid}\uFF09\u3002\u672A\u8FBE\u6210\u53CC\u6A21\u578B \`agreed: true\` \u5171\u8BC6\uFF0C\u5DF2\u963B\u6B62\u81EA\u52A8\u8FDB\u5165\u6267\u884C\u5C42\u3002`,
+              `### 1. ${firstLabel} \u7ACB\u573A\u4E0E\u610F\u89C1
+${parsedR2A.edits.join("\n") || formatPlanText(cardA)}`,
+              `### 2. ${secondLabel} \u7ACB\u573A\u4E0E\u610F\u89C1
+${parsedR2B.edits.join("\n") || formatPlanText(cardB)}`
+            ].join("\n\n---\n\n")
+          }
+        ],
+        steps,
+        totalDurationMs: Date.now() - startedAt
+      };
+    } else {
+      const tieBreakPrompt = `${compactTask}
 
 \u53CC\u65B9\u7B2C2\u8F6E\u878D\u5408\u4ECD\u5B58\u5728\u5206\u6B67\uFF1A
 - ${firstLabel}: ${JSON.stringify(parsedR2A)}
 - ${secondLabel}: ${JSON.stringify(parsedR2B)}
 
-\u8BF7\u505A\u7EC8\u5C40\u6298\u4E2D\u5B9A\u7A3F\uFF0C\u8F93\u51FA\u4E25\u683C JSON\uFF1A
-{"stance":"\u6700\u7EC8\u5171\u8BC6","plan":["\u6700\u7EC8\u6B65\u9AA4"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u53CC\u65B9\u5171\u8BC6\u7684\u5B8C\u6574\u6700\u7EC8\u4EA4\u4ED8"'}}`;
-        const r3 = await runner.run(
-          {
-            provider: first.provider,
-            model: first.slot.model,
-            effort: first.slot.effort,
-            prompt: tieBreakPrompt
-          },
-          readOnlyConfig,
-          ceilingConfig
-        );
-        consensusCard = parseDecisionCard(r3.text);
+\u8BF7\u505A\u7EC8\u5C40\u4EF2\u88C1\u5B9A\u7A3F\uFF0C\u8F93\u51FA\u4E25\u683C JSON\uFF1A
+{"stance":"\u4EF2\u88C1\u65B9\u6848","plan":["\u6B65\u9AA4"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u4EF2\u88C1\u540E\u7684\u5B8C\u6574\u4EA4\u4ED8"'}}`;
+      const r3 = await runner.run(
+        {
+          provider: first.provider,
+          model: first.slot.model,
+          effort: first.slot.effort,
+          prompt: tieBreakPrompt
+        },
+        readOnlyConfig,
+        ceilingConfig
+      );
+      const r3Obj = extractJsonObject(r3.text);
+      if (!r3Obj) {
         steps.push({
           stage: "decision",
           provider: first.provider,
           model: first.slot.model,
           effort: first.slot.effort,
-          role: "\u534F\u4F5C\u7EC8\u5C40\u6536\u655B #1",
+          role: "\u534F\u4F5C\u4EF2\u88C1\u5931\u8D25 #1",
           round: 3,
           durationMs: r3.durationMs,
-          summary: consensusCard.stance || "\u5B8C\u6210\u7EC8\u5C40\u6536\u655B"
+          summary: "INVALID JSON"
         });
-      } else {
-        consensusCard = {
-          stance: cardA.stance || cardB.stance,
-          plan: parsedR2A.mergedPlan.length > 0 ? parsedR2A.mergedPlan : cardA.plan,
-          risks: [.../* @__PURE__ */ new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
-          gptSubtasks: parsedR2A.gptSubtasks.length > 0 ? parsedR2A.gptSubtasks : cardA.gptSubtasks,
-          geminiSubtasks: parsedR2B.geminiSubtasks.length > 0 ? parsedR2B.geminiSubtasks : cardB.geminiSubtasks,
-          finalAnswer: parsedR2A.finalAnswer || parsedR2B.finalAnswer
+        return {
+          runId,
+          timestamp: Date.now(),
+          topology,
+          orchestratorEnabled: true,
+          decisionMode: "collaborate",
+          executionStrategy: hasExecutors ? activeExecutors.length >= 2 ? config2.executionStrategy : "single" : "none",
+          approved: false,
+          consensusStatus: "INVALID",
+          deliverables: [
+            {
+              id: "collab_invalid",
+              title: `\u534F\u4F5C\u7B2C 3 \u8F6E\u4EF2\u88C1\u8F93\u51FA\u65E0\u6548 JSON\uFF08\u5DF2\u7EC8\u6B62 \xB7 ${firstLabel}\uFF09`,
+              providerLabel: providerName(first.provider),
+              model: first.slot.model,
+              effort: first.slot.effort,
+              content: `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`INVALID\`\u3002\u7B2C 3 \u8F6E\u4EF2\u88C1\u8005 **${firstLabel}** \u672A\u8F93\u51FA\u6709\u6548 JSON\uFF0C\u5DF2\u4E2D\u6B62\u540E\u7EED\u6267\u884C\u3002
+
+---
+
+${r3.text}`
+            }
+          ],
+          steps,
+          totalDurationMs: Date.now() - startedAt
+        };
+      }
+      consensusCard = parseDecisionCard(r3.text);
+      consensusStatus = "ARBITRATED";
+      consensusApproved = false;
+      steps.push({
+        stage: "decision",
+        provider: first.provider,
+        model: first.slot.model,
+        effort: first.slot.effort,
+        role: "\u534F\u4F5C\u5355\u8FB9\u4EF2\u88C1 #1",
+        round: 3,
+        durationMs: r3.durationMs,
+        summary: consensusCard.stance || "\u5DF2\u751F\u6210\u5355\u8FB9\u4EF2\u88C1\u65B9\u6848\uFF08\u975E\u53CC\u6A21\u578B\u5171\u8BC6\uFF09"
+      });
+      if (hasExecutors && isWritablePermission(ceilingConfig.permissions)) {
+        return {
+          runId,
+          timestamp: Date.now(),
+          topology,
+          orchestratorEnabled: true,
+          decisionMode: "collaborate",
+          executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
+          approved: false,
+          consensusStatus: "ARBITRATED",
+          deliverables: [
+            {
+              id: "collab_arbitrated_halted",
+              title: `\u534F\u4F5C\u672A\u8FBE\u6210\u53CC\u6A21\u578B\u5171\u8BC6 \xB7 \u4EF2\u88C1\u65B9\u6848\u5DF2\u963B\u65AD\u53EF\u5199\u6267\u884C\uFF08${firstLabel} \u4EF2\u88C1\uFF09`,
+              providerLabel: providerName(first.provider),
+              model: first.slot.model,
+              effort: first.slot.effort,
+              content: `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`ARBITRATED\`\uFF08\u975E\u53CC\u6A21\u578B\u5171\u8BC6\uFF09\u3002\u5F53\u524D\u5904\u4E8E\u53EF\u5199\u6743\u9650\u6A21\u5F0F\uFF0C\u5DF2\u963B\u6B62\u975E\u5171\u8BC6\u4EF2\u88C1\u65B9\u6848\u81EA\u52A8\u4FEE\u6539\u5DE5\u4F5C\u533A\u6587\u4EF6\u3002
+
+---
+
+${consensusCard.finalAnswer || formatPlanText(consensusCard)}`
+            }
+          ],
+          steps,
+          totalDurationMs: Date.now() - startedAt
         };
       }
     }
@@ -18429,24 +18590,41 @@ ${geminiRes.text}`
         orchestratorEnabled: true,
         decisionMode: "collaborate",
         executionStrategy: "none",
-        approved: true,
+        approved: consensusApproved,
+        consensusStatus,
         deliverables: [
           {
-            id: "collab_consensus",
-            title: `\u53CC\u6A21\u578B\u5171\u8BC6\u6210\u679C\uFF08${firstLabel} \xD7 ${secondLabel}\uFF09`,
+            id: consensusStatus === "CONSENSUS" ? "collab_consensus" : "collab_arbitrated",
+            title: consensusStatus === "CONSENSUS" ? `\u53CC\u6A21\u578B\u5171\u8BC6\u6210\u679C\uFF08${firstLabel} \xD7 ${secondLabel}\uFF09` : `\u4EF2\u88C1\u65B9\u6848\uFF08\u975E\u53CC\u6A21\u578B\u5171\u8BC6 \xB7 ${firstLabel} \u4EF2\u88C1\uFF09`,
             providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
             model: `${first.slot.model} \xD7 ${second.slot.model}`,
             effort: `${first.slot.effort}/${second.slot.effort}`,
-            content: consensusCard.finalAnswer || formatPlanText(consensusCard)
+            content: consensusStatus === "CONSENSUS" ? consensusCard.finalAnswer || formatPlanText(consensusCard) : `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`${consensusStatus}\`\uFF08\u7531 ${firstLabel} \u5355\u8FB9\u4EF2\u88C1\uFF0C\u975E\u53CC\u6A21\u578B\u5171\u540C\u540C\u610F\uFF09\u3002
+
+---
+
+${consensusCard.finalAnswer || formatPlanText(consensusCard)}`
           }
         ],
         steps,
         totalDurationMs: Date.now() - startedAt
       };
     }
-    const deliverables = await runExecutorStage([
-      { sourceTitle: `${firstLabel} \xD7 ${secondLabel} \u5171\u8BC6`, card: consensusCard }
+    const rawDeliverables = await runExecutorStage([
+      {
+        sourceTitle: consensusStatus === "CONSENSUS" ? `${firstLabel} \xD7 ${secondLabel} \u5171\u8BC6` : `[Arbitrated] ${firstLabel}`,
+        card: consensusCard
+      }
     ]);
+    const deliverables = consensusStatus === "ARBITRATED" ? rawDeliverables.map((d) => ({
+      ...d,
+      title: `[Arbitrated \u2014 Not Dual Consensus] ${d.title}`,
+      content: `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`ARBITRATED\`\uFF08\u57FA\u4E8E ${firstLabel} \u5355\u8FB9\u4EF2\u88C1\u4E8E\u53EA\u8BFB\u6A21\u5F0F\u6267\u884C\uFF0C\u975E\u53CC\u6A21\u578B\u5171\u8BC6\uFF09\u3002
+
+---
+
+${d.content}`
+    })) : rawDeliverables;
     return {
       runId,
       timestamp: Date.now(),
@@ -18454,7 +18632,8 @@ ${geminiRes.text}`
       orchestratorEnabled: true,
       decisionMode: "collaborate",
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-      approved: true,
+      approved: consensusApproved,
+      consensusStatus,
       deliverables,
       steps,
       totalDurationMs: Date.now() - startedAt
@@ -18469,9 +18648,8 @@ ${geminiRes.text}`
   let approved = false;
   let reviewerComment = "";
   const preExecMaxRounds = hasExecutors ? Math.max(1, config2.maxRounds - 1) : config2.maxRounds;
-  if (!hasExecutors || config2.maxRounds >= 2) {
-    for (let round = 1; round <= preExecMaxRounds; round++) {
-      const workerPrompt = round === 1 ? hasExecutors ? `${compactTask}
+  for (let round = 1; round <= preExecMaxRounds; round++) {
+    const workerPrompt = round === 1 ? hasExecutors ? `${compactTask}
 
 \u8BF7\u4F5C\u4E3A\u65B9\u6848\u4EA7\u51FA\u8005\u63D0\u51FA\u7D27\u51D1\u7684\u6267\u884C\u65B9\u6848\uFF08\u2264240\u5B57\uFF09\uFF0C\u5C06\u63A5\u53D7 ${reviewerLabel} \u4E25\u683C\u5BA1\u67E5\u3002\u8F93\u51FA JSON\uFF1A
 {"stance":"\u6838\u5FC3\u65B9\u6848","plan":["\u6B65\u9AA41","\u6B65\u9AA42"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]}` : `${compactTask}
@@ -18485,70 +18663,6 @@ ${currentDraft}
 - ${lastFixes.join("\n- ")}
 
 \u8BF7\u7CBE\u51C6\u9488\u5BF9\u4E0A\u8FF0\u95EE\u9898\u4FEE\u6539\u5E76\u7ED9\u51FA\u5B8C\u6574\u66F4\u65B0\u7248\u3002`;
-      const workerRes = await runner.run(
-        {
-          provider: worker.provider,
-          model: worker.slot.model,
-          effort: worker.slot.effort,
-          prompt: workerPrompt
-        },
-        readOnlyConfig,
-        ceilingConfig
-      );
-      currentDraft = workerRes.text;
-      steps.push({
-        stage: "decision",
-        provider: worker.provider,
-        model: worker.slot.model,
-        effort: worker.slot.effort,
-        role: "\u88AB\u76D1\u7763\u4EA7\u51FA\u8005 #2",
-        round,
-        durationMs: workerRes.durationMs,
-        summary: currentDraft.slice(0, 100)
-      });
-      const auditPrompt = `${compactTask}
-
-\u8BF7\u4F5C\u4E3A\u4E25\u683C\u5BA1\u67E5\u8005\uFF08#1\uFF09\u5BA1\u6838\u4E0B\u9762\u6765\u81EA ${workerLabel} \u7684\u4EA7\u51FA\uFF1A
----
-${currentDraft}
----
-\u8BF7\u4E25\u683C\u68C0\u67E5\u4E8B\u5B9E\u3001\u903B\u8F91\u6F0F\u6D1E\u3001\u8FB9\u754C\u6761\u4EF6\u548C\u5B8C\u6574\u6027\uFF0C\u53EA\u8F93\u51FA JSON\uFF1A
-{"verdict":"PASS \u6216 REVISE","issues":["\u53D1\u73B0\u7684\u95EE\u9898\uFF08\u82E5PASS\u53EF\u4E3A\u7A7A\uFF09"],"fixes":["\u9700\u8981\u4FEE\u6539\u7684\u5177\u4F53\u8981\u6C42\uFF08\u7B80\u660E\u8981\u70B9\uFF09"],"finalSummary":"\u82E5PASS\u53EF\u9644\u5E26\u4E00\u53E5\u7B80\u77ED\u786E\u8BA4\u6216\u8865\u5145"}`;
-      const auditRes = await runner.run(
-        {
-          provider: reviewer.provider,
-          model: reviewer.slot.model,
-          effort: reviewer.slot.effort,
-          prompt: auditPrompt
-        },
-        readOnlyConfig,
-        ceilingConfig
-      );
-      const verdict = parseReviewVerdict(auditRes.text);
-      steps.push({
-        stage: "supervise_gate",
-        provider: reviewer.provider,
-        model: reviewer.slot.model,
-        effort: reviewer.slot.effort,
-        role: "\u5BA1\u67E5\u8005 #1",
-        round,
-        durationMs: auditRes.durationMs,
-        summary: `${verdict.verdict}: ${verdict.issues.join("\uFF1B") || "\u901A\u8FC7"}`
-      });
-      if (verdict.verdict === "PASS") {
-        approved = true;
-        reviewerComment = verdict.finalSummary || `${reviewerLabel} \u5BA1\u67E5\u901A\u8FC7`;
-        break;
-      }
-      approved = false;
-      lastFixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
-      reviewerComment = `${verdict.verdict === "INVALID" ? "\u5BA1\u67E5\u8F93\u51FA\u65E0\u6548" : "\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
-    }
-  } else {
-    const workerPrompt = `${compactTask}
-
-\u8BF7\u63D0\u51FA\u7D27\u51D1\u6267\u884C\u65B9\u6848\uFF08\u2264220\u5B57\uFF09\uFF0C\u8F93\u51FA JSON\uFF1A
-{"stance":"\u6838\u5FC3\u65B9\u6848","plan":["\u6B65\u9AA41","\u6B65\u9AA42"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]}`;
     const workerRes = await runner.run(
       {
         provider: worker.provider,
@@ -18565,11 +18679,48 @@ ${currentDraft}
       provider: worker.provider,
       model: worker.slot.model,
       effort: worker.slot.effort,
-      role: "\u88AB\u76D1\u7763\u89C4\u5212\u8005 #2",
-      round: 1,
+      role: "\u88AB\u76D1\u7763\u4EA7\u51FA\u8005 #2",
+      round,
       durationMs: workerRes.durationMs,
       summary: currentDraft.slice(0, 100)
     });
+    const auditPrompt = `${compactTask}
+
+\u8BF7\u4F5C\u4E3A\u4E25\u683C\u5BA1\u67E5\u8005\uFF08#1\uFF09\u5BA1\u6838\u4E0B\u9762\u6765\u81EA ${workerLabel} \u7684\u4EA7\u51FA\uFF1A
+---
+${currentDraft}
+---
+\u8BF7\u4E25\u683C\u68C0\u67E5\u4E8B\u5B9E\u3001\u903B\u8F91\u6F0F\u6D1E\u3001\u8FB9\u754C\u6761\u4EF6\u548C\u5B8C\u6574\u6027\uFF0C\u53EA\u8F93\u51FA JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
+{"verdict":"PASS \u6216 REVISE","issues":["\u53D1\u73B0\u7684\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u9700\u8981\u4FEE\u6539\u7684\u5177\u4F53\u8981\u6C42\uFF08\u7B80\u660E\u8981\u70B9\uFF09"],"finalSummary":"\u82E5PASS\u53EF\u9644\u5E26\u4E00\u53E5\u7B80\u77ED\u786E\u8BA4\u6216\u8865\u5145"}`;
+    const auditRes = await runner.run(
+      {
+        provider: reviewer.provider,
+        model: reviewer.slot.model,
+        effort: reviewer.slot.effort,
+        prompt: auditPrompt
+      },
+      readOnlyConfig,
+      ceilingConfig
+    );
+    const verdict = parseReviewVerdict(auditRes.text);
+    steps.push({
+      stage: "supervise_gate",
+      provider: reviewer.provider,
+      model: reviewer.slot.model,
+      effort: reviewer.slot.effort,
+      role: "\u5BA1\u67E5\u8005 #1",
+      round,
+      durationMs: auditRes.durationMs,
+      summary: `${verdict.verdict}: ${verdict.issues.join("\uFF1B") || "\u901A\u8FC7"}`
+    });
+    if (verdict.verdict === "PASS") {
+      approved = true;
+      reviewerComment = verdict.finalSummary || `${reviewerLabel} \u5BA1\u67E5\u901A\u8FC7`;
+      break;
+    }
+    approved = false;
+    lastFixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
+    reviewerComment = `${verdict.verdict === "INVALID" ? "\u5BA1\u67E5\u8F93\u51FA\u65E0\u6548" : "\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
   }
   if (!hasExecutors) {
     const finalContent = approved ? currentDraft : `> \u26A0\uFE0F \u5DF2\u8FBE\u5230\u76D1\u7763\u6700\u5927\u8F6E\u6B21\uFF08${config2.maxRounds} \u8F6E\uFF09\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u5C1A\u672A\u7ED9\u51FA PASS\u3002
@@ -18601,7 +18752,7 @@ ${currentDraft}`;
       totalDurationMs: Date.now() - startedAt
     };
   }
-  if (config2.maxRounds >= 2 && !approved) {
+  if (!approved) {
     return {
       runId,
       timestamp: Date.now(),
@@ -19599,6 +19750,9 @@ function formatResultMarkdown(res) {
   if (res.decisionMode === "supervise") {
     const badge = res.approved ? "\u2705 \u5BA1\u67E5\u901A\u8FC7" : "\u26A0\uFE0F \u672A\u901A\u8FC7\uFF08\u5DF2\u8FBE\u8F6E\u6B21\u4E0A\u9650\uFF09";
     headerLines.push(`> \u76D1\u7763\u72B6\u6001\uFF1A${badge}${res.reviewerComment ? ` \u2014 ${res.reviewerComment}` : ""}`);
+  } else if (res.decisionMode === "collaborate" && res.consensusStatus) {
+    const badge = res.consensusStatus === "CONSENSUS" ? "\u2705 CONSENSUS" : `\u26A0\uFE0F ${res.consensusStatus}`;
+    headerLines.push(`> \u534F\u4F5C\u72B6\u6001\uFF1A${badge}`);
   }
   const body = res.deliverables.map((item, idx) => {
     const heading = res.deliverables.length > 1 ? `### \u65B9\u6848 ${idx + 1}\uFF1A${item.title}` : `### ${item.title}`;
@@ -19636,26 +19790,65 @@ function mergeConfig(base, override) {
     modelAliases: { ...base.modelAliases, ...override.modelAliases ?? {} }
   });
 }
-async function buildUiPanelState(store, forceQuotas = false) {
+async function resolveHostWorkspaceRoot(server) {
+  try {
+    const caps = server.getClientCapabilities();
+    if (!caps?.roots) {
+      return void 0;
+    }
+    const result = await Promise.race([
+      server.listRoots(),
+      new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+    ]);
+    const roots = result?.roots;
+    if (!Array.isArray(roots)) return void 0;
+    for (const root of roots) {
+      if (typeof root?.uri === "string" && root.uri.startsWith("file://")) {
+        try {
+          return (0, import_node_url.fileURLToPath)(root.uri);
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+  return void 0;
+}
+function resolveHistoryScope(config2, hostRoot) {
+  if (config2.permissions.workingDir && config2.permissions.workingDir.trim().length > 0) {
+    return config2.permissions.workingDir;
+  }
+  if (hostRoot && hostRoot.trim().length > 0) {
+    return hostRoot;
+  }
+  return void 0;
+}
+async function buildUiPanelState(store, forceQuotas = false, hostRoot) {
   const config2 = store.loadConfig();
   const env = checkEnvironment();
   const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
-  const historyCount = store.getHistoryCount(config2.permissions.workingDir);
+  const scope = resolveHistoryScope(config2, hostRoot);
+  const historyCount = store.getHistoryCount(scope);
   return {
     config: config2,
+    configSanitized: false,
     summary: summarizeConfig(config2, { includeWorkingDir: true }),
     quotas,
     env,
-    historyCount
+    historyCount,
+    hasLegacyHistory: store.hasLegacyHistory(),
+    workspaceScopeHash: resolveWorkspaceHash(scope)
   };
 }
 function buildModelSafePanelState(state) {
   return {
     config: sanitizeConfigForModel(state.config),
+    configSanitized: true,
     summary: summarizeConfig(state.config, { includeWorkingDir: false }),
     quotas: sanitizeQuotasForModel(state.quotas),
     env: sanitizeEnvForModel(state.env),
-    historyCount: state.historyCount
+    historyCount: state.historyCount,
+    workspaceScopeHash: state.workspaceScopeHash
   };
 }
 function createBiMoServer(store) {
@@ -19663,7 +19856,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "1.2.0"
+      version: "1.2.1"
     },
     {
       capabilities: {
@@ -19870,8 +20063,13 @@ function createBiMoServer(store) {
         },
         {
           name: "app_clear_history",
-          description: "Clear workspace-scoped BiMo run history from the UI panel.",
-          inputSchema: { type: "object", properties: {} },
+          description: "Clear workspace-scoped BiMo run history (and optional legacy history.jsonl) from the UI panel.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              includeLegacy: { type: "boolean" }
+            }
+          },
           _meta: {
             ui: { visibility: ["app"] },
             "openai/widgetAccessible": true
@@ -19884,7 +20082,8 @@ function createBiMoServer(store) {
     const { name, arguments: args = {} } = request.params;
     try {
       if (name === "open_panel") {
-        const uiState = await buildUiPanelState(store, false);
+        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const uiState = await buildUiPanelState(store, false, hostRoot);
         const safeState = buildModelSafePanelState(uiState);
         return {
           content: [
@@ -19897,9 +20096,11 @@ function createBiMoServer(store) {
         };
       }
       if (name === "get_active_config") {
+        const hostRoot = await resolveHostWorkspaceRoot(server);
         const config2 = store.loadConfig();
         const env = sanitizeEnvForModel(checkEnvironment());
         const summary = summarizeConfig(config2, { includeWorkingDir: false });
+        const scope = resolveHistoryScope(config2, hostRoot);
         return {
           content: [
             {
@@ -19910,8 +20111,10 @@ CLI: codex=${env.codex.installed ? "ok" : "missing"}, agy=${env.agy.installed ? 
           ],
           structuredContent: {
             config: sanitizeConfigForModel(config2),
+            configSanitized: true,
             summary,
-            env
+            env,
+            workspaceScopeHash: resolveWorkspaceHash(scope)
           }
         };
       }
@@ -19982,6 +20185,8 @@ ${userPrompt}` : userPrompt;
           config: activeConfig,
           runner
         });
+        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const historyScope = resolveHistoryScope(activeConfig, hostRoot);
         if (activeConfig.saveHistory) {
           const record2 = {
             runId: result.runId,
@@ -19990,12 +20195,13 @@ ${userPrompt}` : userPrompt;
             topology: result.topology,
             decisionMode: result.decisionMode,
             approved: result.approved,
+            consensusStatus: result.consensusStatus,
             totalDurationMs: result.totalDurationMs,
             deliverables: result.deliverables
           };
-          store.appendRun(record2, activeConfig.permissions.workingDir);
+          store.appendRun(record2, historyScope);
         }
-        const uiState = await buildUiPanelState(store, false);
+        const uiState = await buildUiPanelState(store, false, hostRoot);
         const safeState = buildModelSafePanelState(uiState);
         return {
           content: [{ type: "text", text: formatResultMarkdown(result) }],
@@ -20006,22 +20212,28 @@ ${userPrompt}` : userPrompt;
         };
       }
       if (name === "app_get_state") {
-        const state = await buildUiPanelState(store, false);
+        const hostRoot = await resolveHostWorkspaceRoot(server);
+        const state = await buildUiPanelState(store, false, hostRoot);
         return {
           content: [{ type: "text", text: state.summary }],
           structuredContent: state
         };
       }
       if (name === "app_save_config") {
+        const hostRoot = await resolveHostWorkspaceRoot(server);
         const rawCfg = args.config && typeof args.config === "object" ? args.config : {};
         const saved = store.saveConfig(rawCfg);
+        const scope = resolveHistoryScope(saved, hostRoot);
         const summary = summarizeConfig(saved, { includeWorkingDir: true });
         return {
           content: [{ type: "text", text: summary }],
           structuredContent: {
             config: saved,
+            configSanitized: false,
             summary,
-            historyCount: store.getHistoryCount(saved.permissions.workingDir)
+            historyCount: store.getHistoryCount(scope),
+            hasLegacyHistory: store.hasLegacyHistory(),
+            workspaceScopeHash: resolveWorkspaceHash(scope)
           }
         };
       }
@@ -20040,27 +20252,44 @@ ${userPrompt}` : userPrompt;
         };
       }
       if (name === "app_get_history") {
+        const hostRoot = await resolveHostWorkspaceRoot(server);
         const cfg = store.loadConfig();
+        const scope = resolveHistoryScope(cfg, hostRoot);
         const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.min(50, Math.max(1, Math.round(args.limit))) : 8;
-        const recentRuns = store.loadRecentRuns(limit, cfg.permissions.workingDir);
+        const recentRuns = store.loadRecentRuns(limit, scope);
         return {
           content: [{ type: "text", text: `Loaded ${recentRuns.length} run(s).` }],
           structuredContent: {
             recentRuns,
-            historyCount: store.getHistoryCount(cfg.permissions.workingDir),
-            saveHistory: cfg.saveHistory
+            historyCount: store.getHistoryCount(scope),
+            hasLegacyHistory: store.hasLegacyHistory(),
+            saveHistory: cfg.saveHistory,
+            workspaceScopeHash: resolveWorkspaceHash(scope)
           }
         };
       }
       if (name === "app_clear_history") {
+        const hostRoot = await resolveHostWorkspaceRoot(server);
         const cfg = store.loadConfig();
-        const cleared = store.clearHistory(cfg.permissions.workingDir);
+        const scope = resolveHistoryScope(cfg, hostRoot);
+        const cleared = store.clearHistory(scope);
+        const includeLegacy = args.includeLegacy === true;
+        const legacyCleared = includeLegacy ? store.clearLegacyHistory() : false;
+        const remainingCount = store.getHistoryCount(scope);
         return {
-          content: [{ type: "text", text: cleared ? "History cleared." : "Failed to clear history." }],
+          content: [
+            {
+              type: "text",
+              text: cleared ? "History cleared." : "Failed to clear history."
+            }
+          ],
           structuredContent: {
             cleared,
-            recentRuns: [],
-            historyCount: store.getHistoryCount(cfg.permissions.workingDir)
+            legacyCleared,
+            hasLegacyHistory: store.hasLegacyHistory(),
+            recentRuns: cleared ? [] : store.loadRecentRuns(8, scope),
+            historyCount: remainingCount,
+            workspaceScopeHash: resolveWorkspaceHash(scope)
           }
         };
       }
