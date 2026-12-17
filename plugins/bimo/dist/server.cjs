@@ -17162,6 +17162,8 @@ function resolveEffectivePermissions(perms) {
   };
 }
 var MAX_CONTEXT_BRIEF_CHARS = 300;
+var MIN_REVIEW_ROUNDS = 1;
+var MAX_REVIEW_ROUNDS = 10;
 var DEFAULT_CONFIG = {
   active: true,
   orchestratorEnabled: false,
@@ -17299,7 +17301,7 @@ function normalizeConfig(input) {
   }
   const decisionMode = raw.decisionMode === "compare" || raw.decisionMode === "supervise" ? raw.decisionMode : "collaborate";
   const rawRounds = typeof raw.maxRounds === "number" && Number.isFinite(raw.maxRounds) ? Math.round(raw.maxRounds) : DEFAULT_CONFIG.maxRounds;
-  const maxRounds = Math.min(3, Math.max(1, rawRounds));
+  const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(MIN_REVIEW_ROUNDS, rawRounds));
   const executionStrategy = raw.executionStrategy === "compare" ? "compare" : "split";
   const permissions = normalizePermissions(raw.permissions);
   const saveHistory = raw.saveHistory === true;
@@ -17890,7 +17892,15 @@ async function runOrchestration(input) {
   const activeExecutors = getActiveExecutionSlots(config2);
   const hasExecutors = activeExecutors.length > 0;
   const topology = getTopologyTag(config2);
-  const runExecutorStage = async (approvedCards) => {
+  const runExecutorStage = async (approvedCards, revisionFeedback2) => {
+    const revisionSuffix = revisionFeedback2 ? `
+
+\u3010\u6765\u81EA\u5BA1\u67E5\u8005 ${revisionFeedback2.reviewerLabel} \u7684\u8FD4\u5DE5\u4FEE\u6539\u8981\u6C42\u3011\uFF1A
+- ${revisionFeedback2.fixes.join("\n- ")}
+
+\u4E0A\u4E00\u7248\u4EA4\u4ED8\u53C2\u8003\uFF1A
+${revisionFeedback2.previousOutput.slice(0, 1500)}` : "";
+    const execRoundNum = revisionFeedback2?.round ?? 1;
     if (activeExecutors.length === 0) {
       return approvedCards.map((item, idx) => ({
         id: `decision_${idx}`,
@@ -17909,7 +17919,7 @@ async function runOrchestration(input) {
         const prompt = `${compactTask}
 
 \u5DF2\u6279\u51C6\u7684\u51B3\u7B56\u89C4\u5212\uFF08\u6765\u81EA ${item.sourceTitle}\uFF09\uFF1A
-${planText}
+${planText}${revisionSuffix}
 
 \u8BF7\u6309\u4E0A\u8FF0\u89C4\u5212\u76F4\u63A5\u5B8C\u6210\u6700\u7EC8\u4EA4\u4ED8\u5185\u5BB9\uFF0C\u8BED\u8A00\u81EA\u7136\u4E25\u8C28\u3002`;
         const res = await runner.run(
@@ -17927,8 +17937,8 @@ ${planText}
           provider: exec.provider,
           model: exec.slot.model,
           effort: exec.slot.effort,
-          role: `\u6267\u884C\u8005 (${item.sourceTitle})`,
-          round: 1,
+          role: revisionFeedback2 ? `\u8FD4\u5DE5\u6267\u884C (${item.sourceTitle})` : `\u6267\u884C\u8005 (${item.sourceTitle})`,
+          round: execRoundNum,
           durationMs: res.durationMs,
           summary: res.text.slice(0, 120)
         });
@@ -17964,7 +17974,7 @@ ${planText}
         const prompt = `${compactTask}
 
 \u65E2\u5B9A\u51B3\u7B56\u65B9\u6848\uFF1A
-${planText}
+${planText}${revisionSuffix}
 
 \u8BF7\u72EC\u7ACB\u5B8C\u6210\u6700\u7EC8\u9AD8\u8D28\u91CF\u4EA4\u4ED8\u5185\u5BB9\u3002`;
         const [gptRes, geminiRes] = await Promise.all([
@@ -18029,7 +18039,9 @@ ${planText}
       return results;
     }
     const runSplitItem = async (item, idx) => {
-      const { gptTask, geminiTask } = splitSubtasks(item.card, task);
+      const splitBase = splitSubtasks(item.card, task);
+      const gptTask = `${splitBase.gptTask}${revisionSuffix}`;
+      const geminiTask = `${splitBase.geminiTask}${revisionSuffix}`;
       let gptRes;
       let geminiRes;
       if (writableWorkspace) {
@@ -18330,16 +18342,16 @@ ${geminiRes.text}`
         ceilingConfig
       )
     ]);
-    const cardA = parseDecisionCard(r1A.text);
-    const cardB = parseDecisionCard(r1B.text);
+    let cardA = parseDecisionCard(r1A.text);
+    let cardB = parseDecisionCard(r1B.text);
     steps.push(
       {
         stage: "decision",
         provider: first.provider,
         model: first.slot.model,
         effort: first.slot.effort,
-        role: "\u534F\u4F5C\u9996\u8F6E #1",
-        round: 1,
+        role: "\u534F\u4F5C\u521D\u7A3F #1",
+        round: 0,
         durationMs: r1A.durationMs,
         summary: cardA.stance || r1A.text.slice(0, 100)
       },
@@ -18348,13 +18360,108 @@ ${geminiRes.text}`
         provider: second.provider,
         model: second.slot.model,
         effort: second.slot.effort,
-        role: "\u534F\u4F5C\u9996\u8F6E #2",
-        round: 1,
+        role: "\u534F\u4F5C\u521D\u7A3F #2",
+        round: 0,
         durationMs: r1B.durationMs,
         summary: cardB.stance || r1B.text.slice(0, 100)
       }
     );
-    if (config2.maxRounds < 2) {
+    let consensusCard = cardA;
+    let consensusStatus = "DISAGREEMENT";
+    let consensusApproved = false;
+    let roundsUsed = 0;
+    let lastRoundInvalid = false;
+    const disagreementLog = [];
+    const makeReviewPrompt = (selfCard, peerName, peerCard, reviewRound) => `${compactTask}
+
+\u7B2C ${reviewRound}/${config2.maxRounds} \u6B21\u4E92\u5BA1\uFF1A
+\u4F60\u7684\u5F53\u524D\u5361\u7247\uFF1A${JSON.stringify({ stance: selfCard.stance, plan: selfCard.plan, risks: selfCard.risks })}
+\u540C\u4F34\uFF08${peerName}\uFF09\u7684\u5F53\u524D\u5361\u7247\uFF1A${JSON.stringify({ stance: peerCard.stance, plan: peerCard.plan, risks: peerCard.risks })}
+
+\u8BF7\u53EA\u9488\u5BF9\u5DEE\u5F02\u70B9\u505A\u5BA1\u67E5\u878D\u5408\uFF1A\u82E5\u4F60\u8BA4\u53EF\u8BE5\u878D\u5408\u65B9\u6848\u5373\u53EF\u5C06 agreed \u8BBE\u4E3A true\uFF0C\u5426\u5219\u8BBE\u4E3A false \u5E76\u5728 edits \u5199\u660E\u5206\u6B67\u70B9\u3002\u4E25\u683C\u8F93\u51FA JSON\uFF1A
+{"agreed":true,"edits":["\u5438\u7EB3/\u5206\u6B67\u8BF4\u660E"],"mergedPlan":["\u6B65\u9AA41","\u6B65\u9AA42"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u878D\u5408\u540E\u7684\u5B8C\u6574\u6700\u7EC8\u56DE\u7B54"'}}`;
+    for (let reviewRound = 1; reviewRound <= config2.maxRounds; reviewRound++) {
+      const [rA, rB] = await Promise.all([
+        runner.run(
+          {
+            provider: first.provider,
+            model: first.slot.model,
+            effort: first.slot.effort,
+            prompt: makeReviewPrompt(cardA, secondLabel, cardB, reviewRound)
+          },
+          readOnlyConfig,
+          ceilingConfig
+        ),
+        runner.run(
+          {
+            provider: second.provider,
+            model: second.slot.model,
+            effort: second.slot.effort,
+            prompt: makeReviewPrompt(cardB, firstLabel, cardA, reviewRound)
+          },
+          readOnlyConfig,
+          ceilingConfig
+        )
+      ]);
+      const parsedA = parseCollaborateRound2(rA.text);
+      const parsedB = parseCollaborateRound2(rB.text);
+      roundsUsed = reviewRound;
+      steps.push(
+        {
+          stage: "decision",
+          provider: first.provider,
+          model: first.slot.model,
+          effort: first.slot.effort,
+          role: "\u534F\u4F5C\u5BA1\u6838 #1",
+          round: reviewRound,
+          durationMs: rA.durationMs,
+          summary: `valid=${parsedA.valid}, agreed=${parsedA.agreed}`
+        },
+        {
+          stage: "decision",
+          provider: second.provider,
+          model: second.slot.model,
+          effort: second.slot.effort,
+          role: "\u534F\u4F5C\u5BA1\u6838 #2",
+          round: reviewRound,
+          durationMs: rB.durationMs,
+          summary: `valid=${parsedB.valid}, agreed=${parsedB.agreed}`
+        }
+      );
+      if (parsedA.valid && parsedB.valid && parsedA.agreed && parsedB.agreed) {
+        consensusStatus = "CONSENSUS";
+        consensusApproved = true;
+        consensusCard = {
+          stance: cardA.stance || cardB.stance,
+          plan: parsedA.mergedPlan.length > 0 ? parsedA.mergedPlan : parsedB.mergedPlan,
+          risks: [.../* @__PURE__ */ new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
+          gptSubtasks: parsedA.gptSubtasks.length > 0 ? parsedA.gptSubtasks : parsedB.gptSubtasks,
+          geminiSubtasks: parsedB.geminiSubtasks.length > 0 ? parsedB.geminiSubtasks : parsedA.geminiSubtasks,
+          finalAnswer: parsedA.finalAnswer || parsedB.finalAnswer
+        };
+        break;
+      }
+      lastRoundInvalid = !parsedA.valid || !parsedB.valid;
+      disagreementLog.push(
+        `\u7B2C ${reviewRound} \u6B21\u5BA1\u6838\uFF1A#1(${firstLabel}) agreed=${parsedA.agreed}${parsedA.edits.length ? ` [${parsedA.edits.join("\uFF1B")}]` : ""}\uFF1B#2(${secondLabel}) agreed=${parsedB.agreed}${parsedB.edits.length ? ` [${parsedB.edits.join("\uFF1B")}]` : ""}`
+      );
+      cardA = {
+        ...cardA,
+        plan: parsedA.mergedPlan.length > 0 ? parsedA.mergedPlan : cardA.plan,
+        gptSubtasks: parsedA.gptSubtasks.length > 0 ? parsedA.gptSubtasks : cardA.gptSubtasks,
+        geminiSubtasks: parsedA.geminiSubtasks.length > 0 ? parsedA.geminiSubtasks : cardA.geminiSubtasks,
+        finalAnswer: parsedA.finalAnswer || cardA.finalAnswer
+      };
+      cardB = {
+        ...cardB,
+        plan: parsedB.mergedPlan.length > 0 ? parsedB.mergedPlan : cardB.plan,
+        gptSubtasks: parsedB.gptSubtasks.length > 0 ? parsedB.gptSubtasks : cardB.gptSubtasks,
+        geminiSubtasks: parsedB.geminiSubtasks.length > 0 ? parsedB.geminiSubtasks : cardB.geminiSubtasks,
+        finalAnswer: parsedB.finalAnswer || cardB.finalAnswer
+      };
+    }
+    if (!consensusApproved) {
+      consensusStatus = lastRoundInvalid ? "INVALID" : "DISAGREEMENT";
       return {
         runId,
         timestamp: Date.now(),
@@ -18363,19 +18470,24 @@ ${geminiRes.text}`
         decisionMode: "collaborate",
         executionStrategy: hasExecutors ? activeExecutors.length >= 2 ? config2.executionStrategy : "single" : "none",
         approved: false,
-        consensusStatus: "DISAGREEMENT",
+        consensusStatus,
+        roundsUsed,
+        maxRounds: config2.maxRounds,
         deliverables: [
           {
             id: "collab_no_consensus",
-            title: `\u672A\u8FBE\u6210\u53CC\u6A21\u578B\u5171\u8BC6\uFF08\u4EC5 1 \u8F6E \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09`,
+            title: `\u534F\u4F5C\u672A\u7EDF\u4E00\u610F\u89C1\uFF08\u5DF2\u5B8C\u6210 ${roundsUsed}/${config2.maxRounds} \u6B21\u5BA1\u6838 \xB7 \u9644\u5206\u6B67\u62A5\u544A\uFF09`,
             providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
             model: `${first.slot.model} \xD7 ${second.slot.model}`,
             effort: `${first.slot.effort}/${second.slot.effort}`,
             content: [
-              "> \u26A0\uFE0F `maxRounds = 1` \u4EC5\u5B8C\u6210\u4E86\u72EC\u7ACB\u9996\u8F6E\u63D0\u6848\uFF0C\u672A\u8FDB\u884C\u7B2C 2 \u8F6E\u4E92\u8BA4\u786E\u8BA4\uFF08`agreed: true`\uFF09\uFF0C\u5DF2\u963B\u65AD\u81EA\u52A8\u6267\u884C\u3002\u8BF7\u5C06\u8F6E\u6B21\u8BBE\u4E3A 2 \u6216 3 \u4EE5\u5141\u8BB8\u534F\u4F5C\u6536\u655B\u3002",
-              `### 1. ${firstLabel} \u63D0\u6848
+              `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`${consensusStatus}\`\uFF08\u5DF2\u5B8C\u6210 ${roundsUsed}/${config2.maxRounds} \u6B21\u4E92\u5BA1\uFF0C\u53CC\u65B9\u4ECD\u672A\u8FBE\u6210\u4E00\u81F4\uFF0C\u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09\u3002
+>
+> **\u5206\u6B67\u8BB0\u5F55**\uFF1A
+${disagreementLog.map((d) => `> - ${d}`).join("\n")}`,
+              `### 1. ${firstLabel} \u6700\u65B0\u65B9\u6848
 ${cardA.finalAnswer || formatPlanText(cardA)}`,
-              `### 2. ${secondLabel} \u63D0\u6848
+              `### 2. ${secondLabel} \u6700\u65B0\u65B9\u6848
 ${cardB.finalAnswer || formatPlanText(cardB)}`
             ].join("\n\n---\n\n")
           }
@@ -18383,204 +18495,6 @@ ${cardB.finalAnswer || formatPlanText(cardB)}`
         steps,
         totalDurationMs: Date.now() - startedAt
       };
-    }
-    let consensusCard = cardA;
-    let consensusStatus = "DISAGREEMENT";
-    let consensusApproved = false;
-    const makeR2Prompt = (selfCard, peerName, peerCard) => `${compactTask}
-
-\u4F60\u7684\u521D\u7248\u5361\u7247\uFF1A${JSON.stringify({ stance: selfCard.stance, plan: selfCard.plan, risks: selfCard.risks })}
-\u540C\u4F34\uFF08${peerName}\uFF09\u7684\u7B80\u77ED\u5361\u7247\uFF1A${JSON.stringify({ stance: peerCard.stance, plan: peerCard.plan, risks: peerCard.risks })}
-
-\u8BF7\u53EA\u9488\u5BF9\u5DEE\u5F02\u70B9\u505A\u6700\u7B80\u77ED\u7684\u878D\u5408\uFF0C\u8F93\u51FA\u53CC\u65B9\u53EF\u8BA4\u53EF\u7684\u5171\u8BC6 JSON\uFF08\u4E0D\u8981\u590D\u8FF0\u80CC\u666F\uFF09\uFF1A
-{"agreed":true,"edits":["\u5438\u7EB3/\u4FEE\u6B63\u70B9"],"mergedPlan":["\u6700\u7EC8\u6B65\u9AA41","\u6700\u7EC8\u6B65\u9AA42"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u878D\u5408\u540E\u7684\u5B8C\u6574\u6700\u7EC8\u56DE\u7B54"'}}`;
-    const [r2A, r2B] = await Promise.all([
-      runner.run(
-        {
-          provider: first.provider,
-          model: first.slot.model,
-          effort: first.slot.effort,
-          prompt: makeR2Prompt(cardA, secondLabel, cardB)
-        },
-        readOnlyConfig,
-        ceilingConfig
-      ),
-      runner.run(
-        {
-          provider: second.provider,
-          model: second.slot.model,
-          effort: second.slot.effort,
-          prompt: makeR2Prompt(cardB, firstLabel, cardA)
-        },
-        readOnlyConfig,
-        ceilingConfig
-      )
-    ]);
-    const parsedR2A = parseCollaborateRound2(r2A.text);
-    const parsedR2B = parseCollaborateRound2(r2B.text);
-    steps.push(
-      {
-        stage: "decision",
-        provider: first.provider,
-        model: first.slot.model,
-        effort: first.slot.effort,
-        role: "\u534F\u4F5C\u878D\u5408 #1",
-        round: 2,
-        durationMs: r2A.durationMs,
-        summary: `valid=${parsedR2A.valid}, agreed=${parsedR2A.agreed}`
-      },
-      {
-        stage: "decision",
-        provider: second.provider,
-        model: second.slot.model,
-        effort: second.slot.effort,
-        role: "\u534F\u4F5C\u878D\u5408 #2",
-        round: 2,
-        durationMs: r2B.durationMs,
-        summary: `valid=${parsedR2B.valid}, agreed=${parsedR2B.agreed}`
-      }
-    );
-    if (parsedR2A.valid && parsedR2B.valid && parsedR2A.agreed && parsedR2B.agreed) {
-      consensusStatus = "CONSENSUS";
-      consensusApproved = true;
-      consensusCard = {
-        stance: cardA.stance || cardB.stance,
-        plan: parsedR2A.mergedPlan.length > 0 ? parsedR2A.mergedPlan : parsedR2B.mergedPlan,
-        risks: [.../* @__PURE__ */ new Set([...cardA.risks, ...cardB.risks])].slice(0, 4),
-        gptSubtasks: parsedR2A.gptSubtasks.length > 0 ? parsedR2A.gptSubtasks : parsedR2B.gptSubtasks,
-        geminiSubtasks: parsedR2B.geminiSubtasks.length > 0 ? parsedR2B.geminiSubtasks : parsedR2A.geminiSubtasks,
-        finalAnswer: parsedR2A.finalAnswer || parsedR2B.finalAnswer
-      };
-    } else if (config2.maxRounds < 3) {
-      const round2Invalid = !parsedR2A.valid || !parsedR2B.valid;
-      const failStatus = round2Invalid ? "INVALID" : "DISAGREEMENT";
-      return {
-        runId,
-        timestamp: Date.now(),
-        topology,
-        orchestratorEnabled: true,
-        decisionMode: "collaborate",
-        executionStrategy: hasExecutors ? activeExecutors.length >= 2 ? config2.executionStrategy : "single" : "none",
-        approved: false,
-        consensusStatus: failStatus,
-        deliverables: [
-          {
-            id: "collab_no_consensus",
-            title: round2Invalid ? `\u534F\u4F5C\u7B2C 2 \u8F6E\u8FD4\u56DE\u65E0\u6548 JSON\uFF08\u672A\u8FBE\u6210\u5171\u8BC6 \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09` : `\u53CC\u6A21\u578B\u5B58\u5728\u5206\u6B67\uFF0C\u672A\u8FBE\u6210\u5171\u8BC6\uFF08${firstLabel} \xD7 ${secondLabel}\uFF09`,
-            providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
-            model: `${first.slot.model} \xD7 ${second.slot.model}`,
-            effort: `${first.slot.effort}/${second.slot.effort}`,
-            content: [
-              `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`${failStatus}\`\uFF08#1 agreed=${parsedR2A.agreed}, valid=${parsedR2A.valid}; #2 agreed=${parsedR2B.agreed}, valid=${parsedR2B.valid}\uFF09\u3002\u672A\u8FBE\u6210\u53CC\u6A21\u578B \`agreed: true\` \u5171\u8BC6\uFF0C\u5DF2\u963B\u6B62\u81EA\u52A8\u8FDB\u5165\u6267\u884C\u5C42\u3002`,
-              `### 1. ${firstLabel} \u7ACB\u573A\u4E0E\u610F\u89C1
-${parsedR2A.edits.join("\n") || formatPlanText(cardA)}`,
-              `### 2. ${secondLabel} \u7ACB\u573A\u4E0E\u610F\u89C1
-${parsedR2B.edits.join("\n") || formatPlanText(cardB)}`
-            ].join("\n\n---\n\n")
-          }
-        ],
-        steps,
-        totalDurationMs: Date.now() - startedAt
-      };
-    } else {
-      const tieBreakPrompt = `${compactTask}
-
-\u53CC\u65B9\u7B2C2\u8F6E\u878D\u5408\u4ECD\u5B58\u5728\u5206\u6B67\uFF1A
-- ${firstLabel}: ${JSON.stringify(parsedR2A)}
-- ${secondLabel}: ${JSON.stringify(parsedR2B)}
-
-\u8BF7\u505A\u7EC8\u5C40\u4EF2\u88C1\u5B9A\u7A3F\uFF0C\u8F93\u51FA\u4E25\u683C JSON\uFF1A
-{"stance":"\u4EF2\u88C1\u65B9\u6848","plan":["\u6B65\u9AA4"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u4EF2\u88C1\u540E\u7684\u5B8C\u6574\u4EA4\u4ED8"'}}`;
-      const r3 = await runner.run(
-        {
-          provider: first.provider,
-          model: first.slot.model,
-          effort: first.slot.effort,
-          prompt: tieBreakPrompt
-        },
-        readOnlyConfig,
-        ceilingConfig
-      );
-      const r3Obj = extractJsonObject(r3.text);
-      if (!r3Obj) {
-        steps.push({
-          stage: "decision",
-          provider: first.provider,
-          model: first.slot.model,
-          effort: first.slot.effort,
-          role: "\u534F\u4F5C\u4EF2\u88C1\u5931\u8D25 #1",
-          round: 3,
-          durationMs: r3.durationMs,
-          summary: "INVALID JSON"
-        });
-        return {
-          runId,
-          timestamp: Date.now(),
-          topology,
-          orchestratorEnabled: true,
-          decisionMode: "collaborate",
-          executionStrategy: hasExecutors ? activeExecutors.length >= 2 ? config2.executionStrategy : "single" : "none",
-          approved: false,
-          consensusStatus: "INVALID",
-          deliverables: [
-            {
-              id: "collab_invalid",
-              title: `\u534F\u4F5C\u7B2C 3 \u8F6E\u4EF2\u88C1\u8F93\u51FA\u65E0\u6548 JSON\uFF08\u5DF2\u7EC8\u6B62 \xB7 ${firstLabel}\uFF09`,
-              providerLabel: providerName(first.provider),
-              model: first.slot.model,
-              effort: first.slot.effort,
-              content: `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`INVALID\`\u3002\u7B2C 3 \u8F6E\u4EF2\u88C1\u8005 **${firstLabel}** \u672A\u8F93\u51FA\u6709\u6548 JSON\uFF0C\u5DF2\u4E2D\u6B62\u540E\u7EED\u6267\u884C\u3002
-
----
-
-${r3.text}`
-            }
-          ],
-          steps,
-          totalDurationMs: Date.now() - startedAt
-        };
-      }
-      consensusCard = parseDecisionCard(r3.text);
-      consensusStatus = "ARBITRATED";
-      consensusApproved = false;
-      steps.push({
-        stage: "decision",
-        provider: first.provider,
-        model: first.slot.model,
-        effort: first.slot.effort,
-        role: "\u534F\u4F5C\u5355\u8FB9\u4EF2\u88C1 #1",
-        round: 3,
-        durationMs: r3.durationMs,
-        summary: consensusCard.stance || "\u5DF2\u751F\u6210\u5355\u8FB9\u4EF2\u88C1\u65B9\u6848\uFF08\u975E\u53CC\u6A21\u578B\u5171\u8BC6\uFF09"
-      });
-      if (hasExecutors && isWritablePermission(ceilingConfig.permissions)) {
-        return {
-          runId,
-          timestamp: Date.now(),
-          topology,
-          orchestratorEnabled: true,
-          decisionMode: "collaborate",
-          executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-          approved: false,
-          consensusStatus: "ARBITRATED",
-          deliverables: [
-            {
-              id: "collab_arbitrated_halted",
-              title: `\u534F\u4F5C\u672A\u8FBE\u6210\u53CC\u6A21\u578B\u5171\u8BC6 \xB7 \u4EF2\u88C1\u65B9\u6848\u5DF2\u963B\u65AD\u53EF\u5199\u6267\u884C\uFF08${firstLabel} \u4EF2\u88C1\uFF09`,
-              providerLabel: providerName(first.provider),
-              model: first.slot.model,
-              effort: first.slot.effort,
-              content: `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`ARBITRATED\`\uFF08\u975E\u53CC\u6A21\u578B\u5171\u8BC6\uFF09\u3002\u5F53\u524D\u5904\u4E8E\u53EF\u5199\u6743\u9650\u6A21\u5F0F\uFF0C\u5DF2\u963B\u6B62\u975E\u5171\u8BC6\u4EF2\u88C1\u65B9\u6848\u81EA\u52A8\u4FEE\u6539\u5DE5\u4F5C\u533A\u6587\u4EF6\u3002
-
----
-
-${consensusCard.finalAnswer || formatPlanText(consensusCard)}`
-            }
-          ],
-          steps,
-          totalDurationMs: Date.now() - startedAt
-        };
-      }
     }
     if (!hasExecutors) {
       return {
@@ -18590,41 +18504,30 @@ ${consensusCard.finalAnswer || formatPlanText(consensusCard)}`
         orchestratorEnabled: true,
         decisionMode: "collaborate",
         executionStrategy: "none",
-        approved: consensusApproved,
-        consensusStatus,
+        approved: true,
+        consensusStatus: "CONSENSUS",
+        roundsUsed,
+        maxRounds: config2.maxRounds,
         deliverables: [
           {
-            id: consensusStatus === "CONSENSUS" ? "collab_consensus" : "collab_arbitrated",
-            title: consensusStatus === "CONSENSUS" ? `\u53CC\u6A21\u578B\u5171\u8BC6\u6210\u679C\uFF08${firstLabel} \xD7 ${secondLabel}\uFF09` : `\u4EF2\u88C1\u65B9\u6848\uFF08\u975E\u53CC\u6A21\u578B\u5171\u8BC6 \xB7 ${firstLabel} \u4EF2\u88C1\uFF09`,
+            id: "collab_consensus",
+            title: `\u53CC\u6A21\u578B\u5171\u8BC6\u6210\u679C\uFF08${roundsUsed}/${config2.maxRounds} \u6B21\u5BA1\u6838\u901A\u8FC7 \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09`,
             providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
             model: `${first.slot.model} \xD7 ${second.slot.model}`,
             effort: `${first.slot.effort}/${second.slot.effort}`,
-            content: consensusStatus === "CONSENSUS" ? consensusCard.finalAnswer || formatPlanText(consensusCard) : `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`${consensusStatus}\`\uFF08\u7531 ${firstLabel} \u5355\u8FB9\u4EF2\u88C1\uFF0C\u975E\u53CC\u6A21\u578B\u5171\u540C\u540C\u610F\uFF09\u3002
-
----
-
-${consensusCard.finalAnswer || formatPlanText(consensusCard)}`
+            content: consensusCard.finalAnswer || formatPlanText(consensusCard)
           }
         ],
         steps,
         totalDurationMs: Date.now() - startedAt
       };
     }
-    const rawDeliverables = await runExecutorStage([
+    const deliverables = await runExecutorStage([
       {
-        sourceTitle: consensusStatus === "CONSENSUS" ? `${firstLabel} \xD7 ${secondLabel} \u5171\u8BC6` : `[Arbitrated] ${firstLabel}`,
+        sourceTitle: `${firstLabel} \xD7 ${secondLabel} \u5171\u8BC6`,
         card: consensusCard
       }
     ]);
-    const deliverables = consensusStatus === "ARBITRATED" ? rawDeliverables.map((d) => ({
-      ...d,
-      title: `[Arbitrated \u2014 Not Dual Consensus] ${d.title}`,
-      content: `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`ARBITRATED\`\uFF08\u57FA\u4E8E ${firstLabel} \u5355\u8FB9\u4EF2\u88C1\u4E8E\u53EA\u8BFB\u6A21\u5F0F\u6267\u884C\uFF0C\u975E\u53CC\u6A21\u578B\u5171\u8BC6\uFF09\u3002
-
----
-
-${d.content}`
-    })) : rawDeliverables;
     return {
       runId,
       timestamp: Date.now(),
@@ -18632,8 +18535,10 @@ ${d.content}`
       orchestratorEnabled: true,
       decisionMode: "collaborate",
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-      approved: consensusApproved,
-      consensusStatus,
+      approved: true,
+      consensusStatus: "CONSENSUS",
+      roundsUsed,
+      maxRounds: config2.maxRounds,
       deliverables,
       steps,
       totalDurationMs: Date.now() - startedAt
@@ -18647,7 +18552,9 @@ ${d.content}`
   let lastFixes = [];
   let approved = false;
   let reviewerComment = "";
-  const preExecMaxRounds = hasExecutors ? Math.max(1, config2.maxRounds - 1) : config2.maxRounds;
+  let reviewsUsed = 0;
+  const issueLog = [];
+  const preExecMaxRounds = !hasExecutors ? config2.maxRounds : config2.maxRounds >= 2 ? config2.maxRounds - 1 : 1;
   for (let round = 1; round <= preExecMaxRounds; round++) {
     const workerPrompt = round === 1 ? hasExecutors ? `${compactTask}
 
@@ -18686,7 +18593,7 @@ ${currentDraft}
     });
     const auditPrompt = `${compactTask}
 
-\u8BF7\u4F5C\u4E3A\u4E25\u683C\u5BA1\u67E5\u8005\uFF08#1\uFF09\u5BA1\u6838\u4E0B\u9762\u6765\u81EA ${workerLabel} \u7684\u4EA7\u51FA\uFF1A
+\u8BF7\u4F5C\u4E3A\u4E25\u683C\u5BA1\u67E5\u8005\uFF08#1\uFF09\u8FDB\u884C\u7B2C ${reviewsUsed + 1}/${config2.maxRounds} \u6B21\u5BA1\u67E5\uFF0C\u5BA1\u6838\u4E0B\u9762\u6765\u81EA ${workerLabel} \u7684\u4EA7\u51FA\uFF1A
 ---
 ${currentDraft}
 ---
@@ -18702,6 +18609,7 @@ ${currentDraft}
       readOnlyConfig,
       ceilingConfig
     );
+    reviewsUsed++;
     const verdict = parseReviewVerdict(auditRes.text);
     steps.push({
       stage: "supervise_gate",
@@ -18709,22 +18617,25 @@ ${currentDraft}
       model: reviewer.slot.model,
       effort: reviewer.slot.effort,
       role: "\u5BA1\u67E5\u8005 #1",
-      round,
+      round: reviewsUsed,
       durationMs: auditRes.durationMs,
       summary: `${verdict.verdict}: ${verdict.issues.join("\uFF1B") || "\u901A\u8FC7"}`
     });
     if (verdict.verdict === "PASS") {
       approved = true;
-      reviewerComment = verdict.finalSummary || `${reviewerLabel} \u5BA1\u67E5\u901A\u8FC7`;
+      reviewerComment = verdict.finalSummary || `${reviewerLabel} \u7B2C ${reviewsUsed} \u6B21\u5BA1\u67E5\u901A\u8FC7`;
       break;
     }
     approved = false;
     lastFixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
+    const roundNote = `\u7B2C ${reviewsUsed} \u6B21\u5BA1\u67E5 (${verdict.verdict})\uFF1A${(verdict.issues.length > 0 ? verdict.issues : lastFixes).join("\uFF1B")}`;
+    issueLog.push(roundNote);
     reviewerComment = `${verdict.verdict === "INVALID" ? "\u5BA1\u67E5\u8F93\u51FA\u65E0\u6548" : "\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
   }
   if (!hasExecutors) {
-    const finalContent = approved ? currentDraft : `> \u26A0\uFE0F \u5DF2\u8FBE\u5230\u76D1\u7763\u6700\u5927\u8F6E\u6B21\uFF08${config2.maxRounds} \u8F6E\uFF09\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u5C1A\u672A\u7ED9\u51FA PASS\u3002
-> **\u4FDD\u7559\u610F\u89C1**\uFF1A${reviewerComment}
+    const finalContent = approved ? currentDraft : `> \u26A0\uFE0F \u5DF2\u5B8C\u6210 ${reviewsUsed}/${config2.maxRounds} \u6B21\u5BA1\u67E5\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u6EE1\u610F\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u6E05\u5355\uFF1A
+>
+${issueLog.map((item) => `> - ${item}`).join("\n")}
 
 ---
 
@@ -18737,11 +18648,13 @@ ${currentDraft}`;
       decisionMode: "supervise",
       executionStrategy: "none",
       approved,
+      roundsUsed: reviewsUsed,
+      maxRounds: config2.maxRounds,
       reviewerComment,
       deliverables: [
         {
           id: "supervise_result",
-          title: approved ? `\u76D1\u7763\u5BA1\u67E5\u901A\u8FC7\uFF08\u5BA1\u67E5\uFF1A${reviewerLabel} \uFF5C \u4EA7\u51FA\uFF1A${workerLabel}\uFF09` : `\u76D1\u7763\u672A\u901A\u8FC7\uFF08\u5DF2\u8FBE ${config2.maxRounds} \u8F6E\u4E0A\u9650\uFF09`,
+          title: approved ? `\u76D1\u7763\u5BA1\u67E5\u901A\u8FC7\uFF08${reviewsUsed}/${config2.maxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel} \uFF5C \u4EA7\u51FA\uFF1A${workerLabel}\uFF09` : `\u76D1\u7763\u672A\u6EE1\u610F\uFF08\u5DF2\u8FBE ${reviewsUsed}/${config2.maxRounds} \u6B21\u5BA1\u67E5\u4E0A\u9650 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
           providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
@@ -18761,15 +18674,19 @@ ${currentDraft}`;
       decisionMode: "supervise",
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
       approved: false,
+      roundsUsed: reviewsUsed,
+      maxRounds: config2.maxRounds,
       reviewerComment,
       deliverables: [
         {
           id: "supervise_precheck_rejected",
-          title: `\u76D1\u7763\u9884\u5BA1\u672A\u901A\u8FC7\uFF08\u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel}\uFF09`,
+          title: `\u76D1\u7763\u9884\u5BA1\u672A\u901A\u8FC7\uFF08\u5DF2\u8FBE ${reviewsUsed}/${config2.maxRounds} \u6B21 \xB7 \u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09`,
           providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
-          content: `> \u26A0\uFE0F \u6267\u884C\u524D\u65B9\u6848\u5BA1\u67E5\u672A\u901A\u8FC7\uFF08${reviewerComment}\uFF09\uFF0C\u5DF2\u6309\u76D1\u7763\u95E8\u7981\u963B\u65AD\uFF0C\u672A\u8C03\u7528\u6267\u884C\u5C42\u3002
+          content: `> \u26A0\uFE0F \u6267\u884C\u524D\u65B9\u6848\u5BA1\u67E5\u672A\u901A\u8FC7\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${config2.maxRounds} \u6B21\u5BA1\u67E5\uFF09\uFF0C\u5DF2\u963B\u65AD\u6267\u884C\u5C42\u3002
+>
+${issueLog.map((item) => `> - ${item}`).join("\n")}
 
 ---
 
@@ -18781,46 +18698,73 @@ ${currentDraft}`
     };
   }
   const planCard = parseDecisionCard(currentDraft);
-  const execDeliverables = await runExecutorStage([{ sourceTitle: workerLabel, card: planCard }]);
-  const combinedExecBody = execDeliverables.map((d) => execDeliverables.length > 1 ? `## ${d.title}
+  const postExecMaxRounds = Math.max(1, config2.maxRounds - reviewsUsed);
+  let execDeliverables = [];
+  let combinedExecBody = "";
+  let revisionFeedback;
+  approved = false;
+  for (let gateRound = 1; gateRound <= postExecMaxRounds; gateRound++) {
+    execDeliverables = await runExecutorStage(
+      [{ sourceTitle: workerLabel, card: planCard }],
+      revisionFeedback
+    );
+    combinedExecBody = execDeliverables.map((d) => execDeliverables.length > 1 ? `## ${d.title}
 
 ${d.content}` : d.content).join("\n\n---\n\n");
-  const finalGatePrompt = `${compactTask}
+    const finalGatePrompt = `${compactTask}
 
-\u4EE5\u4E0B\u662F\u6267\u884C\u5C42\u6839\u636E\u89C4\u5212\u751F\u6210\u7684\u6700\u7EC8\u4EA4\u4ED8\u4EF6\uFF0C\u8BF7\u4F5C\u4E3A\u5BA1\u67E5\u8005\uFF08#1\uFF09\u8FDB\u884C\u7EC8\u5BA1\u9A8C\u6536\uFF1A
+\u4EE5\u4E0B\u662F\u6267\u884C\u5C42\u6839\u636E\u89C4\u5212\u751F\u6210\u7684\u4EA4\u4ED8\u4EF6\uFF0C\u8BF7\u4F5C\u4E3A\u5BA1\u67E5\u8005\uFF08#1\uFF09\u8FDB\u884C\u7B2C ${reviewsUsed + 1}/${config2.maxRounds} \u6B21\u5BA1\u67E5\u9A8C\u6536\uFF1A
 ---
 ${combinedExecBody}
 ---
-\u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF1A
-{"verdict":"PASS \u6216 REVISE","issues":["\u9057\u7559\u95EE\u9898"],"fixes":["\u4FEE\u6539\u5EFA\u8BAE"],"finalSummary":"\u5BA1\u67E5\u7ED3\u8BBA"}`;
-  const gateRes = await runner.run(
-    {
+\u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
+{"verdict":"PASS \u6216 REVISE","issues":["\u9057\u7559\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u4FEE\u6539\u5EFA\u8BAE"],"finalSummary":"\u5BA1\u67E5\u7ED3\u8BBA"}`;
+    const gateRes = await runner.run(
+      {
+        provider: reviewer.provider,
+        model: reviewer.slot.model,
+        effort: reviewer.slot.effort,
+        prompt: finalGatePrompt
+      },
+      readOnlyConfig,
+      ceilingConfig
+    );
+    reviewsUsed++;
+    const gateVerdict = parseReviewVerdict(gateRes.text);
+    steps.push({
+      stage: "supervise_gate",
       provider: reviewer.provider,
       model: reviewer.slot.model,
       effort: reviewer.slot.effort,
-      prompt: finalGatePrompt
-    },
-    readOnlyConfig,
-    ceilingConfig
-  );
-  const gateVerdict = parseReviewVerdict(gateRes.text);
-  steps.push({
-    stage: "supervise_gate",
-    provider: reviewer.provider,
-    model: reviewer.slot.model,
-    effort: reviewer.slot.effort,
-    role: "\u6700\u7EC8\u4EA4\u4ED8\u5BA1\u67E5\u8005 #1",
-    round: config2.maxRounds,
-    durationMs: gateRes.durationMs,
-    summary: `${gateVerdict.verdict}: ${gateVerdict.issues.join("\uFF1B") || "\u7EC8\u5BA1\u901A\u8FC7"}`
-  });
-  approved = gateVerdict.verdict === "PASS";
-  reviewerComment = approved ? gateVerdict.finalSummary || `${reviewerLabel} \u7EC8\u5BA1\u901A\u8FC7` : `\u7EC8\u5BA1\u672A\u901A\u8FC7\uFF1A${(gateVerdict.issues.length > 0 ? gateVerdict.issues : gateVerdict.fixes).join("\uFF1B")}`;
+      role: "\u6700\u7EC8\u4EA4\u4ED8\u5BA1\u67E5\u8005 #1",
+      round: reviewsUsed,
+      durationMs: gateRes.durationMs,
+      summary: `${gateVerdict.verdict}: ${gateVerdict.issues.join("\uFF1B") || "\u7EC8\u5BA1\u901A\u8FC7"}`
+    });
+    if (gateVerdict.verdict === "PASS") {
+      approved = true;
+      reviewerComment = gateVerdict.finalSummary || `${reviewerLabel} \u7B2C ${reviewsUsed} \u6B21\u7EC8\u5BA1\u901A\u8FC7`;
+      break;
+    }
+    approved = false;
+    lastFixes = gateVerdict.fixes.length > 0 ? gateVerdict.fixes : gateVerdict.issues;
+    const gateNote = `\u7B2C ${reviewsUsed} \u6B21\u7EC8\u5BA1 (${gateVerdict.verdict})\uFF1A${(gateVerdict.issues.length > 0 ? gateVerdict.issues : lastFixes).join("\uFF1B")}`;
+    issueLog.push(gateNote);
+    reviewerComment = `${gateVerdict.verdict === "INVALID" ? "\u7EC8\u5BA1\u8F93\u51FA\u65E0\u6548" : "\u7EC8\u5BA1\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
+    revisionFeedback = {
+      reviewerLabel,
+      previousOutput: combinedExecBody,
+      fixes: lastFixes,
+      round: gateRound + 1
+    };
+  }
   if (!approved) {
     const flagged = execDeliverables.map((d) => ({
       ...d,
-      title: `${d.title}\uFF08\u26A0\uFE0F \u7EC8\u5BA1\u5F85\u4FEE\u6B63\uFF09`,
-      content: `> \u26A0\uFE0F \u5BA1\u67E5\u8005 **${reviewerLabel}** \u7EC8\u5BA1\u7ED9\u51FA REVISE\uFF1A${reviewerComment}
+      title: `${d.title}\uFF08\u26A0\uFE0F \u5DF2\u8FBE ${reviewsUsed}/${config2.maxRounds} \u6B21\u5BA1\u67E5\u4ECD\u672A\u6EE1\u610F\uFF09`,
+      content: `> \u26A0\uFE0F \u5DF2\u8FBE\u5230\u5BA1\u67E5\u6B21\u6570\u4E0A\u9650\uFF08${reviewsUsed}/${config2.maxRounds} \u6B21\uFF09\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u7ED9\u51FA PASS\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u62A5\u544A\uFF1A
+>
+${issueLog.map((item) => `> - ${item}`).join("\n")}
 
 ---
 
@@ -18834,6 +18778,8 @@ ${d.content}`
       decisionMode: "supervise",
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
       approved: false,
+      roundsUsed: reviewsUsed,
+      maxRounds: config2.maxRounds,
       reviewerComment,
       deliverables: flagged,
       steps,
@@ -18842,10 +18788,10 @@ ${d.content}`
   }
   const gatedDeliverable = execDeliverables.length === 1 ? {
     ...execDeliverables[0],
-    title: `${execDeliverables[0].title}\uFF08\u5DF2\u901A\u8FC7 ${reviewerLabel} \u7EC8\u5BA1\uFF09`
+    title: `${execDeliverables[0].title}\uFF08\u7B2C ${reviewsUsed}/${config2.maxRounds} \u6B21\u901A\u8FC7 ${reviewerLabel} \u7EC8\u5BA1\uFF09`
   } : {
     id: "supervise_gated_exec",
-    title: `\u7EC8\u5BA1\u901A\u8FC7\u4EA4\u4ED8\uFF08\u5BA1\u67E5\uFF1A${reviewerLabel}\uFF09`,
+    title: `\u7EC8\u5BA1\u901A\u8FC7\u4EA4\u4ED8\uFF08${reviewsUsed}/${config2.maxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel}\uFF09`,
     providerLabel: execDeliverables.map((d) => d.providerLabel).join(" + "),
     model: execDeliverables.map((d) => d.model).join(" + "),
     effort: execDeliverables.map((d) => d.effort).join("/"),
@@ -18859,6 +18805,8 @@ ${d.content}`
     decisionMode: "supervise",
     executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
     approved: true,
+    roundsUsed: reviewsUsed,
+    maxRounds: config2.maxRounds,
     reviewerComment,
     deliverables: [gatedDeliverable],
     steps,
@@ -19747,12 +19695,13 @@ function formatResultMarkdown(res) {
   const headerLines = [
     `**BiMo \u8C03\u5EA6\u7ED3\u679C**\uFF08\`${res.topology}\` \xB7 \u8017\u65F6 ${(res.totalDurationMs / 1e3).toFixed(1)}s\uFF09`
   ];
+  const roundInfo = typeof res.roundsUsed === "number" && typeof res.maxRounds === "number" ? `\uFF08\u5BA1\u6838\u8F6E\u6B21 ${res.roundsUsed}/${res.maxRounds}\uFF09` : "";
   if (res.decisionMode === "supervise") {
     const badge = res.approved ? "\u2705 \u5BA1\u67E5\u901A\u8FC7" : "\u26A0\uFE0F \u672A\u901A\u8FC7\uFF08\u5DF2\u8FBE\u8F6E\u6B21\u4E0A\u9650\uFF09";
-    headerLines.push(`> \u76D1\u7763\u72B6\u6001\uFF1A${badge}${res.reviewerComment ? ` \u2014 ${res.reviewerComment}` : ""}`);
+    headerLines.push(`> \u76D1\u7763\u72B6\u6001\uFF1A${badge}${roundInfo}${res.reviewerComment ? ` \u2014 ${res.reviewerComment}` : ""}`);
   } else if (res.decisionMode === "collaborate" && res.consensusStatus) {
     const badge = res.consensusStatus === "CONSENSUS" ? "\u2705 CONSENSUS" : `\u26A0\uFE0F ${res.consensusStatus}`;
-    headerLines.push(`> \u534F\u4F5C\u72B6\u6001\uFF1A${badge}`);
+    headerLines.push(`> \u534F\u4F5C\u72B6\u6001\uFF1A${badge}${roundInfo}`);
   }
   const body = res.deliverables.map((item, idx) => {
     const heading = res.deliverables.length > 1 ? `### \u65B9\u6848 ${idx + 1}\uFF1A${item.title}` : `### ${item.title}`;
@@ -19856,7 +19805,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "1.2.1"
+      version: "1.2.2"
     },
     {
       capabilities: {
@@ -20196,6 +20145,8 @@ ${userPrompt}` : userPrompt;
             decisionMode: result.decisionMode,
             approved: result.approved,
             consensusStatus: result.consensusStatus,
+            roundsUsed: result.roundsUsed,
+            maxRounds: result.maxRounds,
             totalDurationMs: result.totalDurationMs,
             deliverables: result.deliverables
           };

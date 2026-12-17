@@ -167,7 +167,12 @@ async function testOrchestratorModes() {
   assert.equal(outNormal.deliverables.length, 1);
   assert.equal(outNormal.deliverables[0].content, 'normal:gpt-6.3-astra:ultra');
 
-  // 2. Collaborate (2 decisions -> 1 executor)
+  // 1.5 Review round bounds (1..10)
+  assert.equal(normalizeConfig({ maxRounds: 0 }).maxRounds, 1);
+  assert.equal(normalizeConfig({ maxRounds: 5 }).maxRounds, 5);
+  assert.equal(normalizeConfig({ maxRounds: 99 }).maxRounds, 10);
+
+  // 2. Collaborate (2 decisions -> 1 executor, agreed on review round 1)
   const collabCfg = normalizeConfig({
     orchestratorEnabled: true,
     decisionOrder: ['gpt', 'gemini'],
@@ -408,8 +413,9 @@ async function testSecurityAndPrivacyHardening() {
   assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true })).valid, true);
   assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true })).agreed, true);
 
-  // P0-4: Collaborate maxRounds=1 returns DISAGREEMENT & halts execution
-  const collab1Cfg = normalizeConfig({
+  // P0-4: Collaborate review-round semantics (1..10 rounds)
+  // 1-round agree -> CONSENSUS, approved=true, executor runs
+  const collab1AgreeCfg = normalizeConfig({
     orchestratorEnabled: true,
     decisionOrder: ['gpt', 'gemini'],
     decisionMode: 'collaborate',
@@ -419,89 +425,186 @@ async function testSecurityAndPrivacyHardening() {
       gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
     },
   });
-  let collab1ExecRan = false;
-  const rCollab1 = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') collab1ExecRan = true;
+  let collab1AgreeExecRan = false;
+  const rCollab1Agree = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') {
+      collab1AgreeExecRan = true;
+      return 'exec-r1-agreed';
+    }
+    if (req.prompt.includes('次互审')) {
+      return JSON.stringify({ agreed: true, edits: [], mergedPlan: ['p1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
     return JSON.stringify({ stance: `${req.provider}-r1`, plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
   });
-  const outCollab1 = await runOrchestration({ task: 'r1 test', config: collab1Cfg, runner: rCollab1 });
-  assert.equal(outCollab1.consensusStatus, 'DISAGREEMENT');
-  assert.equal(outCollab1.approved, false);
-  assert.equal(collab1ExecRan, false, 'Collaborate maxRounds=1 must not invoke executor');
+  const outCollab1Agree = await runOrchestration({ task: 'r1 agree test', config: collab1AgreeCfg, runner: rCollab1Agree });
+  assert.equal(outCollab1Agree.consensusStatus, 'CONSENSUS');
+  assert.equal(outCollab1Agree.approved, true);
+  assert.equal(outCollab1Agree.roundsUsed, 1);
+  assert.equal(outCollab1Agree.maxRounds, 1);
+  assert.equal(collab1AgreeExecRan, true);
 
-  // P0-4: Collaborate maxRounds=2 disagreement or invalid JSON halts execution
-  const collab2Cfg = normalizeConfig({
+  // 1-round disagree -> DISAGREEMENT & halts execution
+  let collab1DisagreeExecRan = false;
+  const rCollab1Disagree = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') collab1DisagreeExecRan = true;
+    if (req.prompt.includes('次互审')) {
+      return JSON.stringify({ agreed: false, edits: ['not ready'], mergedPlan: ['step1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
+    return JSON.stringify({ stance: `${req.provider}-r1`, plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+  });
+  const outCollab1Disagree = await runOrchestration({ task: 'r1 disagree test', config: collab1AgreeCfg, runner: rCollab1Disagree });
+  assert.equal(outCollab1Disagree.consensusStatus, 'DISAGREEMENT');
+  assert.equal(outCollab1Disagree.approved, false);
+  assert.equal(outCollab1Disagree.roundsUsed, 1);
+  assert.equal(collab1DisagreeExecRan, false, 'Collaborate disagreement must not invoke executor');
+
+  // 5-round early convergence on review round 3 -> roundsUsed=3, CONSENSUS, approved=true
+  const collab5Cfg = normalizeConfig({
     orchestratorEnabled: true,
     decisionOrder: ['gpt', 'gemini'],
     decisionMode: 'collaborate',
-    maxRounds: 2,
+    maxRounds: 5,
+    executionModels: {
+      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
+      gemini: { enabled: false, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
+  });
+  let collab5RoundCounter = 0;
+  const rCollab5Early = createMockRunner((req) => {
+    const m = req.prompt.match(/第 (\d+)\/5 次互审/);
+    if (m) {
+      const round = Number(m[1]);
+      collab5RoundCounter = Math.max(collab5RoundCounter, round);
+      const agreed = round >= 3;
+      return JSON.stringify({
+        agreed,
+        edits: agreed ? ['converged'] : [`diff-r${round}`],
+        mergedPlan: [`plan-r${round}`],
+        gptSubtasks: [],
+        geminiSubtasks: [],
+        finalAnswer: `consensus-at-round-${round}`,
+      });
+    }
+    return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: [], finalAnswer: 'draft' });
+  });
+  const outCollab5Early = await runOrchestration({ task: '5r early exit', config: collab5Cfg, runner: rCollab5Early });
+  assert.equal(outCollab5Early.consensusStatus, 'CONSENSUS');
+  assert.equal(outCollab5Early.approved, true);
+  assert.equal(outCollab5Early.roundsUsed, 3);
+  assert.equal(outCollab5Early.maxRounds, 5);
+  assert.equal(collab5RoundCounter, 3, 'Must stop early at review round 3 instead of running 5 rounds');
+
+  // 5-round exhausted disagreement -> roundsUsed=5, DISAGREEMENT, approved=false, reports divergence & halts writable exec
+  const collab5ExecCfg = normalizeConfig({
+    orchestratorEnabled: true,
+    decisionOrder: ['gpt', 'gemini'],
+    decisionMode: 'collaborate',
+    maxRounds: 5,
     executionModels: {
       gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
       gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
     },
   });
-  let collab2ExecRan = false;
-  const rCollabDisagree = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') collab2ExecRan = true;
-    if (req.prompt.includes('同伴')) {
+  let collab5ExecRan = false;
+  const rCollab5Exhaust = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') collab5ExecRan = true;
+    const m = req.prompt.match(/第 (\d+)\/5 次互审/);
+    if (m) {
       return JSON.stringify({
         agreed: req.provider === 'gpt',
-        edits: ['conflict'],
-        mergedPlan: ['p'],
+        edits: [`issue-${req.provider}-r${m[1]}`],
+        mergedPlan: [`p-${m[1]}`],
         gptSubtasks: [],
         geminiSubtasks: ['x'],
       });
     }
     return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
   });
-  const outCollabDisagree = await runOrchestration({ task: 'disagree test', config: collab2Cfg, runner: rCollabDisagree });
-  assert.equal(outCollabDisagree.consensusStatus, 'DISAGREEMENT');
-  assert.equal(outCollabDisagree.approved, false);
-  assert.equal(collab2ExecRan, false, 'Collaborate disagreement must not invoke executor');
+  const outCollab5Exhaust = await runOrchestration({ task: '5r exhaust', config: collab5ExecCfg, runner: rCollab5Exhaust });
+  assert.equal(outCollab5Exhaust.consensusStatus, 'DISAGREEMENT');
+  assert.equal(outCollab5Exhaust.approved, false);
+  assert.equal(outCollab5Exhaust.roundsUsed, 5);
+  assert.equal(collab5ExecRan, false, 'Unresolved 5-round disagreement must not invoke executor');
+  assert.ok(outCollab5Exhaust.deliverables[0].content.includes('分歧记录'));
 
+  // Collaborate invalid JSON in review -> INVALID, approved=false, executor NOT called
+  let collabInvalidExecRan = false;
   const rCollabInvalid = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') collab2ExecRan = true;
-    if (req.prompt.includes('同伴')) return 'not-json-round2';
+    if (req.model === 'Gemini 4 Hydrogen') collabInvalidExecRan = true;
+    if (req.prompt.includes('次互审')) return 'not-json-round';
     return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
   });
-  const outCollabInvalid = await runOrchestration({ task: 'invalid r2', config: collab2Cfg, runner: rCollabInvalid });
+  const outCollabInvalid = await runOrchestration({ task: 'invalid review', config: collab1AgreeCfg, runner: rCollabInvalid });
   assert.equal(outCollabInvalid.consensusStatus, 'INVALID');
   assert.equal(outCollabInvalid.approved, false);
-  assert.equal(collab2ExecRan, false, 'Collaborate invalid round 2 must not invoke executor');
+  assert.equal(collabInvalidExecRan, false);
 
-  // P0-4: Collaborate maxRounds=3 arbitrated sets approved=false and halts writable executor
-  const collab3WritableCfg = normalizeConfig({
+  // Supervise 5-round without executors: early PASS on round 3 & 5-round exhaustion with issue report
+  const sup5NoExecCfg = normalizeConfig({
     orchestratorEnabled: true,
     decisionOrder: ['gpt', 'gemini'],
-    decisionMode: 'collaborate',
-    maxRounds: 3,
+    decisionMode: 'supervise',
+    maxRounds: 5,
+    executionModels: {
+      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
+      gemini: { enabled: false, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
+  });
+  let sup5Count = 0;
+  const rSup5Early = createMockRunner((req) => {
+    if (req.provider === 'gemini') return 'worker-draft';
+    sup5Count++;
+    if (sup5Count < 3) {
+      return JSON.stringify({ verdict: 'REVISE', issues: [`gap-${sup5Count}`], fixes: [`fix-${sup5Count}`] });
+    }
+    return JSON.stringify({ verdict: 'PASS', issues: [], fixes: [], finalSummary: 'passed on 3rd review' });
+  });
+  const outSup5Early = await runOrchestration({ task: 'sup 5r early', config: sup5NoExecCfg, runner: rSup5Early });
+  assert.equal(outSup5Early.approved, true);
+  assert.equal(outSup5Early.roundsUsed, 3);
+  assert.equal(outSup5Early.maxRounds, 5);
+
+  const rSup5Exhaust = createMockRunner((req) => {
+    if (req.provider === 'gemini') return 'worker-final-attempt';
+    return JSON.stringify({ verdict: 'REVISE', issues: ['unresolved-risk'], fixes: ['fix-it'] });
+  });
+  const outSup5Exhaust = await runOrchestration({ task: 'sup 5r exhaust', config: sup5NoExecCfg, runner: rSup5Exhaust });
+  assert.equal(outSup5Exhaust.approved, false);
+  assert.equal(outSup5Exhaust.roundsUsed, 5);
+  assert.ok(outSup5Exhaust.deliverables[0].content.includes('unresolved-risk'));
+
+  // Supervise 5-round WITH Hydrogen executor: pre-exec REVISE->PASS (2 checks), Hydrogen runs, post-exec REVISE->rework->PASS (4 total checks)
+  const sup5WithExecCfg = normalizeConfig({
+    orchestratorEnabled: true,
+    decisionOrder: ['gpt', 'gemini'],
+    decisionMode: 'supervise',
+    maxRounds: 5,
     executionModels: {
       gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
       gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
     },
-    permissions: {
-      preset: 'workspace-write',
-      customOverride: false,
-      gptSandbox: 'workspace-write',
-      geminiMode: 'accept-edits-sandbox',
-      workingDir: 'C:\\Work\\Allowed',
-    },
   });
-  let collab3ExecRan = false;
-  const rCollab3 = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') collab3ExecRan = true;
-    if (req.prompt.includes('终局仲裁')) {
-      return JSON.stringify({ stance: 'arbitrated', plan: ['a1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+  let sup5ExecReviews = 0;
+  let hydrogenCalls = 0;
+  const rSup5Exec = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') {
+      hydrogenCalls++;
+      return `hydrogen-output-v${hydrogenCalls}`;
     }
-    if (req.prompt.includes('同伴')) {
-      return JSON.stringify({ agreed: false, edits: ['still disagree'], mergedPlan: ['a'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    if (req.provider === 'gemini') {
+      return JSON.stringify({ stance: 'plan', plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
     }
-    return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+    sup5ExecReviews++;
+    if (sup5ExecReviews === 1 || sup5ExecReviews === 3) {
+      return JSON.stringify({ verdict: 'REVISE', issues: [`issue-${sup5ExecReviews}`], fixes: [`fix-${sup5ExecReviews}`] });
+    }
+    return JSON.stringify({ verdict: 'PASS', issues: [], fixes: [], finalSummary: `pass-${sup5ExecReviews}` });
   });
-  const outCollab3 = await runOrchestration({ task: 'arbitrate test', config: collab3WritableCfg, runner: rCollab3 });
-  assert.equal(outCollab3.consensusStatus, 'ARBITRATED');
-  assert.equal(outCollab3.approved, false);
-  assert.equal(collab3ExecRan, false, 'Arbitrated non-consensus must halt writable executor');
+  const outSup5WithExec = await runOrchestration({ task: 'sup 5r rework', config: sup5WithExecCfg, runner: rSup5Exec });
+  assert.equal(outSup5WithExec.approved, true);
+  assert.equal(outSup5WithExec.roundsUsed, 4);
+  assert.equal(hydrogenCalls, 2, 'Hydrogen must run rework once after post-exec REVISE');
+  assert.equal(outSup5WithExec.deliverables[0].content, 'hydrogen-output-v2');
 
   // P0-4: Supervise maxRounds=1 with executor STILL enforces pre-exec review BEFORE executor runs
   const sup1Cfg = normalizeConfig({
@@ -642,6 +745,7 @@ async function testMcpServerEndToEnd() {
   assert.ok(html.includes('type="range"'), 'app.html must include draggable effort range slider');
   assert.ok(html.includes('Collaborate') && html.includes('Compare') && html.includes('Supervise'));
   assert.ok(html.includes('toggle-save-history') && html.includes('clear-history'), 'app.html missing history privacy controls');
+  assert.ok(html.includes('set-custom-rounds') && html.includes('max="10"'), 'app.html missing custom review rounds control (1-10)');
 
   const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-e2e-'));
   const child = spawn('node', [SERVER_CJS, `--data-dir=${tempDataDir}`], {

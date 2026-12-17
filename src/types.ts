@@ -184,6 +184,8 @@ export interface OrchestratorConfig {
 }
 
 export const MAX_CONTEXT_BRIEF_CHARS = 300;
+export const MIN_REVIEW_ROUNDS = 1;
+export const MAX_REVIEW_ROUNDS = 10;
 
 export const DEFAULT_CONFIG: OrchestratorConfig = {
   active: true,
@@ -295,6 +297,8 @@ export interface OrchestrationResult {
   executionStrategy: ExecutionStrategy | 'single' | 'none';
   approved: boolean | null;
   consensusStatus?: ConsensusStatus;
+  roundsUsed?: number;
+  maxRounds?: number;
   reviewerComment?: string;
   deliverables: DeliverableItem[];
   steps: ExecutionStepTrace[];
@@ -310,6 +314,8 @@ export interface RunRecord {
   decisionMode: DecisionMode | 'single';
   approved: boolean | null;
   consensusStatus?: ConsensusStatus;
+  roundsUsed?: number;
+  maxRounds?: number;
   totalDurationMs: number;
   deliverables: DeliverableItem[];
 }
@@ -464,7 +470,7 @@ export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): Orc
     typeof raw.maxRounds === 'number' && Number.isFinite(raw.maxRounds)
       ? Math.round(raw.maxRounds)
       : DEFAULT_CONFIG.maxRounds;
-  const maxRounds = Math.min(3, Math.max(1, rawRounds));
+  const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(MIN_REVIEW_ROUNDS, rawRounds));
 
   const executionStrategy: ExecutionStrategy =
     raw.executionStrategy === 'compare' ? 'compare' : 'split';

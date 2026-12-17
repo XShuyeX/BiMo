@@ -70,15 +70,19 @@ function formatResultMarkdown(res: OrchestrationResult): string {
   const headerLines = [
     `**BiMo 调度结果**（\`${res.topology}\` · 耗时 ${(res.totalDurationMs / 1000).toFixed(1)}s）`,
   ];
+  const roundInfo =
+    typeof res.roundsUsed === 'number' && typeof res.maxRounds === 'number'
+      ? `（审核轮次 ${res.roundsUsed}/${res.maxRounds}）`
+      : '';
   if (res.decisionMode === 'supervise') {
     const badge = res.approved ? '✅ 审查通过' : '⚠️ 未通过（已达轮次上限）';
-    headerLines.push(`> 监督状态：${badge}${res.reviewerComment ? ` — ${res.reviewerComment}` : ''}`);
+    headerLines.push(`> 监督状态：${badge}${roundInfo}${res.reviewerComment ? ` — ${res.reviewerComment}` : ''}`);
   } else if (res.decisionMode === 'collaborate' && res.consensusStatus) {
     const badge =
       res.consensusStatus === 'CONSENSUS'
         ? '✅ CONSENSUS'
         : `⚠️ ${res.consensusStatus}`;
-    headerLines.push(`> 协作状态：${badge}`);
+    headerLines.push(`> 协作状态：${badge}${roundInfo}`);
   }
 
   const body = res.deliverables
@@ -197,7 +201,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.2.1',
+      version: '1.2.2',
     },
     {
       capabilities: {
@@ -558,6 +562,8 @@ export function createBiMoServer(store: ConfigStore) {
             decisionMode: result.decisionMode,
             approved: result.approved,
             consensusStatus: result.consensusStatus,
+            roundsUsed: result.roundsUsed,
+            maxRounds: result.maxRounds,
             totalDurationMs: result.totalDurationMs,
             deliverables: result.deliverables,
           };

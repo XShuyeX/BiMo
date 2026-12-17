@@ -160,6 +160,8 @@ interface RunRecord {
   decisionMode: string;
   approved: boolean | null;
   consensusStatus?: string;
+  roundsUsed?: number;
+  maxRounds?: number;
   totalDurationMs: number;
   deliverables: DeliverableItem[];
 }
@@ -179,6 +181,8 @@ interface PanelState {
     topology: string;
     decisionMode: string;
     consensusStatus?: string;
+    roundsUsed?: number;
+    maxRounds?: number;
     approved: boolean | null;
     reviewerComment?: string;
     deliverables: DeliverableItem[];
@@ -245,7 +249,7 @@ function getSkybridge(): OpenAISkybridge | undefined {
 
 let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
 
-const app = new App({ name: 'bimo', version: '1.2.1' });
+const app = new App({ name: 'bimo', version: '1.2.2' });
 
 async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (bridgeMode === 'skybridge') {
@@ -649,13 +653,26 @@ function renderOrchestratorSurfaces(cfg: OrchestratorConfig): string {
             ${
               cfg.decisionMode !== 'compare'
                 ? `
-              <div class="seg-mono" title="Max rounds">
-                ${[1, 2, 3]
+              <div class="seg-mono" title="Review rounds (1-10)">
+                ${[1, 2, 3, 5]
                   .map(
                     (n) =>
                       `<button type="button" class="seg-mono-btn ${cfg.maxRounds === n ? 'is-active' : ''}" data-action="set-max-rounds" data-rounds="${n}">${n}r</button>`,
                   )
                   .join('')}
+                <label class="rounds-custom ${![1, 2, 3, 5].includes(cfg.maxRounds) ? 'is-active' : ''}" title="Custom review rounds (1-10)">
+                  <input
+                    type="number"
+                    class="rounds-input"
+                    min="1"
+                    max="10"
+                    step="1"
+                    value="${cfg.maxRounds}"
+                    data-action="set-custom-rounds"
+                    aria-label="Custom review rounds"
+                  />
+                  <span>r</span>
+                </label>
               </div>
             `
                 : ''
@@ -730,6 +747,7 @@ function renderRunnerAndHistory(): string {
         <div class="section-top">
           <span class="section-label">Recent Runs${savedCount > 0 ? ` (${savedCount})` : ''}</span>
           ${latest?.consensusStatus ? `<span class="micro-tag">${esc(latest.consensusStatus)}</span>` : ''}
+          ${typeof latest?.roundsUsed === 'number' && typeof latest?.maxRounds === 'number' ? `<span class="micro-tag">${latest.roundsUsed}/${latest.maxRounds}r</span>` : ''}
           ${latest?.approved === true ? '<span class="micro-tag">Approved</span>' : ''}
           ${latest?.approved === false ? '<span class="micro-tag">Not Passed</span>' : ''}
           <span style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;">
@@ -1105,6 +1123,14 @@ function bindEvents(): void {
       ev.preventDefault();
       state.config.permissions.workingDir = (target as HTMLInputElement).value.trim();
       await persistAndSync();
+      return;
+    }
+    if (target?.dataset.action === 'set-custom-rounds' && ev.key === 'Enter') {
+      ev.preventDefault();
+      const rawVal = Number((target as HTMLInputElement).value);
+      const clamped = Number.isFinite(rawVal) ? Math.min(10, Math.max(1, Math.round(rawVal))) : 2;
+      state.config.maxRounds = clamped;
+      await persistAndSync();
     }
   });
 
@@ -1112,6 +1138,14 @@ function bindEvents(): void {
     const el = ev.target as HTMLElement | null;
     if (!el) return;
     const action = el.dataset.action;
+
+    if (action === 'set-custom-rounds') {
+      const rawVal = Number((el as HTMLInputElement).value);
+      const clamped = Number.isFinite(rawVal) ? Math.min(10, Math.max(1, Math.round(rawVal))) : 2;
+      state.config.maxRounds = clamped;
+      await persistAndSync();
+      return;
+    }
 
     if (action === 'slide-effort') {
       await persistAndSync();

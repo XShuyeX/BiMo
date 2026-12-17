@@ -2,7 +2,7 @@
   <img src="plugins/bimo/assets/logo.svg" width="88" height="88" alt="BiMo Logo" />
 </p>
 
-<h1 align="center">BiMo (Windows Beta · v1.2.1)</h1>
+<h1 align="center">BiMo (Windows Beta · v1.2.2)</h1>
 
 <p align="center">
   <strong>Local-first SEP-1865 MCP App orchestrating ChatGPT Plus (Codex) &amp; Gemini Pro (Antigravity) on Windows using your existing CLI logins.</strong>
@@ -23,7 +23,7 @@
 | **Subscription-First Execution** | No separate API key required when using supported ChatGPT Plus (`codex login`) and Google AI Pro (`agy`) sessions. `bimo doctor` checks `codex login status` and warns if Codex uses an API key (never reads `~/.codex/auth.json` directly). |
 | **Normal Mode (Single Model)** | Switch between GPT (`GPT-6.3 Astra`, `GPT-6.2 Sol`, `GPT-6.1 Terra`, `GPT-6 Luna`) and Gemini (`Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 4 Hydrogen`) with full reasoning effort sliders. |
 | **Orchestrator Mode** | Pair **Decision** models (`Astra` / `Sol` + `Neon` / `Carbon`) with **Execution** models (`Astra` / `Sol` / `Terra` / `Luna` + `Neon` / `Carbon` / `Hydrogen`) in `2→1`, `1→2`, or `2→2` topologies. |
-| **Strict Decision Consensus (`Collaborate` / `Compare` / `Supervise`)** | **Collaborate** exchanges compact cards (never full chat history) and tags runs `CONSENSUS` / `DISAGREEMENT` / `ARBITRATED` / `INVALID` — only mutual `agreed: true` enters execution; `maxRounds = 1`, disagreements, invalid JSON, and writable arbitration (`ARBITRATED`) never execute automatically. **Supervise** runs `#1 Reviewer` before executors even when `maxRounds = 1`, requiring strict JSON `verdict: "PASS"` with string-array `issues: []`. |
+| **Strict Decision Review Rounds (`Collaborate` / `Compare` / `Supervise`, `1–10r`)** | `maxRounds` (`1–10`, quick presets `1r / 2r / 3r / 5r` + custom input) defines explicit **review rounds**: **Collaborate** exchanges compact cards for up to `N` mutual review rounds, outputs immediately on mutual `agreed: true` (`CONSENSUS`), or outputs both proposals + a divergence report (`DISAGREEMENT` / `INVALID`) without executing if unresolved. **Supervise** grants `#1 Reviewer` up to `N` review checks across pre-exec planning and executor rework, outputting immediately on strict JSON `PASS` (`issues: []`) or outputting the deliverable + full issues report when exhausted. |
 | **2-Executor Strategies** | **Split** (runs sequentially when workspace is writable to prevent concurrent file write collisions; parallel in read-only mode) or **Compare** (forces read-only mode when competing executors share a workspace). |
 | **Server-Enforced Permissions** | Presets (`Read-only`, `Workspace`, `Auto`, `Full`) and `workingDir` act as a hard server-side ceiling. Model tool overrides cannot escalate permissions or enable `BiMo` when `Off`. |
 | **Near-Real-Time 5h & 7d Quotas** | Reads GPT Plus rolling 5h/weekly quotas via `codex app-server` and Gemini Pro 5h/weekly quotas via `agy usage --output-format json` (`agy >= 1.5.22`, 60-second local cache). |
@@ -85,16 +85,16 @@ cd BiMo
 node bin/bimo.mjs install
 ```
 
-Or run the pinned release PowerShell installer (`v1.2.1`), which downloads the release tag archive + `SHA256SUMS.txt` into a unique GUID temporary folder and **verifies SHA-256 checksums for `server.cjs` and `app.html` before installing**:
+Or run the pinned release PowerShell installer (`v1.2.2`), which downloads the release tag archive + `SHA256SUMS.txt` into a unique GUID temporary folder and **verifies SHA-256 checksums for `server.cjs` and `app.html` before installing**:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Version v1.2.1
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Version v1.2.2
 ```
 
 Or directly from the pinned release tag after inspecting `install-windows.ps1`:
 
 ```powershell
-$ErrorActionPreference='Stop'; $s=Join-Path $env:TEMP ("bimo-"+[guid]::NewGuid().ToString("N")+".ps1"); try { irm https://github.com/XShuyeX/BiMo/releases/download/v1.2.1/install-windows.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Version v1.2.1 } finally { Remove-Item $s -Force -ErrorAction SilentlyContinue }
+$ErrorActionPreference='Stop'; $s=Join-Path $env:TEMP ("bimo-"+[guid]::NewGuid().ToString("N")+".ps1"); try { irm https://github.com/XShuyeX/BiMo/releases/download/v1.2.2/install-windows.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Version v1.2.2 } finally { Remove-Item $s -Force -ErrorAction SilentlyContinue }
 ```
 
 ### 4. CLI Maintenance & Exit Codes

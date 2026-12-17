@@ -8,7 +8,7 @@
 param(
   [ValidateSet('install', 'update', 'rollback', 'uninstall', 'doctor')]
   [string]$Action = 'install',
-  [string]$Version = 'v1.2.1',
+  [string]$Version = 'v1.2.2',
   [string]$Branch = '',
   [switch]$RemoveLegacy,
   [switch]$SkipCodex,
@@ -33,7 +33,7 @@ function Resolve-TargetTag([string]$Requested) {
   if ($Requested -ne 'latest') {
     return $Requested
   }
-  $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'bimo-installer/1.2.1' }
+  $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'bimo-installer/1.2.2' }
   $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/XShuyeX/BiMo/releases' -Headers $headers -UseBasicParsing
   if (-not $rels -or $rels.Count -eq 0) {
     throw 'No GitHub releases found.'
