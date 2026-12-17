@@ -90,29 +90,7 @@ try {
     $repoDir = $sub.FullName
   } else {
     $resolvedTag = Resolve-TargetTag $Version
-    if ($resolvedTag -notmatch '^v\d+\.\d+\.\d+
-    Verify-ReleaseChecksums -RepoDir $repoDir -Tag $resolvedTag -TempDir $tmp
-  }
-
-  Push-Location $repoDir
-  try {
-    $cliArgs = @('bin/bimo.mjs', $Action, '--offline')
-    if ($resolvedTag) { $cliArgs += @('--version', $resolvedTag) }
-    if ($RemoveLegacy) { $cliArgs += '--remove-legacy' }
-    if ($SkipCodex) { $cliArgs += '--skip-codex' }
-    if ($SkipAgy) { $cliArgs += '--skip-agy' }
-    & node @cliArgs
-    $code = $LASTEXITCODE
-    exit $code
-  } finally {
-    Pop-Location
-  }
-} finally {
-  if (Test-Path $tmp) {
-    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-  }
-}
-) { throw 'Invalid release tag.' }
+    if ($resolvedTag -notmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid release tag.' }
     $asset = "bimo-$resolvedTag.zip"
     $baseUrl = "https://github.com/XShuyeX/BiMo/releases/download/$resolvedTag"
     $zipPath = Join-Path $tmp $asset
@@ -120,29 +98,7 @@ try {
     Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sums -UseBasicParsing
     $hash = $null
     foreach ($line in Get-Content -LiteralPath $sums) {
-      if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)
-    Verify-ReleaseChecksums -RepoDir $repoDir -Tag $resolvedTag -TempDir $tmp
-  }
-
-  Push-Location $repoDir
-  try {
-    $cliArgs = @('bin/bimo.mjs', $Action, '--offline')
-    if ($resolvedTag) { $cliArgs += @('--version', $resolvedTag) }
-    if ($RemoveLegacy) { $cliArgs += '--remove-legacy' }
-    if ($SkipCodex) { $cliArgs += '--skip-codex' }
-    if ($SkipAgy) { $cliArgs += '--skip-agy' }
-    & node @cliArgs
-    $code = $LASTEXITCODE
-    exit $code
-  } finally {
-    Pop-Location
-  }
-} finally {
-  if (Test-Path $tmp) {
-    Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
-  }
-}
- -and $Matches[2].Trim() -eq $asset) {
+      if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$' -and $Matches[2].Trim() -eq $asset) {
         $hash = $Matches[1]
       }
     }

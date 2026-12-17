@@ -12,6 +12,9 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
 $out = (New-Item -ItemType Directory -Path $Output -Force).FullName
 $work = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('bimo-package-'+[guid]::NewGuid().ToString('N')))).FullName
 try {
+  $parseErrors = $null
+  [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'install-windows.ps1'),[ref]$null,[ref]$parseErrors)
+  if ($parseErrors.Count -gt 0) { throw $parseErrors[0].Message }
   $items = @('.agents/plugins/marketplace.json','LICENSE','README.md','SECURITY.md','package.json',
     'bin/bimo.mjs','scripts/install-plugin.mjs','scripts/install-windows.ps1',
     'plugins/bimo/.codex-plugin/plugin.json','plugins/bimo/.codex-plugin/mcp.json',
