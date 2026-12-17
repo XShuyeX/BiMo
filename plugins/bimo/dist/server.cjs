@@ -7856,6 +7856,7 @@ var import_node_crypto3 = require("node:crypto");
 var import_node_child_process2 = require("node:child_process");
 var import_node_path2 = __toESM(require("node:path"), 1);
 var prefix = "BIMO-DPAPI-1:";
+var DPAPI_TIMEOUT_MS = 3e4;
 function crypt(operation, data) {
   if (process.platform !== "win32") throw new Error("History encryption requires Windows.");
   const ps = import_node_path2.default.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -7870,9 +7871,11 @@ function crypt(operation, data) {
     input: data.toString("base64"),
     encoding: "utf8",
     windowsHide: true,
-    timeout: 8e3,
+    timeout: DPAPI_TIMEOUT_MS,
     maxBuffer: 32 * 1024 * 1024
   });
+  if (result.error?.code === "ETIMEDOUT")
+    throw new Error("Windows history protection timed out. Original history retained.");
   if (result.status !== 0 || result.error || !result.stdout.trim())
     throw new Error("Windows history protection failed. Original history retained.");
   return Buffer.from(result.stdout.trim(), "base64");
@@ -7913,7 +7916,7 @@ function sleepSync(ms) {
 function withFileLock(lockPath, fn) {
   const dir = import_node_path3.default.dirname(lockPath);
   import_node_fs2.default.mkdirSync(dir, { recursive: true });
-  const staleMs = 1e4;
+  const staleMs = 2 * DPAPI_TIMEOUT_MS + 3e4;
   let fd = null;
   for (let attempt = 0; attempt < 150; attempt++) {
     try {
@@ -8081,6 +8084,7 @@ var ConfigStore = class {
         this.writeRecords(targetPath, [...existing, record2].slice(-MAX_HISTORY_RECORDS));
       });
     } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Windows history protection")) throw err;
       throw new Error("History could not be protected or saved. No plaintext fallback.");
     }
   }

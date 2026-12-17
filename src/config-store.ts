@@ -1,4 +1,4 @@
-import { seal, unseal } from './privacy.js';
+import { DPAPI_TIMEOUT_MS, seal, unseal } from './privacy.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -39,7 +39,8 @@ function sleepSync(ms: number): void {
 function withFileLock<T>(lockPath: string, fn: () => T): T {
   const dir = path.dirname(lockPath);
   fs.mkdirSync(dir, { recursive: true });
-  const staleMs = 10_000;
+  // A read-modify-write may unseal and seal while holding the same lock.
+  const staleMs = 2 * DPAPI_TIMEOUT_MS + 30_000;
   let fd: number | null = null;
 
   for (let attempt = 0; attempt < 150; attempt++) {
@@ -233,6 +234,7 @@ export class ConfigStore {
         this.writeRecords(targetPath, [...existing,record].slice(-MAX_HISTORY_RECORDS));
       });
     } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Windows history protection')) throw err;
       throw new Error('History could not be protected or saved. No plaintext fallback.');
     }
   }
