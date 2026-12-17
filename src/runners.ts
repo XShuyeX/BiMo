@@ -7,13 +7,16 @@ import {
   EnvStatus,
   OrchestratorConfig,
   ProviderId,
+  enforcePermissionCeiling,
   resolveEffectivePermissions,
+  sanitizePathText,
 } from './types.js';
 
 export type RunnerErrorCode =
   | 'CODEX_NOT_INSTALLED'
   | 'AGY_NOT_INSTALLED'
   | 'EXECUTION_FAILED'
+  | 'PERMISSION_DENIED'
   | 'TIMEOUT'
   | 'UNAUTHENTICATED';
 
@@ -44,7 +47,11 @@ export interface RunModelResponse {
 }
 
 export interface ModelRunner {
-  run(req: RunModelRequest, config: OrchestratorConfig): Promise<RunModelResponse>;
+  run(
+    req: RunModelRequest,
+    config: OrchestratorConfig,
+    ceilingConfig?: OrchestratorConfig,
+  ): Promise<RunModelResponse>;
 }
 
 function quoteWinCmdArg(arg: string): string {
@@ -352,11 +359,29 @@ export function buildAgyExecArgs(
 }
 
 export class CliModelRunner implements ModelRunner {
-  public async run(req: RunModelRequest, config: OrchestratorConfig): Promise<RunModelResponse> {
-    if (req.provider === 'gpt') {
-      return this.runCodex(req, config);
+  public async run(
+    req: RunModelRequest,
+    config: OrchestratorConfig,
+    ceilingConfig?: OrchestratorConfig,
+  ): Promise<RunModelResponse> {
+    if (!config.active || (ceilingConfig && !ceilingConfig.active)) {
+      throw new RunnerError(
+        'PERMISSION_DENIED',
+        req.provider,
+        'BiMo is Off; CLI invocation denied.',
+      );
     }
-    return this.runAgy(req, config);
+    const clampedConfig: OrchestratorConfig = ceilingConfig
+      ? {
+          ...config,
+          permissions: enforcePermissionCeiling(config.permissions, ceilingConfig.permissions),
+        }
+      : config;
+
+    if (req.provider === 'gpt') {
+      return this.runCodex(req, clampedConfig);
+    }
+    return this.runAgy(req, clampedConfig);
   }
 
   private async runCodex(req: RunModelRequest, config: OrchestratorConfig): Promise<RunModelResponse> {
@@ -365,7 +390,7 @@ export class CliModelRunner implements ModelRunner {
       throw new RunnerError(
         'CODEX_NOT_INSTALLED',
         'gpt',
-        `未检测到 codex CLI。${CODEX_INSTALL_HINT}`,
+        `codex CLI not found. ${CODEX_INSTALL_HINT}`,
       );
     }
 
@@ -375,8 +400,10 @@ export class CliModelRunner implements ModelRunner {
       `bimo-codex-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`,
     );
 
-    const eff = resolveEffectivePermissions(config.permissions);
-    const args = buildCodexExecArgs(resolvedModel, req.effort, tmpOutFile, config);
+    const safePerms = enforcePermissionCeiling(config.permissions, config.permissions);
+    const safeConfig: OrchestratorConfig = { ...config, permissions: safePerms };
+    const eff = resolveEffectivePermissions(safePerms);
+    const args = buildCodexExecArgs(resolvedModel, req.effort, tmpOutFile, safeConfig);
 
     const started = Date.now();
     try {
@@ -396,13 +423,15 @@ export class CliModelRunner implements ModelRunner {
         outputText = stdout.trim();
       }
 
-      if (exitCode !== 0 && !outputText) {
-        const errDetail = stderr.trim() || stdout.trim() || `exit code ${exitCode}`;
+      if (exitCode !== 0 || !outputText) {
+        const errDetail = sanitizePathText(
+          stderr.trim() || stdout.trim() || `exit code ${exitCode}`,
+        );
         const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
         throw new RunnerError(
           isAuth ? 'UNAUTHENTICATED' : 'EXECUTION_FAILED',
           'gpt',
-          `Codex 调用失败 (${resolvedModel}): ${errDetail.slice(0, 400)}`,
+          `Codex failed (${resolvedModel}, exit ${exitCode}): ${errDetail.slice(0, 400)}`,
         );
       }
 
@@ -413,9 +442,9 @@ export class CliModelRunner implements ModelRunner {
       };
     } catch (err) {
       if (err instanceof RunnerError) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
       const code = /timed out/i.test(msg) ? 'TIMEOUT' : 'EXECUTION_FAILED';
-      throw new RunnerError(code, 'gpt', `Codex 执行异常 (${resolvedModel}): ${msg}`);
+      throw new RunnerError(code, 'gpt', `Codex execution error (${resolvedModel}): ${msg}`);
     } finally {
       try {
         if (fs.existsSync(tmpOutFile)) {
@@ -433,72 +462,104 @@ export class CliModelRunner implements ModelRunner {
       throw new RunnerError(
         'AGY_NOT_INSTALLED',
         'gemini',
-        `未检测到 agy CLI，无法独立调用 ${req.model}。${AGY_INSTALL_HINT}`,
+        `agy CLI not found; cannot invoke ${req.model}. ${AGY_INSTALL_HINT}`,
       );
     }
 
     const resolvedModel = resolveAgyModelSlug(req.model, req.effort, config);
-    const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(agyPath);
-    const useStdin = isWinCmd || req.prompt.length > 10_000;
-    const eff = resolveEffectivePermissions(config.permissions);
-    const promptArg = useStdin
-      ? 'Follow the prompt provided on stdin strictly and concisely.'
-      : req.prompt;
-    const args = buildAgyExecArgs(resolvedModel, req.effort, promptArg, config);
+    const safePerms = enforcePermissionCeiling(config.permissions, config.permissions);
+    const safeConfig: OrchestratorConfig = { ...config, permissions: safePerms };
+    const eff = resolveEffectivePermissions(safePerms);
+    // Always pass prompt via stdin so prompts never appear in process argv diagnostics.
+    const promptArg = 'Follow the prompt provided on stdin strictly and concisely.';
+    const args = buildAgyExecArgs(resolvedModel, req.effort, promptArg, safeConfig);
 
     const started = Date.now();
     try {
       const { resultPromise } = spawnBinary(agyPath, args, {
         cwd: eff.workingDir && fs.existsSync(eff.workingDir) ? eff.workingDir : undefined,
-        stdinText: useStdin ? req.prompt : '',
+        stdinText: req.prompt,
         timeoutMs: req.timeoutMs ?? 180_000,
       });
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;
 
-      const parsedText = extractAgyOutput(stdout);
-      if (exitCode !== 0 && !parsedText) {
-        const errDetail = stderr.trim() || stdout.trim() || `exit code ${exitCode}`;
+      const agyResult = parseAgyJsonResult(stdout);
+      if (exitCode !== 0 || agyResult.isError || !agyResult.text) {
+        const errDetail = sanitizePathText(
+          agyResult.errorDetail || stderr.trim() || stdout.trim() || `exit code ${exitCode}`,
+        );
         const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
         throw new RunnerError(
           isAuth ? 'UNAUTHENTICATED' : 'EXECUTION_FAILED',
           'gemini',
-          `Antigravity CLI 调用失败 (${resolvedModel}): ${errDetail.slice(0, 400)}`,
+          `Antigravity CLI failed (${resolvedModel}, exit ${exitCode}): ${errDetail.slice(0, 400)}`,
         );
       }
 
       return {
-        text: parsedText || stdout.trim(),
+        text: agyResult.text,
         durationMs,
         resolvedModel,
       };
     } catch (err) {
       if (err instanceof RunnerError) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
       const code = /timed out/i.test(msg) ? 'TIMEOUT' : 'EXECUTION_FAILED';
-      throw new RunnerError(code, 'gemini', `Antigravity CLI 执行异常 (${resolvedModel}): ${msg}`);
+      throw new RunnerError(code, 'gemini', `Antigravity CLI error (${resolvedModel}): ${msg}`);
     }
   }
 }
 
-export function extractAgyOutput(stdout: string): string {
+export interface AgyParsedResult {
+  text: string;
+  isError: boolean;
+  errorDetail?: string;
+}
+
+export function parseAgyJsonResult(stdout: string): AgyParsedResult {
   const trimmed = stdout.trim();
-  if (!trimmed) return '';
+  if (!trimmed) {
+    return { text: '', isError: false };
+  }
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const statusStr = typeof parsed.status === 'string' ? parsed.status.trim().toUpperCase() : '';
+    const rawError =
+      typeof parsed.error === 'string'
+        ? parsed.error.trim()
+        : parsed.error && typeof parsed.error === 'object'
+          ? JSON.stringify(parsed.error)
+          : '';
+    const hasErrorFlag =
+      parsed.is_error === true ||
+      Boolean(rawError) ||
+      (statusStr.length > 0 && !['SUCCESS', 'OK', 'COMPLETED'].includes(statusStr));
+
     const candidate =
       parsed.response ?? parsed.text ?? parsed.result ?? parsed.content ?? parsed.output ?? parsed.message;
+    let text = '';
     if (typeof candidate === 'string') {
-      return candidate.trim();
-    }
-    if (Array.isArray(candidate)) {
-      return candidate
+      text = candidate.trim();
+    } else if (Array.isArray(candidate)) {
+      text = candidate
         .map((part) => (typeof part === 'string' ? part : JSON.stringify(part)))
         .join('\n')
         .trim();
+    } else if (!hasErrorFlag) {
+      text = trimmed;
     }
-    return trimmed;
+
+    return {
+      text,
+      isError: hasErrorFlag,
+      errorDetail: hasErrorFlag ? rawError || text || `status=${statusStr}` : undefined,
+    };
   } catch {
-    return trimmed;
+    return { text: trimmed, isError: false };
   }
+}
+
+export function extractAgyOutput(stdout: string): string {
+  return parseAgyJsonResult(stdout).text;
 }

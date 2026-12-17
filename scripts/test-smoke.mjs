@@ -18,9 +18,11 @@ esbuild.buildSync({
   stdin: {
     contents: `
       export * from ${JSON.stringify(path.join(ROOT, 'src', 'types.ts'))};
+      export * from ${JSON.stringify(path.join(ROOT, 'src', 'config-store.ts'))};
       export * from ${JSON.stringify(path.join(ROOT, 'src', 'orchestrator.ts'))};
       export * from ${JSON.stringify(path.join(ROOT, 'src', 'quota.ts'))};
       export * from ${JSON.stringify(path.join(ROOT, 'src', 'runners.ts'))};
+      export * from ${JSON.stringify(path.join(ROOT, 'src', 'server.ts'))};
     `,
     resolveDir: ROOT,
     loader: 'ts',
@@ -33,6 +35,7 @@ esbuild.buildSync({
 
 const lib = await import(`file://${tmpTestBundle.replace(/\\/g, '/')}`);
 const {
+  DEFAULT_CONFIG,
   normalizeConfig,
   getTopologyTag,
   runOrchestration,
@@ -41,6 +44,16 @@ const {
   resolveAgyModelSlug,
   buildCodexExecArgs,
   buildAgyExecArgs,
+  parseReviewVerdict,
+  parseCollaborateRound2,
+  enforcePermissionCeiling,
+  resolveEffectivePermissions,
+  sanitizePathText,
+  parseAgyJsonResult,
+  CliModelRunner,
+  ConfigStore,
+  resolveWorkspaceHash,
+  mergeConfig,
 } = lib.default ?? lib;
 
 function createMockRunner(handler) {
@@ -264,6 +277,224 @@ async function testOrchestratorModes() {
   console.log('[PASS] Orchestrator topology, mode, and quota parser unit tests');
 }
 
+async function testSecurityAndPrivacyHardening() {
+  // P0-2: Permission ceiling never escalates beyond saved user settings
+  const roCeiling = normalizeConfig({
+    permissions: {
+      preset: 'read-only',
+      customOverride: false,
+      gptSandbox: 'read-only',
+      geminiMode: 'plan-sandbox',
+      workingDir: 'C:\\Work\\Allowed',
+    },
+  }).permissions;
+  const escalated = normalizeConfig({
+    permissions: {
+      preset: 'full-access',
+      customOverride: true,
+      gptSandbox: 'danger-full-access',
+      geminiMode: 'skip-permissions',
+      workingDir: 'C:\\Windows\\System32',
+    },
+  }).permissions;
+  const clamped = enforcePermissionCeiling(escalated, roCeiling);
+  const clampedEff = resolveEffectivePermissions(clamped);
+  assert.equal(clampedEff.gptSandbox, 'read-only');
+  assert.equal(clampedEff.geminiMode, 'plan-sandbox');
+  assert.equal(clampedEff.workingDir, 'C:\\Work\\Allowed');
+
+  // P0-2: Server mergeConfig locks permissions, workingDir, active, and saveHistory against model overrides
+  const savedBase = normalizeConfig({
+    active: true,
+    saveHistory: false,
+    permissions: {
+      preset: 'read-only',
+      customOverride: false,
+      gptSandbox: 'read-only',
+      geminiMode: 'plan-sandbox',
+      workingDir: 'C:\\Work\\SafeRoot',
+    },
+  });
+  const mergedOverride = mergeConfig(savedBase, {
+    active: false,
+    saveHistory: true,
+    decisionMode: 'compare',
+    permissions: {
+      preset: 'full-access',
+      customOverride: true,
+      gptSandbox: 'danger-full-access',
+      geminiMode: 'skip-permissions',
+      workingDir: 'C:\\Windows\\System32',
+    },
+  });
+  assert.equal(mergedOverride.active, true, 'override_config must not mutate active flag');
+  assert.equal(mergedOverride.saveHistory, false, 'override_config must not mutate saveHistory');
+  assert.equal(mergedOverride.decisionMode, 'compare');
+  assert.equal(mergedOverride.permissions.preset, 'read-only');
+  assert.equal(mergedOverride.permissions.gptSandbox, 'read-only');
+  assert.equal(mergedOverride.permissions.workingDir, 'C:\\Work\\SafeRoot');
+
+  // P0-3: Privacy defaults + workspace-isolated history + path redaction
+  assert.equal(DEFAULT_CONFIG.saveHistory, false);
+  const tmpStoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-store-'));
+  try {
+    const store = new ConfigStore(tmpStoreDir);
+    assert.notEqual(resolveWorkspaceHash('C:\\Work\\RepoA'), resolveWorkspaceHash('C:\\Work\\RepoB'));
+    store.appendRun(
+      {
+        runId: 'r1',
+        timestamp: Date.now(),
+        taskPreview: 'RepoA task',
+        topology: 'Single',
+        decisionMode: 'single',
+        approved: null,
+        totalDurationMs: 10,
+        deliverables: [],
+      },
+      'C:\\Work\\RepoA',
+    );
+    store.appendRun(
+      {
+        runId: 'r2',
+        timestamp: Date.now(),
+        taskPreview: 'RepoB task',
+        topology: 'Single',
+        decisionMode: 'single',
+        approved: null,
+        totalDurationMs: 10,
+        deliverables: [],
+      },
+      'C:\\Work\\RepoB',
+    );
+    assert.equal(store.loadRecentRuns(8, 'C:\\Work\\RepoA').length, 1);
+    assert.equal(store.loadRecentRuns(8, 'C:\\Work\\RepoB').length, 1);
+    store.clearHistory('C:\\Work\\RepoA');
+    assert.equal(store.loadRecentRuns(8, 'C:\\Work\\RepoA').length, 0);
+    assert.equal(store.loadRecentRuns(8, 'C:\\Work\\RepoB').length, 1);
+  } finally {
+    fs.rmSync(tmpStoreDir, { recursive: true, force: true });
+  }
+
+  const sanitized = sanitizePathText('Failed reading C:\\Users\\alice_test\\secret.txt and /Users/bob/app');
+  assert.ok(!sanitized.includes('alice_test'), 'Windows user directory was not redacted');
+  assert.ok(!sanitized.includes('bob'), 'POSIX user directory was not redacted');
+
+  // P0-4: Fail-closed supervise & collaborate parsers
+  assert.equal(parseReviewVerdict('').verdict, 'INVALID');
+  assert.equal(parseReviewVerdict('{}').verdict, 'INVALID');
+  assert.equal(parseReviewVerdict('ERROR').verdict, 'INVALID');
+  assert.equal(
+    parseReviewVerdict(JSON.stringify({ verdict: 'PASS', issues: ['missing validation'] })).verdict,
+    'REVISE',
+  );
+  assert.equal(
+    parseReviewVerdict(JSON.stringify({ verdict: 'PASS', issues: [] })).verdict,
+    'PASS',
+  );
+  assert.equal(parseCollaborateRound2('not json').agreed, false);
+  assert.equal(parseCollaborateRound2('{}').agreed, false);
+  assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true })).agreed, true);
+
+  // P0-4: Pre-execution supervision gate halts execution when reviewer returns ERROR/invalid
+  const haltCfg = normalizeConfig({
+    orchestratorEnabled: true,
+    decisionOrder: ['gpt', 'gemini'],
+    decisionMode: 'supervise',
+    maxRounds: 2,
+    executionModels: {
+      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
+      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
+  });
+  let executorRan = false;
+  const rHalt = createMockRunner((req) => {
+    if (req.model === 'Gemini 4 Hydrogen') {
+      executorRan = true;
+      return 'should-not-run';
+    }
+    if (req.provider === 'gemini') {
+      return JSON.stringify({ stance: 'plan', plan: ['s1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+    }
+    return 'ERROR';
+  });
+  const haltOut = await runOrchestration({ task: 'gated task', config: haltCfg, runner: rHalt });
+  assert.equal(haltOut.approved, false);
+  assert.equal(executorRan, false, 'Executor ran even though pre-exec review returned ERROR!');
+  assert.equal(haltOut.deliverables[0].id, 'supervise_precheck_rejected');
+
+  // P1-1 / P1-3 / P1-4: CliModelRunner blocks when Off & fails closed on AGY error JSON
+  const cliRunner = new CliModelRunner();
+  await assert.rejects(
+    () =>
+      cliRunner.run(
+        { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'low', prompt: 'hi' },
+        normalizeConfig({ active: false }),
+      ),
+    (err) => err && err.code === 'PERMISSION_DENIED',
+  );
+  const agyErrParsed = parseAgyJsonResult(JSON.stringify({ status: 'ERROR', error: 'rate limit' }));
+  assert.equal(agyErrParsed.isError, true);
+
+  // P1-5: Decision & compare stages forced read-only; writable split executes sequentially
+  const writableSplitCfg = normalizeConfig({
+    orchestratorEnabled: true,
+    decisionOrder: ['gpt', 'gemini'],
+    decisionMode: 'collaborate',
+    maxRounds: 2,
+    executionModels: {
+      gpt: { enabled: true, model: 'gpt-6.2-sol', effort: 'medium' },
+      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
+    executionStrategy: 'split',
+    permissions: {
+      preset: 'workspace-write',
+      customOverride: false,
+      gptSandbox: 'workspace-write',
+      geminiMode: 'accept-edits-sandbox',
+      workingDir: 'C:\\Work\\Project',
+    },
+  });
+  let inFlightExec = 0;
+  let maxConcurrentExec = 0;
+  const seqRunner = {
+    async run(req, config) {
+      const eff = resolveEffectivePermissions(config.permissions);
+      if (req.model === 'gpt-6.3-astra' || req.model === 'Gemini 4 Neon') {
+        assert.equal(eff.gptSandbox, 'read-only', 'Decision model must run read-only');
+        assert.equal(eff.geminiMode, 'plan-sandbox', 'Decision model must run read-only');
+      } else {
+        inFlightExec++;
+        maxConcurrentExec = Math.max(maxConcurrentExec, inFlightExec);
+        await new Promise((r) => setTimeout(r, 15));
+        inFlightExec--;
+        return { text: `ok-${req.provider}`, durationMs: 15, resolvedModel: req.model };
+      }
+      if (req.prompt.includes('同伴')) {
+        return {
+          text: JSON.stringify({
+            agreed: true,
+            edits: [],
+            mergedPlan: ['p1'],
+            gptSubtasks: ['g1'],
+            geminiSubtasks: ['m1'],
+          }),
+          durationMs: 5,
+          resolvedModel: req.model,
+        };
+      }
+      return {
+        text: JSON.stringify({ stance: 's', plan: ['p1'], risks: [], gptSubtasks: ['g1'], geminiSubtasks: ['m1'] }),
+        durationMs: 5,
+        resolvedModel: req.model,
+      };
+    },
+  };
+  await runOrchestration({ task: 'sequential split', config: writableSplitCfg, runner: seqRunner });
+  assert.equal(maxConcurrentExec, 1, 'Writable 2-executor split must execute sequentially');
+
+  console.log('[PASS] Security, privacy, permission-ceiling, and supervise fail-closed unit tests');
+}
+
 async function testMcpServerEndToEnd() {
   assert.ok(fs.existsSync(SERVER_CJS), `Missing built server: ${SERVER_CJS}`);
   assert.ok(fs.existsSync(APP_HTML), `Missing built UI html: ${APP_HTML}`);
@@ -275,6 +506,7 @@ async function testMcpServerEndToEnd() {
   assert.ok(!/[\u4e00-\u9fff]/.test(html), 'app.html must be 100% English (no Chinese characters)');
   assert.ok(html.includes('type="range"'), 'app.html must include draggable effort range slider');
   assert.ok(html.includes('Collaborate') && html.includes('Compare') && html.includes('Supervise'));
+  assert.ok(html.includes('toggle-save-history') && html.includes('clear-history'), 'app.html missing history privacy controls');
 
   const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-e2e-'));
   const child = spawn('node', [SERVER_CJS, `--data-dir=${tempDataDir}`], {
@@ -380,6 +612,32 @@ async function testMcpServerEndToEnd() {
 
     const activeRes = await rpc('tools/call', { name: 'get_active_config', arguments: {} });
     assert.equal(activeRes.structuredContent.config.decisionMode, 'supervise');
+    assert.equal(activeRes.structuredContent.config.permissions.hasWorkingDir, true);
+    assert.equal(activeRes.structuredContent.config.permissions.workingDir, undefined);
+    assert.equal(activeRes.structuredContent.env.codex.path, undefined);
+
+    const openRes = await rpc('tools/call', { name: 'open_panel', arguments: {} });
+    assert.equal(openRes.structuredContent.recentRuns, undefined, 'open_panel must not expose recentRuns to model');
+    assert.equal(openRes.structuredContent.dataDir, undefined, 'open_panel must not expose dataDir to model');
+
+    const histGetRes = await rpc('tools/call', { name: 'app_get_history', arguments: {} });
+    assert.ok(Array.isArray(histGetRes.structuredContent.recentRuns));
+
+    const histClearRes = await rpc('tools/call', { name: 'app_clear_history', arguments: {} });
+    assert.equal(histClearRes.structuredContent.cleared, true);
+
+    // P1-1: active=false blocks model execution server-side
+    await rpc('tools/call', { name: 'app_save_config', arguments: { config: { active: false } } });
+    const offRes = await rpc('tools/call', {
+      name: 'run_orchestration',
+      arguments: { task: 'should fail while Off' },
+    });
+    assert.equal(offRes.isError, true, 'run_orchestration must fail when BiMo is Off');
+    const offSingleRes = await rpc('tools/call', {
+      name: 'invoke_single_model',
+      arguments: { provider: 'gpt', model: 'gpt-6.3-astra', prompt: 'hi' },
+    });
+    assert.equal(offSingleRes.isError, true, 'invoke_single_model must fail when BiMo is Off');
 
     console.log('[PASS] Real BiMo MCP stdio server E2E test');
   } finally {
@@ -395,4 +653,5 @@ async function testMcpServerEndToEnd() {
 
 await testCatalogAndPermissions();
 await testOrchestratorModes();
+await testSecurityAndPrivacyHardening();
 await testMcpServerEndToEnd();

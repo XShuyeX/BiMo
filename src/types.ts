@@ -171,6 +171,7 @@ export type DecisionOrder = ['gpt', 'gemini'] | ['gemini', 'gpt'];
 export interface OrchestratorConfig {
   active: boolean;
   orchestratorEnabled: boolean;
+  saveHistory: boolean;
   normal: NormalSelection;
   decisionOrder: DecisionOrder;
   decisionModels: Record<ProviderId, SlotConfig>;
@@ -182,9 +183,12 @@ export interface OrchestratorConfig {
   modelAliases: Record<string, string>;
 }
 
+export const MAX_CONTEXT_BRIEF_CHARS = 400;
+
 export const DEFAULT_CONFIG: OrchestratorConfig = {
   active: true,
   orchestratorEnabled: false,
+  saveHistory: false,
   normal: {
     provider: 'gpt',
     model: 'gpt-6.3-astra',
@@ -462,6 +466,7 @@ export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): Orc
     raw.executionStrategy === 'compare' ? 'compare' : 'split';
 
   const permissions = normalizePermissions(raw.permissions);
+  const saveHistory = raw.saveHistory === true;
 
   const modelAliases: Record<string, string> = {};
   if (raw.modelAliases && typeof raw.modelAliases === 'object') {
@@ -475,6 +480,7 @@ export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): Orc
   return {
     active,
     orchestratorEnabled,
+    saveHistory,
     normal: {
       provider: normalProvider,
       model: normalModel,
@@ -488,6 +494,140 @@ export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): Orc
     executionStrategy,
     permissions,
     modelAliases,
+  };
+}
+
+export const GPT_PERM_RANK: Record<GptPermissionMode, number> = {
+  'read-only': 0,
+  'workspace-write': 1,
+  'approve-for-me': 2,
+  'danger-full-access': 3,
+};
+
+export const GEMINI_PERM_RANK: Record<GeminiPermissionMode, number> = {
+  'plan-sandbox': 0,
+  'accept-edits-sandbox': 1,
+  'auto-sandbox': 2,
+  'skip-permissions': 3,
+};
+
+export function isWritablePermission(perms: PermissionConfig): boolean {
+  const eff = resolveEffectivePermissions(perms);
+  return eff.gptSandbox !== 'read-only' || eff.geminiMode !== 'plan-sandbox';
+}
+
+export function withReadOnlyPermissions(config: OrchestratorConfig): OrchestratorConfig {
+  return {
+    ...config,
+    permissions: {
+      ...config.permissions,
+      preset: 'read-only',
+      customOverride: false,
+      gptSandbox: 'read-only',
+      geminiMode: 'plan-sandbox',
+    },
+  };
+}
+
+/**
+ * Clamp `candidate` so it can never exceed the user-saved `ceiling`
+ * for GPT sandbox, Gemini approval mode, or workingDir scope.
+ */
+export function enforcePermissionCeiling(
+  candidate: PermissionConfig,
+  ceiling: PermissionConfig,
+): PermissionConfig {
+  const effCand = resolveEffectivePermissions(candidate);
+  const effCeil = resolveEffectivePermissions(ceiling);
+
+  const gptSandbox =
+    GPT_PERM_RANK[effCand.gptSandbox] <= GPT_PERM_RANK[effCeil.gptSandbox]
+      ? effCand.gptSandbox
+      : effCeil.gptSandbox;
+  const geminiMode =
+    GEMINI_PERM_RANK[effCand.geminiMode] <= GEMINI_PERM_RANK[effCeil.geminiMode]
+      ? effCand.geminiMode
+      : effCeil.geminiMode;
+
+  const sameAsCeiling =
+    gptSandbox === effCeil.gptSandbox && geminiMode === effCeil.geminiMode;
+
+  // Never allow caller override to escape the saved workingDir ceiling
+  const workingDir = effCeil.workingDir ? effCeil.workingDir : '';
+
+  return {
+    preset: sameAsCeiling
+      ? ceiling.preset
+      : gptSandbox === 'read-only' && geminiMode === 'plan-sandbox'
+        ? 'read-only'
+        : candidate.preset,
+    customOverride:
+      sameAsCeiling
+        ? ceiling.customOverride
+        : !(gptSandbox === 'read-only' && geminiMode === 'plan-sandbox'),
+    gptSandbox,
+    geminiMode,
+    workingDir,
+  };
+}
+
+export function sanitizePathText(text: string): string {
+  return text
+    .replace(/[A-Za-z]:\\Users\\[^\\\s'"`<>|]+/g, '<USER_HOME>')
+    .replace(/[A-Za-z]:\/Users\/[^/\s'"`<>|]+/g, '<USER_HOME>')
+    .replace(/\/(?:Users|home)\/[^/\s'"`<>|]+/g, '<USER_HOME>');
+}
+
+export function sanitizeConfigForModel(config: OrchestratorConfig): Record<string, unknown> {
+  return {
+    active: config.active,
+    orchestratorEnabled: config.orchestratorEnabled,
+    saveHistory: config.saveHistory,
+    normal: config.normal,
+    decisionOrder: config.decisionOrder,
+    decisionModels: config.decisionModels,
+    decisionMode: config.decisionMode,
+    maxRounds: config.maxRounds,
+    executionModels: config.executionModels,
+    executionStrategy: config.executionStrategy,
+    permissions: {
+      preset: config.permissions.preset,
+      customOverride: config.permissions.customOverride,
+      gptSandbox: config.permissions.gptSandbox,
+      geminiMode: config.permissions.geminiMode,
+      hasWorkingDir: Boolean(config.permissions.workingDir),
+    },
+    modelAliases: config.modelAliases,
+  };
+}
+
+export function sanitizeEnvForModel(env: EnvStatus): Record<string, unknown> {
+  return {
+    codex: {
+      installed: env.codex.installed,
+      version: env.codex.version,
+      installHint: env.codex.installHint,
+    },
+    agy: {
+      installed: env.agy.installed,
+      version: env.agy.version,
+      installHint: env.agy.installHint,
+    },
+    checkedAt: env.checkedAt,
+  };
+}
+
+export function sanitizeQuotasForModel(quotas: DualQuotaSnapshot): DualQuotaSnapshot {
+  return {
+    fetchedAt: quotas.fetchedAt,
+    gpt: {
+      ...quotas.gpt,
+      message: quotas.gpt.message ? sanitizePathText(quotas.gpt.message) : undefined,
+    },
+    gemini: {
+      ...quotas.gemini,
+      message: quotas.gemini.message ? sanitizePathText(quotas.gemini.message) : undefined,
+    },
   };
 }
 
@@ -530,18 +670,29 @@ export function getTopologyTag(config: OrchestratorConfig): string {
   return `${dCount}→${eCount}${modeText}`;
 }
 
-export function summarizePermissions(perms: PermissionConfig): string {
+export function summarizePermissions(
+  perms: PermissionConfig,
+  opts?: { includeWorkingDir?: boolean },
+): string {
+  const dirSuffix = perms.workingDir
+    ? opts?.includeWorkingDir
+      ? ` (${perms.workingDir})`
+      : ' (custom workspace)'
+    : '';
   if (perms.customOverride) {
-    return `Perm: GPT=${perms.gptSandbox} / Gemini=${perms.geminiMode}${perms.workingDir ? ` (${perms.workingDir})` : ''}`;
+    return `Perm: GPT=${perms.gptSandbox} / Gemini=${perms.geminiMode}${dirSuffix}`;
   }
-  return `Perm: ${PERMISSION_LABELS[perms.preset]}${perms.workingDir ? ` (${perms.workingDir})` : ''}`;
+  return `Perm: ${PERMISSION_LABELS[perms.preset]}${dirSuffix}`;
 }
 
-export function summarizeConfig(config: OrchestratorConfig): string {
+export function summarizeConfig(
+  config: OrchestratorConfig,
+  opts?: { includeWorkingDir?: boolean },
+): string {
   if (!config.active) {
     return 'BiMo: Off (native mode)';
   }
-  const permDesc = summarizePermissions(config.permissions);
+  const permDesc = summarizePermissions(config.permissions, opts);
   if (!config.orchestratorEnabled) {
     const spec = getModelSpec(config.normal.model, config.normal.provider);
     return `Single: ${spec.label} (${config.normal.effort}) | ${permDesc}`;

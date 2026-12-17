@@ -13,12 +13,18 @@ import { runOrchestration } from './orchestrator.js';
 import { getDualQuotas } from './quota.js';
 import { CliModelRunner, RunnerError, checkEnvironment } from './runners.js';
 import {
+  MAX_CONTEXT_BRIEF_CHARS,
   OrchestrationResult,
   OrchestratorConfig,
   ProviderId,
   RunRecord,
+  enforcePermissionCeiling,
   normalizeConfig,
   normalizeEffort,
+  sanitizeConfigForModel,
+  sanitizeEnvForModel,
+  sanitizePathText,
+  sanitizeQuotasForModel,
   summarizeConfig,
 } from './types.js';
 
@@ -79,14 +85,24 @@ function formatResultMarkdown(res: OrchestrationResult): string {
   return `${headerLines.join('\n')}\n\n${body}`;
 }
 
-function mergeConfig(
+export function mergeConfig(
   base: OrchestratorConfig,
   override?: Partial<OrchestratorConfig> | null,
 ): OrchestratorConfig {
-  if (!override) return base;
+  const lockedPermissions = enforcePermissionCeiling(base.permissions, base.permissions);
+  if (!override) {
+    return {
+      ...base,
+      permissions: lockedPermissions,
+    };
+  }
+  // Security boundary (P0-2 / P1): model tool overrides cannot toggle active, enable history saving,
+  // or escalate permissions / workingDir beyond the user's saved ceiling.
   return normalizeConfig({
     ...base,
     ...override,
+    active: base.active,
+    saveHistory: base.saveHistory,
     normal: { ...base.normal, ...(override.normal ?? {}) },
     decisionModels: {
       gpt: { ...base.decisionModels.gpt, ...(override.decisionModels?.gpt ?? {}) },
@@ -96,23 +112,32 @@ function mergeConfig(
       gpt: { ...base.executionModels.gpt, ...(override.executionModels?.gpt ?? {}) },
       gemini: { ...base.executionModels.gemini, ...(override.executionModels?.gemini ?? {}) },
     },
-    permissions: { ...base.permissions, ...(override.permissions ?? {}) },
+    permissions: lockedPermissions,
     modelAliases: { ...base.modelAliases, ...(override.modelAliases ?? {}) },
   });
 }
 
-async function buildPanelState(store: ConfigStore, forceQuotas = false) {
+async function buildUiPanelState(store: ConfigStore, forceQuotas = false) {
   const config = store.loadConfig();
   const env = checkEnvironment();
-  const quotas = await getDualQuotas(store, forceQuotas);
-  const recentRuns = store.loadRecentRuns(8);
+  const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
+  const historyCount = store.getHistoryCount(config.permissions.workingDir);
   return {
     config,
-    summary: summarizeConfig(config),
+    summary: summarizeConfig(config, { includeWorkingDir: true }),
     quotas,
     env,
-    recentRuns,
-    dataDir: store.dataDir,
+    historyCount,
+  };
+}
+
+function buildModelSafePanelState(state: Awaited<ReturnType<typeof buildUiPanelState>>) {
+  return {
+    config: sanitizeConfigForModel(state.config),
+    summary: summarizeConfig(state.config, { includeWorkingDir: false }),
+    quotas: sanitizeQuotasForModel(state.quotas),
+    env: sanitizeEnvForModel(state.env),
+    historyCount: state.historyCount,
   };
 }
 
@@ -122,7 +147,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.1.1',
+      version: '1.2.0',
     },
     {
       capabilities: {
@@ -320,6 +345,29 @@ export function createBiMoServer(store: ConfigStore) {
             'openai/widgetAccessible': true,
           },
         },
+        {
+          name: 'app_get_history',
+          description: 'Load workspace-scoped BiMo run history strictly inside the UI panel.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              limit: { type: 'number' },
+            },
+          },
+          _meta: {
+            ui: { visibility: ['app'] },
+            'openai/widgetAccessible': true,
+          },
+        },
+        {
+          name: 'app_clear_history',
+          description: 'Clear workspace-scoped BiMo run history from the UI panel.',
+          inputSchema: { type: 'object', properties: {} },
+          _meta: {
+            ui: { visibility: ['app'] },
+            'openai/widgetAccessible': true,
+          },
+        },
       ],
     };
   });
@@ -329,34 +377,52 @@ export function createBiMoServer(store: ConfigStore) {
 
     try {
       if (name === 'open_panel') {
-        const state = await buildPanelState(store, false);
+        const uiState = await buildUiPanelState(store, false);
+        const safeState = buildModelSafePanelState(uiState);
         return {
           content: [
             {
               type: 'text',
-              text: `BiMo panel ready. ${state.summary}`,
+              text: `BiMo panel ready. ${safeState.summary}`,
             },
           ],
-          structuredContent: state,
+          structuredContent: safeState,
         };
       }
 
       if (name === 'get_active_config') {
         const config = store.loadConfig();
-        const env = checkEnvironment();
-        const summary = summarizeConfig(config);
+        const env = sanitizeEnvForModel(checkEnvironment());
+        const summary = summarizeConfig(config, { includeWorkingDir: false });
         return {
           content: [
             {
               type: 'text',
-              text: `${summary}\nCLI: codex=${env.codex.installed ? 'ok' : 'missing'}, agy=${env.agy.installed ? 'ok' : 'missing'}`,
+              text: `${summary}\nCLI: codex=${(env.codex as { installed: boolean }).installed ? 'ok' : 'missing'}, agy=${(env.agy as { installed: boolean }).installed ? 'ok' : 'missing'}`,
             },
           ],
-          structuredContent: { config, summary, env },
+          structuredContent: {
+            config: sanitizeConfigForModel(config),
+            summary,
+            env,
+          },
         };
       }
 
       if (name === 'invoke_single_model') {
+        const config = store.loadConfig();
+        if (!config.active) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: 'BiMo is currently Off (active=false). Turn BiMo Active in the control panel before invoking models.',
+              },
+            ],
+          };
+        }
+
         const provider: ProviderId = args.provider === 'gemini' ? 'gemini' : 'gpt';
         const model = typeof args.model === 'string' && args.model ? args.model : provider === 'gpt' ? 'gpt-6.3-astra' : 'Gemini 4 Neon';
         const effort = normalizeEffort(
@@ -368,8 +434,7 @@ export function createBiMoServer(store: ConfigStore) {
         const userPrompt = typeof args.prompt === 'string' ? args.prompt : '';
         const fullPrompt = sys ? `${sys}\n\n${userPrompt}` : userPrompt;
 
-        const config = store.loadConfig();
-        const res = await runner.run({ provider, model, effort, prompt: fullPrompt }, config);
+        const res = await runner.run({ provider, model, effort, prompt: fullPrompt }, config, config);
         return {
           content: [{ type: 'text', text: res.text }],
           structuredContent: {
@@ -383,16 +448,31 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'run_orchestration') {
+        const baseConfig = store.loadConfig();
+        if (!baseConfig.active) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: 'BiMo is currently Off (active=false). Turn BiMo Active in the control panel before running orchestration.',
+              },
+            ],
+          };
+        }
+
         const task = typeof args.task === 'string' ? args.task.trim() : '';
         if (!task) {
           return {
             isError: true,
-            content: [{ type: 'text', text: '缺少必填参数 task。' }],
+            content: [{ type: 'text', text: 'Missing required parameter: task.' }],
           };
         }
-        const contextBrief =
-          typeof args.context_brief === 'string' ? args.context_brief.trim() : undefined;
-        const baseConfig = store.loadConfig();
+        const rawBrief =
+          typeof args.context_brief === 'string' ? args.context_brief.trim() : '';
+        const contextBrief = rawBrief
+          ? rawBrief.slice(0, MAX_CONTEXT_BRIEF_CHARS)
+          : undefined;
         const override =
           args.override_config && typeof args.override_config === 'object'
             ? (args.override_config as Partial<OrchestratorConfig>)
@@ -406,30 +486,33 @@ export function createBiMoServer(store: ConfigStore) {
           runner,
         });
 
-        const record: RunRecord = {
-          runId: result.runId,
-          timestamp: result.timestamp,
-          taskPreview: task.slice(0, 120),
-          topology: result.topology,
-          decisionMode: result.decisionMode,
-          approved: result.approved,
-          totalDurationMs: result.totalDurationMs,
-          deliverables: result.deliverables,
-        };
-        store.appendRun(record);
+        if (activeConfig.saveHistory) {
+          const record: RunRecord = {
+            runId: result.runId,
+            timestamp: result.timestamp,
+            taskPreview: task.slice(0, 120),
+            topology: result.topology,
+            decisionMode: result.decisionMode,
+            approved: result.approved,
+            totalDurationMs: result.totalDurationMs,
+            deliverables: result.deliverables,
+          };
+          store.appendRun(record, activeConfig.permissions.workingDir);
+        }
 
-        const state = await buildPanelState(store, false);
+        const uiState = await buildUiPanelState(store, false);
+        const safeState = buildModelSafePanelState(uiState);
         return {
           content: [{ type: 'text', text: formatResultMarkdown(result) }],
           structuredContent: {
-            ...state,
+            ...safeState,
             latestResult: result,
           },
         };
       }
 
       if (name === 'app_get_state') {
-        const state = await buildPanelState(store, false);
+        const state = await buildUiPanelState(store, false);
         return {
           content: [{ type: 'text', text: state.summary }],
           structuredContent: state,
@@ -442,15 +525,19 @@ export function createBiMoServer(store: ConfigStore) {
             ? (args.config as Partial<OrchestratorConfig>)
             : {};
         const saved = store.saveConfig(rawCfg);
-        const summary = summarizeConfig(saved);
+        const summary = summarizeConfig(saved, { includeWorkingDir: true });
         return {
           content: [{ type: 'text', text: summary }],
-          structuredContent: { config: saved, summary },
+          structuredContent: {
+            config: saved,
+            summary,
+            historyCount: store.getHistoryCount(saved.permissions.workingDir),
+          },
         };
       }
 
       if (name === 'app_refresh_quotas') {
-        const quotas = await getDualQuotas(store, true);
+        const quotas = sanitizeQuotasForModel(await getDualQuotas(store, true));
         return {
           content: [{ type: 'text', text: 'Quotas refreshed.' }],
           structuredContent: { quotas },
@@ -465,31 +552,62 @@ export function createBiMoServer(store: ConfigStore) {
         };
       }
 
-      return {
-        isError: true,
-        content: [{ type: 'text', text: `未知工具: ${name}` }],
-      };
-    } catch (err) {
-      if (err instanceof RunnerError) {
-        const fallbackTip =
-          err.code === 'AGY_NOT_INSTALLED'
-            ? '\n\n💡 **降级建议**：由于尚未安装 `agy` CLI，若当前运行在 Antigravity 内，宿主 Gemini 模型可先用 `invoke_single_model(provider="gpt", ...)` 调用 GPT 侧，再由宿主 Gemini 本身完成对等协作/对比/监督；或安装 `agy` CLI 解锁全自动双向调用与 Gemini 额度显示。'
-            : '';
+      if (name === 'app_get_history') {
+        const cfg = store.loadConfig();
+        const limit =
+          typeof args.limit === 'number' && Number.isFinite(args.limit)
+            ? Math.min(50, Math.max(1, Math.round(args.limit)))
+            : 8;
+        const recentRuns = store.loadRecentRuns(limit, cfg.permissions.workingDir);
         return {
-          isError: true,
-          content: [{ type: 'text', text: `${err.message}${fallbackTip}` }],
+          content: [{ type: 'text', text: `Loaded ${recentRuns.length} run(s).` }],
           structuredContent: {
-            errorCode: err.code,
-            provider: err.provider,
-            message: err.message,
+            recentRuns,
+            historyCount: store.getHistoryCount(cfg.permissions.workingDir),
+            saveHistory: cfg.saveHistory,
           },
         };
       }
 
-      const msg = err instanceof Error ? err.message : String(err);
+      if (name === 'app_clear_history') {
+        const cfg = store.loadConfig();
+        const cleared = store.clearHistory(cfg.permissions.workingDir);
+        return {
+          content: [{ type: 'text', text: cleared ? 'History cleared.' : 'Failed to clear history.' }],
+          structuredContent: {
+            cleared,
+            recentRuns: [],
+            historyCount: store.getHistoryCount(cfg.permissions.workingDir),
+          },
+        };
+      }
+
       return {
         isError: true,
-        content: [{ type: 'text', text: `执行出错: ${msg}` }],
+        content: [{ type: 'text', text: `Unknown tool: ${name}` }],
+      };
+    } catch (err) {
+      if (err instanceof RunnerError) {
+        const safeErrMsg = sanitizePathText(err.message);
+        const fallbackTip =
+          err.code === 'AGY_NOT_INSTALLED'
+            ? '\n\n💡 Fallback tip: install `agy` CLI to unlock automated Gemini calls, or call `invoke_single_model(provider="gpt", ...)` when running inside Antigravity.'
+            : '';
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `${safeErrMsg}${fallbackTip}` }],
+          structuredContent: {
+            errorCode: err.code,
+            provider: err.provider,
+            message: safeErrMsg,
+          },
+        };
+      }
+
+      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Execution error: ${msg}` }],
       };
     }
   });

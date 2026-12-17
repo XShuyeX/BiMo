@@ -1,0 +1,48 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows-test:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        node-version: [20.x, 22.x]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build bundle
+        run: npm run build
+
+      - name: Run unit and MCP E2E tests
+        run: npm test
+
+      - name: Probe MCP server via CLI doctor
+        run: node bin/bimo.mjs doctor --ci
+
+      - name: Check built UI language parity (100% English UI)
+        shell: pwsh
+        run: |
+          $html = Get-Content -Raw -Encoding UTF8 plugins/bimo/dist/app.html
+          if ($html -match '[\u4e00-\u9fff]') {
+            Write-Error 'Built app.html contains unexpected CJK characters.'
+            exit 1
+          }

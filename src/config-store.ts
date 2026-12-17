@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,6 +31,15 @@ function atomicWriteJson(filePath: string, payload: unknown): void {
   fs.renameSync(tmpPath, filePath);
 }
 
+export function resolveWorkspaceHash(workingDir?: string): string {
+  const base =
+    workingDir && workingDir.trim().length > 0
+      ? path.resolve(workingDir.trim())
+      : process.cwd();
+  const normalized = process.platform === 'win32' ? base.toLowerCase() : base;
+  return crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 12);
+}
+
 export class ConfigStore {
   public readonly dataDir: string;
   public readonly configPath: string;
@@ -40,7 +50,11 @@ export class ConfigStore {
     this.dataDir = resolveDataDir(dataDir);
     this.configPath = path.join(this.dataDir, 'config.json');
     this.quotaCachePath = path.join(this.dataDir, 'quota-cache.json');
-    this.historyPath = path.join(this.dataDir, 'history.jsonl');
+    this.historyPath = this.getHistoryPath();
+  }
+
+  public getHistoryPath(workingDir?: string): string {
+    return path.join(this.dataDir, `history-${resolveWorkspaceHash(workingDir)}.jsonl`);
   }
 
   public ensureDir(): void {
@@ -107,36 +121,55 @@ export class ConfigStore {
     }
   }
 
-  public appendRun(record: RunRecord): void {
+  public appendRun(record: RunRecord, workingDir?: string): void {
     try {
       this.ensureDir();
-      const existing = this.loadAllRunsRaw();
+      const targetPath = this.getHistoryPath(workingDir);
+      const existing = this.loadAllRunsRaw(workingDir);
       existing.push(record);
       const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
       const body =
         trimmed.map((item) => JSON.stringify(item)).join('\n') +
         (trimmed.length > 0 ? '\n' : '');
-      const tmpPath = `${this.historyPath}.${process.pid}.${Date.now()}.tmp`;
+      const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmpPath, body, 'utf8');
-      fs.renameSync(tmpPath, this.historyPath);
+      fs.renameSync(tmpPath, targetPath);
     } catch (err) {
       console.error('[bimo] Failed to append run history:', err);
     }
   }
 
-  public loadRecentRuns(limit = 10): RunRecord[] {
-    const all = this.loadAllRunsRaw();
+  public loadRecentRuns(limit = 10, workingDir?: string): RunRecord[] {
+    const all = this.loadAllRunsRaw(workingDir);
     if (all.length === 0) return [];
     return all.slice(-Math.max(1, limit)).reverse();
   }
 
-  private loadAllRunsRaw(): RunRecord[] {
+  public getHistoryCount(workingDir?: string): number {
+    return this.loadAllRunsRaw(workingDir).length;
+  }
+
+  public clearHistory(workingDir?: string): boolean {
     try {
-      if (!fs.existsSync(this.historyPath)) {
+      const targetPath = this.getHistoryPath(workingDir);
+      if (fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+      }
+      return true;
+    } catch (err) {
+      console.error('[bimo] Failed to clear run history:', err);
+      return false;
+    }
+  }
+
+  private loadAllRunsRaw(workingDir?: string): RunRecord[] {
+    try {
+      const targetPath = this.getHistoryPath(workingDir);
+      if (!fs.existsSync(targetPath)) {
         return [];
       }
       const lines = fs
-        .readFileSync(this.historyPath, 'utf8')
+        .readFileSync(targetPath, 'utf8')
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => line.length > 0);

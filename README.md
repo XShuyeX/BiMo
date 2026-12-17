@@ -2,15 +2,17 @@
   <img src="plugins/bimo/assets/logo.svg" width="88" height="88" alt="BiMo Logo" />
 </p>
 
-<h1 align="center">BiMo</h1>
+<h1 align="center">BiMo (Beta · Windows)</h1>
 
 <p align="center">
-  <strong>Cross-host SEP-1865 MCP App orchestrating ChatGPT Plus (Codex) &amp; Gemini Pro (Antigravity) using your existing subscriptions — zero extra API fees.</strong>
+  <strong>Local-first SEP-1865 MCP App orchestrating ChatGPT Plus (Codex) &amp; Gemini Pro (Antigravity) using your existing CLI logins.</strong>
 </p>
 
 <p align="center">
-  <em>跨端双模型控制台：基于已有的 ChatGPT Plus 与 Gemini Pro 订阅实现单模型切换、双模型协作/对比/监督、权限控制与双订阅实时额度监控（零额外 API 费用）。</em>
+  <em>跨端双模型控制台（Windows Beta）：基于本机已登录的 Codex 与 Antigravity CLI 实现单模型切换、双模型协作/对比/监督、硬性权限上限控制与双订阅近实时额度监控。</em>
 </p>
+
+> **Beta Status (Windows)**: Currently verified and packaged for **Windows** (Antigravity + Codex CLI/Desktop). Read-only security hardening includes server-enforced permission ceilings, fail-closed supervision gates, opt-in workspace-isolated history, and `stdin`-only CLI prompts. See [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -18,14 +20,14 @@
 
 | Capability | Details |
 | :--- | :--- |
-| **Zero Extra API Cost** | Calls your local signed-in `codex` CLI (ChatGPT Plus/Pro) and `agy` CLI (Google AI Pro/Workspace) directly. |
+| **Subscription-First Execution** | No separate API key required when using supported ChatGPT Plus (`codex login`) and Google AI Pro (`agy`) sessions. `bimo doctor` warns if Codex is configured with a pay-as-you-go API key. |
 | **Normal Mode (Single Model)** | Switch between GPT (`GPT-6.3 Astra`, `GPT-6.2 Sol`, `GPT-6.1 Terra`, `GPT-6 Luna`) and Gemini (`Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 4 Hydrogen`) with full reasoning effort sliders. |
 | **Orchestrator Mode** | Pair **Decision** models (`Astra` / `Sol` + `Neon` / `Carbon`) with **Execution** models (`Astra` / `Sol` / `Terra` / `Luna` + `Neon` / `Carbon` / `Hydrogen`) in `2→1`, `1→2`, or `2→2` topologies. |
-| **3 Decision Modes** | **Collaborate** (exchanges compact structured cards only — never full chat history — to converge on 1 answer), **Compare** (strictly isolated parallel outputs), **Supervise** (ordered `#1 Reviewer` gates `#2 Worker` until `PASS`). |
-| **2-Executor Strategies** | **Split** (assigns complementary subtasks to GPT & Gemini in parallel) or **Compare** (side-by-side deliverables). |
-| **Model Permission Controls** | Presets (`Read-only`, `Workspace`, `Auto`, `Full`) or per-provider overrides (`codex` sandbox/approval flags + `agy` mode/sandbox flags + optional working dir). |
-| **Live 5h & Weekly Quotas** | Reads GPT Plus rolling 5-hour/weekly quotas via `codex app-server` and Gemini Pro 5-hour/weekly quotas via `agy usage --json`. |
-| **Native Composer Preserved** | Keeps each host's native voice input, file attachments, and official chat history. Toggle `Active` / `Off` anytime to bypass BiMo completely. |
+| **3 Decision Modes** | **Collaborate** (exchanges compact structured cards — never full chat history — requiring explicit `agreed: true`), **Compare** (independent prompts & model sessions), **Supervise** (ordered `#1 Reviewer` gates `#2 Worker`; strictly requires valid JSON `PASS` with zero issues before advancing). |
+| **2-Executor Strategies** | **Split** (runs sequentially when workspace is writable to prevent concurrent file write conflicts; parallel in read-only mode) or **Compare** (enforces read-only mode when competing outputs share a workspace). |
+| **Server-Enforced Permissions** | Presets (`Read-only`, `Workspace`, `Auto`, `Full`) and `workingDir` act as a hard server-side ceiling. Decision/review stages stay read-only, and model tool overrides cannot escalate permissions or enable `BiMo` when `Off`. |
+| **Near-Real-Time 5h & 7d Quotas** | Reads GPT Plus rolling 5h/weekly quotas via `codex app-server` and Gemini Pro 5h/weekly quotas via `agy usage --output-format json` (with a 60-second local cache). |
+| **Opt-In History Privacy** | Run history persistence (`saveHistory`) is **off by default**. Saved history is partitioned by workspace SHA-256 hash and fetched only inside UI-only tools (`app_get_history` / `app_clear_history`), never returned in model-visible `structuredContent`. |
 
 ---
 
@@ -43,57 +45,80 @@
 
 ---
 
-## Install Directly from GitHub (Zero Build Required) / 从 GitHub 免编译安装
+## Windows Installation / Windows 安装指南 (Beta)
 
-Prebuilt zero-dependency runtime artifacts (`plugins/bimo/dist/server.cjs` and `plugins/bimo/dist/app.html`) are included directly in the repository, so **Node.js 20+** is the only runtime needed — no `npm install` or build step required.
+Prebuilt runtime bundles (`plugins/bimo/dist/server.cjs` and `plugins/bimo/dist/app.html`) are included in the repository.
 
 ### 1. Prerequisites / 前置依赖
 - **Node.js 20+**
 - **OpenAI Codex CLI** (signed in with ChatGPT Plus/Pro):
-  ```bash
+  ```powershell
   npm install -g @openai/codex
   codex login
   ```
 - **Google Antigravity CLI (`agy`)** (signed in with Google AI Pro/Workspace):
-  - **Windows (PowerShell)**: `irm https://antigravity.google/cli/install.ps1 | iex`
-  - **macOS / Linux**: `curl -fsSL https://antigravity.google/cli/install.sh | sh`
-  - Run `agy` once to sign in via browser.
+  ```powershell
+  irm https://antigravity.google/cli/install.ps1 | iex
+  agy
+  ```
 
-### 2. Install in OpenAI Codex (GPT) via GitHub Marketplace
-```bash
-codex plugin marketplace add XShuyeX/BiMo
-codex plugin add bimo@bimo
-```
+### 2. Recommended Windows Installer (Install / Update / Diagnose / Rollback)
 
-### 3. Install in Google Antigravity via GitHub
-```bash
-agy plugin install https://github.com/XShuyeX/BiMo/tree/main/plugins/bimo
-```
-*(On Windows, if the Antigravity Desktop App is currently open and `agy plugin install` reports a directory `rename ... Access is denied` lock, close Antigravity first or run the zero-build shallow copy below:)*
+Run the dedicated Windows installer script (uses a unique GUID temporary directory, checks every exit code, creates backups before overwriting, and rolls back automatically on failure):
+
 ```powershell
-git clone --depth 1 https://github.com/XShuyeX/BiMo.git "$env:TEMP\BiMo"; node "$env:TEMP\BiMo\scripts\install-plugin.mjs"; Remove-Item -Recurse -Force "$env:TEMP\BiMo"
+git clone https://github.com/XShuyeX/BiMo.git
+cd BiMo
+node bin/bimo.mjs install
 ```
 
-### 4. ChatGPT Desktop (Developer Mode)
-See [chatgpt-desktop/SETUP.md](chatgpt-desktop/SETUP.md) and [chatgpt-desktop/mcp-config.json](chatgpt-desktop/mcp-config.json). Both Antigravity and ChatGPT/Codex share the same local configuration and quota cache at `~/.bimo/`.
+Or run the one-shot PowerShell script cleanly from a cloned/downloaded copy:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Action install
+```
+
+Available CLI maintenance commands:
+```powershell
+node bin/bimo.mjs doctor     # Check Node, Codex/AGY CLIs, auth mode (warns on API key), & MCP stdio probe
+node bin/bimo.mjs update     # Backup + update Antigravity & Codex plugins + run doctor
+node bin/bimo.mjs rollback   # Restore the most recent Antigravity plugin backup
+node bin/bimo.mjs uninstall  # Remove local Antigravity and Codex plugin registrations
+```
+
+### 3. Host-Specific Installation
+
+- **OpenAI Codex (Two-step installation)**:
+  ```powershell
+  codex plugin marketplace add XShuyeX/BiMo
+  codex plugin add bimo@bimo
+  ```
+- **Google Antigravity**:
+  ```powershell
+  agy plugin install https://github.com/XShuyeX/BiMo/tree/main/plugins/bimo
+  ```
+  *(If Antigravity Desktop is currently open on Windows and `agy plugin install` reports a file-lock error, use `node bin/bimo.mjs install` which updates safely with backup and automatic rollback.)*
+- **ChatGPT Desktop**: See [chatgpt-desktop/SETUP.md](chatgpt-desktop/SETUP.md) for current support notes (standard ChatGPT Desktop custom connectors require remote HTTPS MCP URLs rather than local `stdio`).
 
 ---
 
 ## Development from Source / 源码开发与测试
 
-```bash
+```powershell
 git clone https://github.com/XShuyeX/BiMo.git
 cd BiMo
-npm install
+npm ci
 npm run typecheck   # TypeScript strict check
 npm run build       # Bundle plugins/bimo/dist/server.cjs & app.html
-npm run test        # Unit tests + real stdio MCP E2E smoke test
-npm run install:plugin
+npm test            # Security, supervision, permission, & stdio MCP E2E tests
+npm run doctor      # Verify local Windows environment & MCP startup
 ```
 
-## Privacy & Local-First Design / 隐私说明
+## Privacy & Security / 隐私与安全设计
 
-BiMo runs **100% locally** on your machine. It never stores or transmits API keys, never sends telemetry, and invokes only your local `codex` and `agy` CLI sessions using your existing subscriptions.
+- **Local-first orchestration**: Routing, configuration, and quotas stay on your machine under `%USERPROFILE%\.bimo\`. Model inference calls your local `codex` and `agy` CLI sessions using your existing accounts.
+- **No active credential collection**: BiMo does not actively collect, store, or manage API keys or OAuth tokens. Keep secrets out of prompts when using third-party models.
+- **Privacy defaults**: Run history persistence is **disabled by default** (`saveHistory: false`), scoped per workspace hash when enabled, and excluded from model-visible tool outputs. Prompts are passed via `stdin` (never OS process arguments).
 
 ## License
 

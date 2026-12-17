@@ -7255,7 +7255,8 @@ var require_dist = __commonJS({
 // src/server.ts
 var server_exports = {};
 __export(server_exports, {
-  createBiMoServer: () => createBiMoServer
+  createBiMoServer: () => createBiMoServer,
+  mergeConfig: () => mergeConfig
 });
 module.exports = __toCommonJS(server_exports);
 var import_node_fs3 = __toESM(require("node:fs"), 1);
@@ -17049,6 +17050,7 @@ var StdioServerTransport = class {
 };
 
 // src/config-store.ts
+var import_node_crypto = __toESM(require("node:crypto"), 1);
 var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
 var import_node_path = __toESM(require("node:path"), 1);
@@ -17158,9 +17160,11 @@ function resolveEffectivePermissions(perms) {
     workingDir: perms.workingDir.trim()
   };
 }
+var MAX_CONTEXT_BRIEF_CHARS = 400;
 var DEFAULT_CONFIG = {
   active: true,
   orchestratorEnabled: false,
+  saveHistory: false,
   normal: {
     provider: "gpt",
     model: "gpt-6.3-astra",
@@ -17297,6 +17301,7 @@ function normalizeConfig(input) {
   const maxRounds = Math.min(3, Math.max(1, rawRounds));
   const executionStrategy = raw.executionStrategy === "compare" ? "compare" : "split";
   const permissions = normalizePermissions(raw.permissions);
+  const saveHistory = raw.saveHistory === true;
   const modelAliases = {};
   if (raw.modelAliases && typeof raw.modelAliases === "object") {
     for (const [k, v] of Object.entries(raw.modelAliases)) {
@@ -17308,6 +17313,7 @@ function normalizeConfig(input) {
   return {
     active,
     orchestratorEnabled,
+    saveHistory,
     normal: {
       provider: normalProvider,
       model: normalModel,
@@ -17321,6 +17327,102 @@ function normalizeConfig(input) {
     executionStrategy,
     permissions,
     modelAliases
+  };
+}
+var GPT_PERM_RANK = {
+  "read-only": 0,
+  "workspace-write": 1,
+  "approve-for-me": 2,
+  "danger-full-access": 3
+};
+var GEMINI_PERM_RANK = {
+  "plan-sandbox": 0,
+  "accept-edits-sandbox": 1,
+  "auto-sandbox": 2,
+  "skip-permissions": 3
+};
+function isWritablePermission(perms) {
+  const eff = resolveEffectivePermissions(perms);
+  return eff.gptSandbox !== "read-only" || eff.geminiMode !== "plan-sandbox";
+}
+function withReadOnlyPermissions(config2) {
+  return {
+    ...config2,
+    permissions: {
+      ...config2.permissions,
+      preset: "read-only",
+      customOverride: false,
+      gptSandbox: "read-only",
+      geminiMode: "plan-sandbox"
+    }
+  };
+}
+function enforcePermissionCeiling(candidate, ceiling) {
+  const effCand = resolveEffectivePermissions(candidate);
+  const effCeil = resolveEffectivePermissions(ceiling);
+  const gptSandbox = GPT_PERM_RANK[effCand.gptSandbox] <= GPT_PERM_RANK[effCeil.gptSandbox] ? effCand.gptSandbox : effCeil.gptSandbox;
+  const geminiMode = GEMINI_PERM_RANK[effCand.geminiMode] <= GEMINI_PERM_RANK[effCeil.geminiMode] ? effCand.geminiMode : effCeil.geminiMode;
+  const sameAsCeiling = gptSandbox === effCeil.gptSandbox && geminiMode === effCeil.geminiMode;
+  const workingDir = effCeil.workingDir ? effCeil.workingDir : "";
+  return {
+    preset: sameAsCeiling ? ceiling.preset : gptSandbox === "read-only" && geminiMode === "plan-sandbox" ? "read-only" : candidate.preset,
+    customOverride: sameAsCeiling ? ceiling.customOverride : !(gptSandbox === "read-only" && geminiMode === "plan-sandbox"),
+    gptSandbox,
+    geminiMode,
+    workingDir
+  };
+}
+function sanitizePathText(text) {
+  return text.replace(/[A-Za-z]:\\Users\\[^\\\s'"`<>|]+/g, "<USER_HOME>").replace(/[A-Za-z]:\/Users\/[^/\s'"`<>|]+/g, "<USER_HOME>").replace(/\/(?:Users|home)\/[^/\s'"`<>|]+/g, "<USER_HOME>");
+}
+function sanitizeConfigForModel(config2) {
+  return {
+    active: config2.active,
+    orchestratorEnabled: config2.orchestratorEnabled,
+    saveHistory: config2.saveHistory,
+    normal: config2.normal,
+    decisionOrder: config2.decisionOrder,
+    decisionModels: config2.decisionModels,
+    decisionMode: config2.decisionMode,
+    maxRounds: config2.maxRounds,
+    executionModels: config2.executionModels,
+    executionStrategy: config2.executionStrategy,
+    permissions: {
+      preset: config2.permissions.preset,
+      customOverride: config2.permissions.customOverride,
+      gptSandbox: config2.permissions.gptSandbox,
+      geminiMode: config2.permissions.geminiMode,
+      hasWorkingDir: Boolean(config2.permissions.workingDir)
+    },
+    modelAliases: config2.modelAliases
+  };
+}
+function sanitizeEnvForModel(env) {
+  return {
+    codex: {
+      installed: env.codex.installed,
+      version: env.codex.version,
+      installHint: env.codex.installHint
+    },
+    agy: {
+      installed: env.agy.installed,
+      version: env.agy.version,
+      installHint: env.agy.installHint
+    },
+    checkedAt: env.checkedAt
+  };
+}
+function sanitizeQuotasForModel(quotas) {
+  return {
+    fetchedAt: quotas.fetchedAt,
+    gpt: {
+      ...quotas.gpt,
+      message: quotas.gpt.message ? sanitizePathText(quotas.gpt.message) : void 0
+    },
+    gemini: {
+      ...quotas.gemini,
+      message: quotas.gemini.message ? sanitizePathText(quotas.gemini.message) : void 0
+    }
   };
 }
 function getActiveDecisionSlots(config2) {
@@ -17348,17 +17450,18 @@ function getTopologyTag(config2) {
   const modeText = dCount >= 2 ? ` \xB7 ${MODE_LABELS[config2.decisionMode]}` : "";
   return `${dCount}\u2192${eCount}${modeText}`;
 }
-function summarizePermissions(perms) {
+function summarizePermissions(perms, opts) {
+  const dirSuffix = perms.workingDir ? opts?.includeWorkingDir ? ` (${perms.workingDir})` : " (custom workspace)" : "";
   if (perms.customOverride) {
-    return `Perm: GPT=${perms.gptSandbox} / Gemini=${perms.geminiMode}${perms.workingDir ? ` (${perms.workingDir})` : ""}`;
+    return `Perm: GPT=${perms.gptSandbox} / Gemini=${perms.geminiMode}${dirSuffix}`;
   }
-  return `Perm: ${PERMISSION_LABELS[perms.preset]}${perms.workingDir ? ` (${perms.workingDir})` : ""}`;
+  return `Perm: ${PERMISSION_LABELS[perms.preset]}${dirSuffix}`;
 }
-function summarizeConfig(config2) {
+function summarizeConfig(config2, opts) {
   if (!config2.active) {
     return "BiMo: Off (native mode)";
   }
-  const permDesc = summarizePermissions(config2.permissions);
+  const permDesc = summarizePermissions(config2.permissions, opts);
   if (!config2.orchestratorEnabled) {
     const spec = getModelSpec(config2.normal.model, config2.normal.provider);
     return `Single: ${spec.label} (${config2.normal.effort}) | ${permDesc}`;
@@ -17396,6 +17499,11 @@ function atomicWriteJson(filePath, payload) {
   import_node_fs.default.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
   import_node_fs.default.renameSync(tmpPath, filePath);
 }
+function resolveWorkspaceHash(workingDir) {
+  const base = workingDir && workingDir.trim().length > 0 ? import_node_path.default.resolve(workingDir.trim()) : process.cwd();
+  const normalized = process.platform === "win32" ? base.toLowerCase() : base;
+  return import_node_crypto.default.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+}
 var ConfigStore = class {
   dataDir;
   configPath;
@@ -17405,7 +17513,10 @@ var ConfigStore = class {
     this.dataDir = resolveDataDir(dataDir);
     this.configPath = import_node_path.default.join(this.dataDir, "config.json");
     this.quotaCachePath = import_node_path.default.join(this.dataDir, "quota-cache.json");
-    this.historyPath = import_node_path.default.join(this.dataDir, "history.jsonl");
+    this.historyPath = this.getHistoryPath();
+  }
+  getHistoryPath(workingDir) {
+    return import_node_path.default.join(this.dataDir, `history-${resolveWorkspaceHash(workingDir)}.jsonl`);
   }
   ensureDir() {
     import_node_fs.default.mkdirSync(this.dataDir, { recursive: true });
@@ -17462,31 +17573,48 @@ var ConfigStore = class {
       console.error("[bimo] Failed to save quota cache:", err);
     }
   }
-  appendRun(record2) {
+  appendRun(record2, workingDir) {
     try {
       this.ensureDir();
-      const existing = this.loadAllRunsRaw();
+      const targetPath = this.getHistoryPath(workingDir);
+      const existing = this.loadAllRunsRaw(workingDir);
       existing.push(record2);
       const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
       const body = trimmed.map((item) => JSON.stringify(item)).join("\n") + (trimmed.length > 0 ? "\n" : "");
-      const tmpPath = `${this.historyPath}.${process.pid}.${Date.now()}.tmp`;
+      const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
       import_node_fs.default.writeFileSync(tmpPath, body, "utf8");
-      import_node_fs.default.renameSync(tmpPath, this.historyPath);
+      import_node_fs.default.renameSync(tmpPath, targetPath);
     } catch (err) {
       console.error("[bimo] Failed to append run history:", err);
     }
   }
-  loadRecentRuns(limit = 10) {
-    const all = this.loadAllRunsRaw();
+  loadRecentRuns(limit = 10, workingDir) {
+    const all = this.loadAllRunsRaw(workingDir);
     if (all.length === 0) return [];
     return all.slice(-Math.max(1, limit)).reverse();
   }
-  loadAllRunsRaw() {
+  getHistoryCount(workingDir) {
+    return this.loadAllRunsRaw(workingDir).length;
+  }
+  clearHistory(workingDir) {
     try {
-      if (!import_node_fs.default.existsSync(this.historyPath)) {
+      const targetPath = this.getHistoryPath(workingDir);
+      if (import_node_fs.default.existsSync(targetPath)) {
+        import_node_fs.default.unlinkSync(targetPath);
+      }
+      return true;
+    } catch (err) {
+      console.error("[bimo] Failed to clear run history:", err);
+      return false;
+    }
+  }
+  loadAllRunsRaw(workingDir) {
+    try {
+      const targetPath = this.getHistoryPath(workingDir);
+      if (!import_node_fs.default.existsSync(targetPath)) {
         return [];
       }
-      const lines = import_node_fs.default.readFileSync(this.historyPath, "utf8").split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+      const lines = import_node_fs.default.readFileSync(targetPath, "utf8").split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
       const records = [];
       for (const line of lines) {
         try {
@@ -17559,16 +17687,16 @@ function parseCollaborateRound2(raw) {
   const obj = extractJsonObject(raw);
   if (!obj) {
     return {
-      agreed: true,
-      edits: [],
-      mergedPlan: [raw.trim().slice(0, 600)],
+      agreed: false,
+      edits: ["Collaborator output did not contain valid JSON"],
+      mergedPlan: raw.trim() ? [raw.trim().slice(0, 600)] : [],
       gptSubtasks: [],
       geminiSubtasks: [],
-      finalAnswer: raw.trim()
+      finalAnswer: void 0
     };
   }
   return {
-    agreed: Boolean(obj.agreed ?? true),
+    agreed: obj.agreed === true,
     edits: toStringArray(obj.edits),
     mergedPlan: toStringArray(obj.mergedPlan ?? obj.plan),
     gptSubtasks: toStringArray(obj.gptSubtasks),
@@ -17579,21 +17707,46 @@ function parseCollaborateRound2(raw) {
 function parseReviewVerdict(raw) {
   const obj = extractJsonObject(raw);
   if (!obj) {
-    const isRevise = /\bREVISE\b|打回|不通过|修改/i.test(raw);
     return {
-      verdict: isRevise ? "REVISE" : "PASS",
-      issues: isRevise ? [raw.trim().slice(0, 300)] : [],
-      fixes: isRevise ? [raw.trim().slice(0, 300)] : [],
-      finalSummary: !isRevise ? raw.trim() : void 0
+      verdict: "INVALID",
+      issues: ["Reviewer response missing valid JSON object"],
+      fixes: ['Output strict JSON with "verdict": "PASS" | "REVISE"'],
+      finalSummary: void 0
     };
   }
-  const verdictRaw = String(obj.verdict ?? "").toUpperCase();
-  const verdict = verdictRaw === "REVISE" ? "REVISE" : "PASS";
+  const verdictRaw = typeof obj.verdict === "string" ? obj.verdict.trim().toUpperCase() : "";
+  const issues = toStringArray(obj.issues);
+  const fixes = toStringArray(obj.fixes);
+  const finalSummary = typeof obj.finalSummary === "string" ? obj.finalSummary.trim() : void 0;
+  if (verdictRaw === "PASS") {
+    if (issues.length > 0) {
+      return {
+        verdict: "REVISE",
+        issues,
+        fixes: fixes.length > 0 ? fixes : issues,
+        finalSummary
+      };
+    }
+    return {
+      verdict: "PASS",
+      issues: [],
+      fixes,
+      finalSummary
+    };
+  }
+  if (verdictRaw === "REVISE") {
+    return {
+      verdict: "REVISE",
+      issues: issues.length > 0 ? issues : ["Reviewer requested revision"],
+      fixes,
+      finalSummary
+    };
+  }
   return {
-    verdict,
-    issues: toStringArray(obj.issues),
-    fixes: toStringArray(obj.fixes),
-    finalSummary: typeof obj.finalSummary === "string" ? obj.finalSummary.trim() : void 0
+    verdict: "INVALID",
+    issues: [`Unrecognized reviewer verdict: ${verdictRaw || "(empty)"}`],
+    fixes: fixes.length > 0 ? fixes : ['Return strict JSON with "verdict": "PASS" or "REVISE"'],
+    finalSummary
   };
 }
 function buildCompactTaskBlock(task, contextBrief) {
@@ -17646,6 +17799,8 @@ function splitSubtasks(card, task) {
 async function runOrchestration(input) {
   const startedAt = Date.now();
   const { task, contextBrief, config: config2, runner } = input;
+  const ceilingConfig = config2;
+  const readOnlyConfig = withReadOnlyPermissions(config2);
   const runId = makeRunId();
   const steps = [];
   const compactTask = buildCompactTaskBlock(task, contextBrief);
@@ -17658,7 +17813,8 @@ async function runOrchestration(input) {
         effort,
         prompt: compactTask
       },
-      config2
+      ceilingConfig,
+      ceilingConfig
     );
     steps.push({
       stage: "normal",
@@ -17710,51 +17866,59 @@ async function runOrchestration(input) {
     if (activeExecutors.length === 1) {
       const exec = activeExecutors[0];
       const execLabel = modelLabel(exec.provider, exec.slot.model);
-      const outputs = await Promise.all(
-        approvedCards.map(async (item, idx) => {
-          const planText = formatPlanText(item.card);
-          const prompt = `${compactTask}
+      const runSingleExec = async (item, idx) => {
+        const planText = formatPlanText(item.card);
+        const prompt = `${compactTask}
 
 \u5DF2\u6279\u51C6\u7684\u51B3\u7B56\u89C4\u5212\uFF08\u6765\u81EA ${item.sourceTitle}\uFF09\uFF1A
 ${planText}
 
 \u8BF7\u6309\u4E0A\u8FF0\u89C4\u5212\u76F4\u63A5\u5B8C\u6210\u6700\u7EC8\u4EA4\u4ED8\u5185\u5BB9\uFF0C\u8BED\u8A00\u81EA\u7136\u4E25\u8C28\u3002`;
-          const res = await runner.run(
-            {
-              provider: exec.provider,
-              model: exec.slot.model,
-              effort: exec.slot.effort,
-              prompt
-            },
-            config2
-          );
-          steps.push({
-            stage: "execution",
+        const res = await runner.run(
+          {
             provider: exec.provider,
             model: exec.slot.model,
             effort: exec.slot.effort,
-            role: `\u6267\u884C\u8005 (${item.sourceTitle})`,
-            round: 1,
-            durationMs: res.durationMs,
-            summary: res.text.slice(0, 120)
-          });
-          return {
-            id: `exec_${exec.provider}_${idx}`,
-            title: approvedCards.length > 1 ? `${execLabel} \xB7 \u6267\u884C\u300C${item.sourceTitle}\u300D\u65B9\u6848` : `${execLabel} \u4EA4\u4ED8\u6210\u679C`,
-            providerLabel: providerName(exec.provider),
-            model: exec.slot.model,
-            effort: exec.slot.effort,
-            content: res.text
-          };
-        })
-      );
-      return outputs;
+            prompt
+          },
+          ceilingConfig,
+          ceilingConfig
+        );
+        steps.push({
+          stage: "execution",
+          provider: exec.provider,
+          model: exec.slot.model,
+          effort: exec.slot.effort,
+          role: `\u6267\u884C\u8005 (${item.sourceTitle})`,
+          round: 1,
+          durationMs: res.durationMs,
+          summary: res.text.slice(0, 120)
+        });
+        return {
+          id: `exec_${exec.provider}_${idx}`,
+          title: approvedCards.length > 1 ? `${execLabel} \xB7 \u6267\u884C\u300C${item.sourceTitle}\u300D\u65B9\u6848` : `${execLabel} \u4EA4\u4ED8\u6210\u679C`,
+          providerLabel: providerName(exec.provider),
+          model: exec.slot.model,
+          effort: exec.slot.effort,
+          content: res.text
+        };
+      };
+      if (approvedCards.length > 1 && isWritablePermission(ceilingConfig.permissions)) {
+        const outputs = [];
+        for (let idx = 0; idx < approvedCards.length; idx++) {
+          outputs.push(await runSingleExec(approvedCards[idx], idx));
+        }
+        return outputs;
+      }
+      return Promise.all(approvedCards.map((item, idx) => runSingleExec(item, idx)));
     }
     const gptExec = activeExecutors.find((e) => e.provider === "gpt");
     const geminiExec = activeExecutors.find((e) => e.provider === "gemini");
     const gptLabel = modelLabel("gpt", gptExec.slot.model);
     const geminiLabel = modelLabel("gemini", geminiExec.slot.model);
+    const writableWorkspace = isWritablePermission(ceilingConfig.permissions);
     if (config2.executionStrategy === "compare") {
+      const compareExecConfig = writableWorkspace ? readOnlyConfig : ceilingConfig;
       const results = [];
       for (let i = 0; i < approvedCards.length; i++) {
         const item = approvedCards[i];
@@ -17768,7 +17932,8 @@ ${planText}
         const [gptRes, geminiRes] = await Promise.all([
           runner.run(
             { provider: "gpt", model: gptExec.slot.model, effort: gptExec.slot.effort, prompt },
-            config2
+            compareExecConfig,
+            ceilingConfig
           ),
           runner.run(
             {
@@ -17777,7 +17942,8 @@ ${planText}
               effort: geminiExec.slot.effort,
               prompt
             },
-            config2
+            compareExecConfig,
+            ceilingConfig
           )
         ]);
         steps.push(
@@ -17824,10 +17990,33 @@ ${planText}
       }
       return results;
     }
-    const splitOutputs = await Promise.all(
-      approvedCards.map(async (item, idx) => {
-        const { gptTask, geminiTask } = splitSubtasks(item.card, task);
-        const [gptRes, geminiRes] = await Promise.all([
+    const runSplitItem = async (item, idx) => {
+      const { gptTask, geminiTask } = splitSubtasks(item.card, task);
+      let gptRes;
+      let geminiRes;
+      if (writableWorkspace) {
+        gptRes = await runner.run(
+          {
+            provider: "gpt",
+            model: gptExec.slot.model,
+            effort: gptExec.slot.effort,
+            prompt: gptTask
+          },
+          ceilingConfig,
+          ceilingConfig
+        );
+        geminiRes = await runner.run(
+          {
+            provider: "gemini",
+            model: geminiExec.slot.model,
+            effort: geminiExec.slot.effort,
+            prompt: geminiTask
+          },
+          ceilingConfig,
+          ceilingConfig
+        );
+      } else {
+        [gptRes, geminiRes] = await Promise.all([
           runner.run(
             {
               provider: "gpt",
@@ -17835,7 +18024,8 @@ ${planText}
               effort: gptExec.slot.effort,
               prompt: gptTask
             },
-            config2
+            ceilingConfig,
+            ceilingConfig
           ),
           runner.run(
             {
@@ -17844,48 +18034,56 @@ ${planText}
               effort: geminiExec.slot.effort,
               prompt: geminiTask
             },
-            config2
+            ceilingConfig,
+            ceilingConfig
           )
         ]);
-        steps.push(
-          {
-            stage: "execution",
-            provider: "gpt",
-            model: gptExec.slot.model,
-            effort: gptExec.slot.effort,
-            role: "\u667A\u80FD\u62C6\u5355 \xB7 \u903B\u8F91/\u6838\u67E5\u5206\u652F",
-            round: 1,
-            durationMs: gptRes.durationMs,
-            summary: gptRes.text.slice(0, 100)
-          },
-          {
-            stage: "execution",
-            provider: "gemini",
-            model: geminiExec.slot.model,
-            effort: geminiExec.slot.effort,
-            role: "\u667A\u80FD\u62C6\u5355 \xB7 \u6574\u5408/\u8868\u8FBE\u5206\u652F",
-            round: 1,
-            durationMs: geminiRes.durationMs,
-            summary: geminiRes.text.slice(0, 100)
-          }
-        );
-        const combined = [
-          `### 1. ${gptLabel}\uFF08\u4E25\u8C28\u903B\u8F91\u4E0E\u6838\u5FC3\u5B50\u4EFB\u52A1\uFF09
+      }
+      steps.push(
+        {
+          stage: "execution",
+          provider: "gpt",
+          model: gptExec.slot.model,
+          effort: gptExec.slot.effort,
+          role: "\u667A\u80FD\u62C6\u5355 \xB7 \u903B\u8F91/\u6838\u67E5\u5206\u652F",
+          round: 1,
+          durationMs: gptRes.durationMs,
+          summary: gptRes.text.slice(0, 100)
+        },
+        {
+          stage: "execution",
+          provider: "gemini",
+          model: geminiExec.slot.model,
+          effort: geminiExec.slot.effort,
+          role: "\u667A\u80FD\u62C6\u5355 \xB7 \u6574\u5408/\u8868\u8FBE\u5206\u652F",
+          round: 1,
+          durationMs: geminiRes.durationMs,
+          summary: geminiRes.text.slice(0, 100)
+        }
+      );
+      const combined = [
+        `### 1. ${gptLabel}\uFF08\u4E25\u8C28\u903B\u8F91\u4E0E\u6838\u5FC3\u5B50\u4EFB\u52A1\uFF09
 ${gptRes.text}`,
-          `### 2. ${geminiLabel}\uFF08\u7EFC\u5408\u6574\u5408\u4E0E\u8868\u8FBE\u5B50\u4EFB\u52A1\uFF09
+        `### 2. ${geminiLabel}\uFF08\u7EFC\u5408\u6574\u5408\u4E0E\u8868\u8FBE\u5B50\u4EFB\u52A1\uFF09
 ${geminiRes.text}`
-        ].join("\n\n---\n\n");
-        return {
-          id: `exec_split_${idx}`,
-          title: approvedCards.length > 1 ? `\u53CC\u6267\u884C\u62C6\u5355\u6210\u679C\uFF08${item.sourceTitle}\uFF09` : `\u53CC\u6267\u884C\u62C6\u5355\u5E76\u884C\u6210\u679C\uFF08${gptLabel} + ${geminiLabel}\uFF09`,
-          providerLabel: "GPT + Gemini",
-          model: `${gptExec.slot.model} + ${geminiExec.slot.model}`,
-          effort: `${gptExec.slot.effort}/${geminiExec.slot.effort}`,
-          content: combined
-        };
-      })
-    );
-    return splitOutputs;
+      ].join("\n\n---\n\n");
+      return {
+        id: `exec_split_${idx}`,
+        title: approvedCards.length > 1 ? `\u53CC\u6267\u884C\u62C6\u5355\u6210\u679C\uFF08${item.sourceTitle}\uFF09` : `\u53CC\u6267\u884C\u62C6\u5355\u6210\u679C\uFF08${gptLabel} + ${geminiLabel}\uFF09`,
+        providerLabel: "GPT + Gemini",
+        model: `${gptExec.slot.model} + ${geminiExec.slot.model}`,
+        effort: `${gptExec.slot.effort}/${geminiExec.slot.effort}`,
+        content: combined
+      };
+    };
+    if (writableWorkspace) {
+      const splitOutputs = [];
+      for (let idx = 0; idx < approvedCards.length; idx++) {
+        splitOutputs.push(await runSplitItem(approvedCards[idx], idx));
+      }
+      return splitOutputs;
+    }
+    return Promise.all(approvedCards.map((item, idx) => runSplitItem(item, idx)));
   };
   if (activeDecisions.length === 1) {
     const sole = activeDecisions[0];
@@ -17898,7 +18096,8 @@ ${geminiRes.text}`
           effort: sole.slot.effort,
           prompt: compactTask
         },
-        config2
+        ceilingConfig,
+        ceilingConfig
       );
       steps.push({
         stage: "decision",
@@ -17943,7 +18142,8 @@ ${geminiRes.text}`
         effort: sole.slot.effort,
         prompt: planPrompt
       },
-      config2
+      readOnlyConfig,
+      ceilingConfig
     );
     const card = parseDecisionCard(decRes.text);
     steps.push({
@@ -17989,7 +18189,8 @@ ${geminiRes.text}`
           effort: first.slot.effort,
           prompt: isolatedPrompt
         },
-        config2
+        readOnlyConfig,
+        ceilingConfig
       ),
       runner.run(
         {
@@ -17998,7 +18199,8 @@ ${geminiRes.text}`
           effort: second.slot.effort,
           prompt: isolatedPrompt
         },
-        config2
+        readOnlyConfig,
+        ceilingConfig
       )
     ]);
     steps.push(
@@ -18081,11 +18283,13 @@ ${geminiRes.text}`
     const [r1A, r1B] = await Promise.all([
       runner.run(
         { provider: first.provider, model: first.slot.model, effort: first.slot.effort, prompt: r1Prompt },
-        config2
+        readOnlyConfig,
+        ceilingConfig
       ),
       runner.run(
         { provider: second.provider, model: second.slot.model, effort: second.slot.effort, prompt: r1Prompt },
-        config2
+        readOnlyConfig,
+        ceilingConfig
       )
     ]);
     const cardA = parseDecisionCard(r1A.text);
@@ -18129,7 +18333,8 @@ ${geminiRes.text}`
             effort: first.slot.effort,
             prompt: makeR2Prompt(cardA, secondLabel, cardB)
           },
-          config2
+          readOnlyConfig,
+          ceilingConfig
         ),
         runner.run(
           {
@@ -18138,7 +18343,8 @@ ${geminiRes.text}`
             effort: second.slot.effort,
             prompt: makeR2Prompt(cardB, firstLabel, cardA)
           },
-          config2
+          readOnlyConfig,
+          ceilingConfig
         )
       ]);
       const parsedR2A = parseCollaborateRound2(r2A.text);
@@ -18190,7 +18396,8 @@ ${geminiRes.text}`
             effort: first.slot.effort,
             prompt: tieBreakPrompt
           },
-          config2
+          readOnlyConfig,
+          ceilingConfig
         );
         consensusCard = parseDecisionCard(r3.text);
         steps.push({
@@ -18285,7 +18492,8 @@ ${currentDraft}
           effort: worker.slot.effort,
           prompt: workerPrompt
         },
-        config2
+        readOnlyConfig,
+        ceilingConfig
       );
       currentDraft = workerRes.text;
       steps.push({
@@ -18313,7 +18521,8 @@ ${currentDraft}
           effort: reviewer.slot.effort,
           prompt: auditPrompt
         },
-        config2
+        readOnlyConfig,
+        ceilingConfig
       );
       const verdict = parseReviewVerdict(auditRes.text);
       steps.push({
@@ -18333,7 +18542,7 @@ ${currentDraft}
       }
       approved = false;
       lastFixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
-      reviewerComment = `\u5F85\u4FEE\u6B63\uFF1A${lastFixes.join("\uFF1B")}`;
+      reviewerComment = `${verdict.verdict === "INVALID" ? "\u5BA1\u67E5\u8F93\u51FA\u65E0\u6548" : "\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
     }
   } else {
     const workerPrompt = `${compactTask}
@@ -18347,7 +18556,8 @@ ${currentDraft}
         effort: worker.slot.effort,
         prompt: workerPrompt
       },
-      config2
+      readOnlyConfig,
+      ceilingConfig
     );
     currentDraft = workerRes.text;
     steps.push({
@@ -18391,6 +18601,34 @@ ${currentDraft}`;
       totalDurationMs: Date.now() - startedAt
     };
   }
+  if (config2.maxRounds >= 2 && !approved) {
+    return {
+      runId,
+      timestamp: Date.now(),
+      topology,
+      orchestratorEnabled: true,
+      decisionMode: "supervise",
+      executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
+      approved: false,
+      reviewerComment,
+      deliverables: [
+        {
+          id: "supervise_precheck_rejected",
+          title: `\u76D1\u7763\u9884\u5BA1\u672A\u901A\u8FC7\uFF08\u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel}\uFF09`,
+          providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
+          model: worker.slot.model,
+          effort: worker.slot.effort,
+          content: `> \u26A0\uFE0F \u6267\u884C\u524D\u65B9\u6848\u5BA1\u67E5\u672A\u901A\u8FC7\uFF08${reviewerComment}\uFF09\uFF0C\u5DF2\u6309\u76D1\u7763\u95E8\u7981\u963B\u65AD\uFF0C\u672A\u8C03\u7528\u6267\u884C\u5C42\u3002
+
+---
+
+${currentDraft}`
+        }
+      ],
+      steps,
+      totalDurationMs: Date.now() - startedAt
+    };
+  }
   const planCard = parseDecisionCard(currentDraft);
   const execDeliverables = await runExecutorStage([{ sourceTitle: workerLabel, card: planCard }]);
   const combinedExecBody = execDeliverables.map((d) => execDeliverables.length > 1 ? `## ${d.title}
@@ -18411,7 +18649,8 @@ ${combinedExecBody}
       effort: reviewer.slot.effort,
       prompt: finalGatePrompt
     },
-    config2
+    readOnlyConfig,
+    ceilingConfig
   );
   const gateVerdict = parseReviewVerdict(gateRes.text);
   steps.push({
@@ -18729,11 +18968,22 @@ function buildAgyExecArgs(resolvedModel, effort, promptArg, config2) {
   ];
 }
 var CliModelRunner = class {
-  async run(req, config2) {
-    if (req.provider === "gpt") {
-      return this.runCodex(req, config2);
+  async run(req, config2, ceilingConfig) {
+    if (!config2.active || ceilingConfig && !ceilingConfig.active) {
+      throw new RunnerError(
+        "PERMISSION_DENIED",
+        req.provider,
+        "BiMo is Off; CLI invocation denied."
+      );
     }
-    return this.runAgy(req, config2);
+    const clampedConfig = ceilingConfig ? {
+      ...config2,
+      permissions: enforcePermissionCeiling(config2.permissions, ceilingConfig.permissions)
+    } : config2;
+    if (req.provider === "gpt") {
+      return this.runCodex(req, clampedConfig);
+    }
+    return this.runAgy(req, clampedConfig);
   }
   async runCodex(req, config2) {
     const codexPath = resolveBinary("codex");
@@ -18741,7 +18991,7 @@ var CliModelRunner = class {
       throw new RunnerError(
         "CODEX_NOT_INSTALLED",
         "gpt",
-        `\u672A\u68C0\u6D4B\u5230 codex CLI\u3002${CODEX_INSTALL_HINT}`
+        `codex CLI not found. ${CODEX_INSTALL_HINT}`
       );
     }
     const resolvedModel = resolveConfiguredModel(req.model, config2);
@@ -18749,8 +18999,10 @@ var CliModelRunner = class {
       import_node_os2.default.tmpdir(),
       `bimo-codex-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`
     );
-    const eff = resolveEffectivePermissions(config2.permissions);
-    const args = buildCodexExecArgs(resolvedModel, req.effort, tmpOutFile, config2);
+    const safePerms = enforcePermissionCeiling(config2.permissions, config2.permissions);
+    const safeConfig = { ...config2, permissions: safePerms };
+    const eff = resolveEffectivePermissions(safePerms);
+    const args = buildCodexExecArgs(resolvedModel, req.effort, tmpOutFile, safeConfig);
     const started = Date.now();
     try {
       const { resultPromise } = spawnBinary(codexPath, args, {
@@ -18767,13 +19019,15 @@ var CliModelRunner = class {
       if (!outputText) {
         outputText = stdout.trim();
       }
-      if (exitCode !== 0 && !outputText) {
-        const errDetail = stderr.trim() || stdout.trim() || `exit code ${exitCode}`;
+      if (exitCode !== 0 || !outputText) {
+        const errDetail = sanitizePathText(
+          stderr.trim() || stdout.trim() || `exit code ${exitCode}`
+        );
         const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
         throw new RunnerError(
           isAuth ? "UNAUTHENTICATED" : "EXECUTION_FAILED",
           "gpt",
-          `Codex \u8C03\u7528\u5931\u8D25 (${resolvedModel}): ${errDetail.slice(0, 400)}`
+          `Codex failed (${resolvedModel}, exit ${exitCode}): ${errDetail.slice(0, 400)}`
         );
       }
       return {
@@ -18783,9 +19037,9 @@ var CliModelRunner = class {
       };
     } catch (err) {
       if (err instanceof RunnerError) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
       const code = /timed out/i.test(msg) ? "TIMEOUT" : "EXECUTION_FAILED";
-      throw new RunnerError(code, "gpt", `Codex \u6267\u884C\u5F02\u5E38 (${resolvedModel}): ${msg}`);
+      throw new RunnerError(code, "gpt", `Codex execution error (${resolvedModel}): ${msg}`);
     } finally {
       try {
         if (import_node_fs2.default.existsSync(tmpOutFile)) {
@@ -18801,62 +19055,75 @@ var CliModelRunner = class {
       throw new RunnerError(
         "AGY_NOT_INSTALLED",
         "gemini",
-        `\u672A\u68C0\u6D4B\u5230 agy CLI\uFF0C\u65E0\u6CD5\u72EC\u7ACB\u8C03\u7528 ${req.model}\u3002${AGY_INSTALL_HINT}`
+        `agy CLI not found; cannot invoke ${req.model}. ${AGY_INSTALL_HINT}`
       );
     }
     const resolvedModel = resolveAgyModelSlug(req.model, req.effort, config2);
-    const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(agyPath);
-    const useStdin = isWinCmd || req.prompt.length > 1e4;
-    const eff = resolveEffectivePermissions(config2.permissions);
-    const promptArg = useStdin ? "Follow the prompt provided on stdin strictly and concisely." : req.prompt;
-    const args = buildAgyExecArgs(resolvedModel, req.effort, promptArg, config2);
+    const safePerms = enforcePermissionCeiling(config2.permissions, config2.permissions);
+    const safeConfig = { ...config2, permissions: safePerms };
+    const eff = resolveEffectivePermissions(safePerms);
+    const promptArg = "Follow the prompt provided on stdin strictly and concisely.";
+    const args = buildAgyExecArgs(resolvedModel, req.effort, promptArg, safeConfig);
     const started = Date.now();
     try {
       const { resultPromise } = spawnBinary(agyPath, args, {
         cwd: eff.workingDir && import_node_fs2.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
-        stdinText: useStdin ? req.prompt : "",
+        stdinText: req.prompt,
         timeoutMs: req.timeoutMs ?? 18e4
       });
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;
-      const parsedText = extractAgyOutput(stdout);
-      if (exitCode !== 0 && !parsedText) {
-        const errDetail = stderr.trim() || stdout.trim() || `exit code ${exitCode}`;
+      const agyResult = parseAgyJsonResult(stdout);
+      if (exitCode !== 0 || agyResult.isError || !agyResult.text) {
+        const errDetail = sanitizePathText(
+          agyResult.errorDetail || stderr.trim() || stdout.trim() || `exit code ${exitCode}`
+        );
         const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
         throw new RunnerError(
           isAuth ? "UNAUTHENTICATED" : "EXECUTION_FAILED",
           "gemini",
-          `Antigravity CLI \u8C03\u7528\u5931\u8D25 (${resolvedModel}): ${errDetail.slice(0, 400)}`
+          `Antigravity CLI failed (${resolvedModel}, exit ${exitCode}): ${errDetail.slice(0, 400)}`
         );
       }
       return {
-        text: parsedText || stdout.trim(),
+        text: agyResult.text,
         durationMs,
         resolvedModel
       };
     } catch (err) {
       if (err instanceof RunnerError) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
       const code = /timed out/i.test(msg) ? "TIMEOUT" : "EXECUTION_FAILED";
-      throw new RunnerError(code, "gemini", `Antigravity CLI \u6267\u884C\u5F02\u5E38 (${resolvedModel}): ${msg}`);
+      throw new RunnerError(code, "gemini", `Antigravity CLI error (${resolvedModel}): ${msg}`);
     }
   }
 };
-function extractAgyOutput(stdout) {
+function parseAgyJsonResult(stdout) {
   const trimmed = stdout.trim();
-  if (!trimmed) return "";
+  if (!trimmed) {
+    return { text: "", isError: false };
+  }
   try {
     const parsed = JSON.parse(trimmed);
+    const statusStr = typeof parsed.status === "string" ? parsed.status.trim().toUpperCase() : "";
+    const rawError = typeof parsed.error === "string" ? parsed.error.trim() : parsed.error && typeof parsed.error === "object" ? JSON.stringify(parsed.error) : "";
+    const hasErrorFlag = parsed.is_error === true || Boolean(rawError) || statusStr.length > 0 && !["SUCCESS", "OK", "COMPLETED"].includes(statusStr);
     const candidate = parsed.response ?? parsed.text ?? parsed.result ?? parsed.content ?? parsed.output ?? parsed.message;
+    let text = "";
     if (typeof candidate === "string") {
-      return candidate.trim();
+      text = candidate.trim();
+    } else if (Array.isArray(candidate)) {
+      text = candidate.map((part) => typeof part === "string" ? part : JSON.stringify(part)).join("\n").trim();
+    } else if (!hasErrorFlag) {
+      text = trimmed;
     }
-    if (Array.isArray(candidate)) {
-      return candidate.map((part) => typeof part === "string" ? part : JSON.stringify(part)).join("\n").trim();
-    }
-    return trimmed;
+    return {
+      text,
+      isError: hasErrorFlag,
+      errorDetail: hasErrorFlag ? rawError || text || `status=${statusStr}` : void 0
+    };
   } catch {
-    return trimmed;
+    return { text: trimmed, isError: false };
   }
 }
 
@@ -19344,10 +19611,18 @@ ${item.content}`;
 ${body}`;
 }
 function mergeConfig(base, override) {
-  if (!override) return base;
+  const lockedPermissions = enforcePermissionCeiling(base.permissions, base.permissions);
+  if (!override) {
+    return {
+      ...base,
+      permissions: lockedPermissions
+    };
+  }
   return normalizeConfig({
     ...base,
     ...override,
+    active: base.active,
+    saveHistory: base.saveHistory,
     normal: { ...base.normal, ...override.normal ?? {} },
     decisionModels: {
       gpt: { ...base.decisionModels.gpt, ...override.decisionModels?.gpt ?? {} },
@@ -19357,22 +19632,30 @@ function mergeConfig(base, override) {
       gpt: { ...base.executionModels.gpt, ...override.executionModels?.gpt ?? {} },
       gemini: { ...base.executionModels.gemini, ...override.executionModels?.gemini ?? {} }
     },
-    permissions: { ...base.permissions, ...override.permissions ?? {} },
+    permissions: lockedPermissions,
     modelAliases: { ...base.modelAliases, ...override.modelAliases ?? {} }
   });
 }
-async function buildPanelState(store, forceQuotas = false) {
+async function buildUiPanelState(store, forceQuotas = false) {
   const config2 = store.loadConfig();
   const env = checkEnvironment();
-  const quotas = await getDualQuotas(store, forceQuotas);
-  const recentRuns = store.loadRecentRuns(8);
+  const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
+  const historyCount = store.getHistoryCount(config2.permissions.workingDir);
   return {
     config: config2,
-    summary: summarizeConfig(config2),
+    summary: summarizeConfig(config2, { includeWorkingDir: true }),
     quotas,
     env,
-    recentRuns,
-    dataDir: store.dataDir
+    historyCount
+  };
+}
+function buildModelSafePanelState(state) {
+  return {
+    config: sanitizeConfigForModel(state.config),
+    summary: summarizeConfig(state.config, { includeWorkingDir: false }),
+    quotas: sanitizeQuotasForModel(state.quotas),
+    env: sanitizeEnvForModel(state.env),
+    historyCount: state.historyCount
   };
 }
 function createBiMoServer(store) {
@@ -19380,7 +19663,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "1.1.1"
+      version: "1.2.0"
     },
     {
       capabilities: {
@@ -19570,6 +19853,29 @@ function createBiMoServer(store) {
             ui: { visibility: ["app"] },
             "openai/widgetAccessible": true
           }
+        },
+        {
+          name: "app_get_history",
+          description: "Load workspace-scoped BiMo run history strictly inside the UI panel.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              limit: { type: "number" }
+            }
+          },
+          _meta: {
+            ui: { visibility: ["app"] },
+            "openai/widgetAccessible": true
+          }
+        },
+        {
+          name: "app_clear_history",
+          description: "Clear workspace-scoped BiMo run history from the UI panel.",
+          inputSchema: { type: "object", properties: {} },
+          _meta: {
+            ui: { visibility: ["app"] },
+            "openai/widgetAccessible": true
+          }
         }
       ]
     };
@@ -19578,21 +19884,22 @@ function createBiMoServer(store) {
     const { name, arguments: args = {} } = request.params;
     try {
       if (name === "open_panel") {
-        const state = await buildPanelState(store, false);
+        const uiState = await buildUiPanelState(store, false);
+        const safeState = buildModelSafePanelState(uiState);
         return {
           content: [
             {
               type: "text",
-              text: `BiMo panel ready. ${state.summary}`
+              text: `BiMo panel ready. ${safeState.summary}`
             }
           ],
-          structuredContent: state
+          structuredContent: safeState
         };
       }
       if (name === "get_active_config") {
         const config2 = store.loadConfig();
-        const env = checkEnvironment();
-        const summary = summarizeConfig(config2);
+        const env = sanitizeEnvForModel(checkEnvironment());
+        const summary = summarizeConfig(config2, { includeWorkingDir: false });
         return {
           content: [
             {
@@ -19601,10 +19908,26 @@ function createBiMoServer(store) {
 CLI: codex=${env.codex.installed ? "ok" : "missing"}, agy=${env.agy.installed ? "ok" : "missing"}`
             }
           ],
-          structuredContent: { config: config2, summary, env }
+          structuredContent: {
+            config: sanitizeConfigForModel(config2),
+            summary,
+            env
+          }
         };
       }
       if (name === "invoke_single_model") {
+        const config2 = store.loadConfig();
+        if (!config2.active) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "BiMo is currently Off (active=false). Turn BiMo Active in the control panel before invoking models."
+              }
+            ]
+          };
+        }
         const provider = args.provider === "gemini" ? "gemini" : "gpt";
         const model = typeof args.model === "string" && args.model ? args.model : provider === "gpt" ? "gpt-6.3-astra" : "Gemini 4 Neon";
         const effort = normalizeEffort(
@@ -19617,8 +19940,7 @@ CLI: codex=${env.codex.installed ? "ok" : "missing"}, agy=${env.agy.installed ? 
         const fullPrompt = sys ? `${sys}
 
 ${userPrompt}` : userPrompt;
-        const config2 = store.loadConfig();
-        const res = await runner.run({ provider, model, effort, prompt: fullPrompt }, config2);
+        const res = await runner.run({ provider, model, effort, prompt: fullPrompt }, config2, config2);
         return {
           content: [{ type: "text", text: res.text }],
           structuredContent: {
@@ -19631,15 +19953,27 @@ ${userPrompt}` : userPrompt;
         };
       }
       if (name === "run_orchestration") {
+        const baseConfig = store.loadConfig();
+        if (!baseConfig.active) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "BiMo is currently Off (active=false). Turn BiMo Active in the control panel before running orchestration."
+              }
+            ]
+          };
+        }
         const task = typeof args.task === "string" ? args.task.trim() : "";
         if (!task) {
           return {
             isError: true,
-            content: [{ type: "text", text: "\u7F3A\u5C11\u5FC5\u586B\u53C2\u6570 task\u3002" }]
+            content: [{ type: "text", text: "Missing required parameter: task." }]
           };
         }
-        const contextBrief = typeof args.context_brief === "string" ? args.context_brief.trim() : void 0;
-        const baseConfig = store.loadConfig();
+        const rawBrief = typeof args.context_brief === "string" ? args.context_brief.trim() : "";
+        const contextBrief = rawBrief ? rawBrief.slice(0, MAX_CONTEXT_BRIEF_CHARS) : void 0;
         const override = args.override_config && typeof args.override_config === "object" ? args.override_config : null;
         const activeConfig = mergeConfig(baseConfig, override);
         const result = await runOrchestration({
@@ -19648,28 +19982,31 @@ ${userPrompt}` : userPrompt;
           config: activeConfig,
           runner
         });
-        const record2 = {
-          runId: result.runId,
-          timestamp: result.timestamp,
-          taskPreview: task.slice(0, 120),
-          topology: result.topology,
-          decisionMode: result.decisionMode,
-          approved: result.approved,
-          totalDurationMs: result.totalDurationMs,
-          deliverables: result.deliverables
-        };
-        store.appendRun(record2);
-        const state = await buildPanelState(store, false);
+        if (activeConfig.saveHistory) {
+          const record2 = {
+            runId: result.runId,
+            timestamp: result.timestamp,
+            taskPreview: task.slice(0, 120),
+            topology: result.topology,
+            decisionMode: result.decisionMode,
+            approved: result.approved,
+            totalDurationMs: result.totalDurationMs,
+            deliverables: result.deliverables
+          };
+          store.appendRun(record2, activeConfig.permissions.workingDir);
+        }
+        const uiState = await buildUiPanelState(store, false);
+        const safeState = buildModelSafePanelState(uiState);
         return {
           content: [{ type: "text", text: formatResultMarkdown(result) }],
           structuredContent: {
-            ...state,
+            ...safeState,
             latestResult: result
           }
         };
       }
       if (name === "app_get_state") {
-        const state = await buildPanelState(store, false);
+        const state = await buildUiPanelState(store, false);
         return {
           content: [{ type: "text", text: state.summary }],
           structuredContent: state
@@ -19678,14 +20015,18 @@ ${userPrompt}` : userPrompt;
       if (name === "app_save_config") {
         const rawCfg = args.config && typeof args.config === "object" ? args.config : {};
         const saved = store.saveConfig(rawCfg);
-        const summary = summarizeConfig(saved);
+        const summary = summarizeConfig(saved, { includeWorkingDir: true });
         return {
           content: [{ type: "text", text: summary }],
-          structuredContent: { config: saved, summary }
+          structuredContent: {
+            config: saved,
+            summary,
+            historyCount: store.getHistoryCount(saved.permissions.workingDir)
+          }
         };
       }
       if (name === "app_refresh_quotas") {
-        const quotas = await getDualQuotas(store, true);
+        const quotas = sanitizeQuotasForModel(await getDualQuotas(store, true));
         return {
           content: [{ type: "text", text: "Quotas refreshed." }],
           structuredContent: { quotas }
@@ -19698,27 +20039,53 @@ ${userPrompt}` : userPrompt;
           structuredContent: { env }
         };
       }
-      return {
-        isError: true,
-        content: [{ type: "text", text: `\u672A\u77E5\u5DE5\u5177: ${name}` }]
-      };
-    } catch (err) {
-      if (err instanceof RunnerError) {
-        const fallbackTip = err.code === "AGY_NOT_INSTALLED" ? '\n\n\u{1F4A1} **\u964D\u7EA7\u5EFA\u8BAE**\uFF1A\u7531\u4E8E\u5C1A\u672A\u5B89\u88C5 `agy` CLI\uFF0C\u82E5\u5F53\u524D\u8FD0\u884C\u5728 Antigravity \u5185\uFF0C\u5BBF\u4E3B Gemini \u6A21\u578B\u53EF\u5148\u7528 `invoke_single_model(provider="gpt", ...)` \u8C03\u7528 GPT \u4FA7\uFF0C\u518D\u7531\u5BBF\u4E3B Gemini \u672C\u8EAB\u5B8C\u6210\u5BF9\u7B49\u534F\u4F5C/\u5BF9\u6BD4/\u76D1\u7763\uFF1B\u6216\u5B89\u88C5 `agy` CLI \u89E3\u9501\u5168\u81EA\u52A8\u53CC\u5411\u8C03\u7528\u4E0E Gemini \u989D\u5EA6\u663E\u793A\u3002' : "";
+      if (name === "app_get_history") {
+        const cfg = store.loadConfig();
+        const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.min(50, Math.max(1, Math.round(args.limit))) : 8;
+        const recentRuns = store.loadRecentRuns(limit, cfg.permissions.workingDir);
         return {
-          isError: true,
-          content: [{ type: "text", text: `${err.message}${fallbackTip}` }],
+          content: [{ type: "text", text: `Loaded ${recentRuns.length} run(s).` }],
           structuredContent: {
-            errorCode: err.code,
-            provider: err.provider,
-            message: err.message
+            recentRuns,
+            historyCount: store.getHistoryCount(cfg.permissions.workingDir),
+            saveHistory: cfg.saveHistory
           }
         };
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      if (name === "app_clear_history") {
+        const cfg = store.loadConfig();
+        const cleared = store.clearHistory(cfg.permissions.workingDir);
+        return {
+          content: [{ type: "text", text: cleared ? "History cleared." : "Failed to clear history." }],
+          structuredContent: {
+            cleared,
+            recentRuns: [],
+            historyCount: store.getHistoryCount(cfg.permissions.workingDir)
+          }
+        };
+      }
       return {
         isError: true,
-        content: [{ type: "text", text: `\u6267\u884C\u51FA\u9519: ${msg}` }]
+        content: [{ type: "text", text: `Unknown tool: ${name}` }]
+      };
+    } catch (err) {
+      if (err instanceof RunnerError) {
+        const safeErrMsg = sanitizePathText(err.message);
+        const fallbackTip = err.code === "AGY_NOT_INSTALLED" ? '\n\n\u{1F4A1} Fallback tip: install `agy` CLI to unlock automated Gemini calls, or call `invoke_single_model(provider="gpt", ...)` when running inside Antigravity.' : "";
+        return {
+          isError: true,
+          content: [{ type: "text", text: `${safeErrMsg}${fallbackTip}` }],
+          structuredContent: {
+            errorCode: err.code,
+            provider: err.provider,
+            message: safeErrMsg
+          }
+        };
+      }
+      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Execution error: ${msg}` }]
       };
     }
   });
@@ -19742,5 +20109,6 @@ if (isDirectRun) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
-  createBiMoServer
+  createBiMoServer,
+  mergeConfig
 });

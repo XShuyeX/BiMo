@@ -10,6 +10,8 @@ import {
   getActiveExecutionSlots,
   getModelSpec,
   getTopologyTag,
+  isWritablePermission,
+  withReadOnlyPermissions,
 } from './types.js';
 
 export interface OrchestrateInput {
@@ -37,8 +39,8 @@ interface CollaborateRound2 {
   finalAnswer?: string;
 }
 
-interface ReviewVerdict {
-  verdict: 'PASS' | 'REVISE';
+export interface ReviewVerdict {
+  verdict: 'PASS' | 'REVISE' | 'INVALID';
   issues: string[];
   fixes: string[];
   finalSummary?: string;
@@ -107,20 +109,20 @@ function parseDecisionCard(raw: string): DecisionCard {
   };
 }
 
-function parseCollaborateRound2(raw: string): CollaborateRound2 {
+export function parseCollaborateRound2(raw: string): CollaborateRound2 {
   const obj = extractJsonObject<Record<string, unknown>>(raw);
   if (!obj) {
     return {
-      agreed: true,
-      edits: [],
-      mergedPlan: [raw.trim().slice(0, 600)],
+      agreed: false,
+      edits: ['Collaborator output did not contain valid JSON'],
+      mergedPlan: raw.trim() ? [raw.trim().slice(0, 600)] : [],
       gptSubtasks: [],
       geminiSubtasks: [],
-      finalAnswer: raw.trim(),
+      finalAnswer: undefined,
     };
   }
   return {
-    agreed: Boolean(obj.agreed ?? true),
+    agreed: obj.agreed === true,
     edits: toStringArray(obj.edits),
     mergedPlan: toStringArray(obj.mergedPlan ?? obj.plan),
     gptSubtasks: toStringArray(obj.gptSubtasks),
@@ -129,24 +131,53 @@ function parseCollaborateRound2(raw: string): CollaborateRound2 {
   };
 }
 
-function parseReviewVerdict(raw: string): ReviewVerdict {
+export function parseReviewVerdict(raw: string): ReviewVerdict {
   const obj = extractJsonObject<Record<string, unknown>>(raw);
   if (!obj) {
-    const isRevise = /\bREVISE\b|打回|不通过|修改/i.test(raw);
     return {
-      verdict: isRevise ? 'REVISE' : 'PASS',
-      issues: isRevise ? [raw.trim().slice(0, 300)] : [],
-      fixes: isRevise ? [raw.trim().slice(0, 300)] : [],
-      finalSummary: !isRevise ? raw.trim() : undefined,
+      verdict: 'INVALID',
+      issues: ['Reviewer response missing valid JSON object'],
+      fixes: ['Output strict JSON with "verdict": "PASS" | "REVISE"'],
+      finalSummary: undefined,
     };
   }
-  const verdictRaw = String(obj.verdict ?? '').toUpperCase();
-  const verdict: 'PASS' | 'REVISE' = verdictRaw === 'REVISE' ? 'REVISE' : 'PASS';
+  const verdictRaw = typeof obj.verdict === 'string' ? obj.verdict.trim().toUpperCase() : '';
+  const issues = toStringArray(obj.issues);
+  const fixes = toStringArray(obj.fixes);
+  const finalSummary =
+    typeof obj.finalSummary === 'string' ? obj.finalSummary.trim() : undefined;
+
+  if (verdictRaw === 'PASS') {
+    if (issues.length > 0) {
+      return {
+        verdict: 'REVISE',
+        issues,
+        fixes: fixes.length > 0 ? fixes : issues,
+        finalSummary,
+      };
+    }
+    return {
+      verdict: 'PASS',
+      issues: [],
+      fixes,
+      finalSummary,
+    };
+  }
+
+  if (verdictRaw === 'REVISE') {
+    return {
+      verdict: 'REVISE',
+      issues: issues.length > 0 ? issues : ['Reviewer requested revision'],
+      fixes,
+      finalSummary,
+    };
+  }
+
   return {
-    verdict,
-    issues: toStringArray(obj.issues),
-    fixes: toStringArray(obj.fixes),
-    finalSummary: typeof obj.finalSummary === 'string' ? obj.finalSummary.trim() : undefined,
+    verdict: 'INVALID',
+    issues: [`Unrecognized reviewer verdict: ${verdictRaw || '(empty)'}`],
+    fixes: fixes.length > 0 ? fixes : ['Return strict JSON with "verdict": "PASS" or "REVISE"'],
+    finalSummary,
   };
 }
 
@@ -196,6 +227,8 @@ function splitSubtasks(
 export async function runOrchestration(input: OrchestrateInput): Promise<OrchestrationResult> {
   const startedAt = Date.now();
   const { task, contextBrief, config, runner } = input;
+  const ceilingConfig = config;
+  const readOnlyConfig = withReadOnlyPermissions(config);
   const runId = makeRunId();
   const steps: ExecutionStepTrace[] = [];
   const compactTask = buildCompactTaskBlock(task, contextBrief);
@@ -210,7 +243,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         effort,
         prompt: compactTask,
       },
-      config,
+      ceilingConfig,
+      ceilingConfig,
     );
     steps.push({
       stage: 'normal',
@@ -271,43 +305,50 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     if (activeExecutors.length === 1) {
       const exec = activeExecutors[0];
       const execLabel = modelLabel(exec.provider, exec.slot.model);
-      const outputs = await Promise.all(
-        approvedCards.map(async (item, idx) => {
-          const planText = formatPlanText(item.card);
-          const prompt = `${compactTask}\n\n已批准的决策规划（来自 ${item.sourceTitle}）：\n${planText}\n\n请按上述规划直接完成最终交付内容，语言自然严谨。`;
-          const res = await runner.run(
-            {
-              provider: exec.provider,
-              model: exec.slot.model,
-              effort: exec.slot.effort,
-              prompt,
-            },
-            config,
-          );
-          steps.push({
-            stage: 'execution',
+      const runSingleExec = async (item: { sourceTitle: string; card: DecisionCard }, idx: number) => {
+        const planText = formatPlanText(item.card);
+        const prompt = `${compactTask}\n\n已批准的决策规划（来自 ${item.sourceTitle}）：\n${planText}\n\n请按上述规划直接完成最终交付内容，语言自然严谨。`;
+        const res = await runner.run(
+          {
             provider: exec.provider,
             model: exec.slot.model,
             effort: exec.slot.effort,
-            role: `执行者 (${item.sourceTitle})`,
-            round: 1,
-            durationMs: res.durationMs,
-            summary: res.text.slice(0, 120),
-          });
-          return {
-            id: `exec_${exec.provider}_${idx}`,
-            title:
-              approvedCards.length > 1
-                ? `${execLabel} · 执行「${item.sourceTitle}」方案`
-                : `${execLabel} 交付成果`,
-            providerLabel: providerName(exec.provider),
-            model: exec.slot.model,
-            effort: exec.slot.effort,
-            content: res.text,
-          };
-        }),
-      );
-      return outputs;
+            prompt,
+          },
+          ceilingConfig,
+          ceilingConfig,
+        );
+        steps.push({
+          stage: 'execution',
+          provider: exec.provider,
+          model: exec.slot.model,
+          effort: exec.slot.effort,
+          role: `执行者 (${item.sourceTitle})`,
+          round: 1,
+          durationMs: res.durationMs,
+          summary: res.text.slice(0, 120),
+        });
+        return {
+          id: `exec_${exec.provider}_${idx}`,
+          title:
+            approvedCards.length > 1
+              ? `${execLabel} · 执行「${item.sourceTitle}」方案`
+              : `${execLabel} 交付成果`,
+          providerLabel: providerName(exec.provider),
+          model: exec.slot.model,
+          effort: exec.slot.effort,
+          content: res.text,
+        };
+      };
+
+      if (approvedCards.length > 1 && isWritablePermission(ceilingConfig.permissions)) {
+        const outputs: DeliverableItem[] = [];
+        for (let idx = 0; idx < approvedCards.length; idx++) {
+          outputs.push(await runSingleExec(approvedCards[idx], idx));
+        }
+        return outputs;
+      }
+      return Promise.all(approvedCards.map((item, idx) => runSingleExec(item, idx)));
     }
 
     // 2 executors enabled (GPT + Gemini)
@@ -315,8 +356,11 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     const geminiExec = activeExecutors.find((e) => e.provider === 'gemini')!;
     const gptLabel = modelLabel('gpt', gptExec.slot.model);
     const geminiLabel = modelLabel('gemini', geminiExec.slot.model);
+    const writableWorkspace = isWritablePermission(ceilingConfig.permissions);
 
     if (config.executionStrategy === 'compare') {
+      // Two competing executors on a single workspace must stay read-only to prevent file races.
+      const compareExecConfig = writableWorkspace ? readOnlyConfig : ceilingConfig;
       const results: DeliverableItem[] = [];
       for (let i = 0; i < approvedCards.length; i++) {
         const item = approvedCards[i];
@@ -326,7 +370,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         const [gptRes, geminiRes] = await Promise.all([
           runner.run(
             { provider: 'gpt', model: gptExec.slot.model, effort: gptExec.slot.effort, prompt },
-            config,
+            compareExecConfig,
+            ceilingConfig,
           ),
           runner.run(
             {
@@ -335,7 +380,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
               effort: geminiExec.slot.effort,
               prompt,
             },
-            config,
+            compareExecConfig,
+            ceilingConfig,
           ),
         ]);
 
@@ -385,11 +431,37 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       return results;
     }
 
-    // Strategy: 'split' (智能拆单并行)
-    const splitOutputs = await Promise.all(
-      approvedCards.map(async (item, idx) => {
-        const { gptTask, geminiTask } = splitSubtasks(item.card, task);
-        const [gptRes, geminiRes] = await Promise.all([
+    // Strategy: 'split' (serialize when workspace is writable to prevent concurrent file write collisions)
+    const runSplitItem = async (
+      item: { sourceTitle: string; card: DecisionCard },
+      idx: number,
+    ): Promise<DeliverableItem> => {
+      const { gptTask, geminiTask } = splitSubtasks(item.card, task);
+      let gptRes;
+      let geminiRes;
+      if (writableWorkspace) {
+        gptRes = await runner.run(
+          {
+            provider: 'gpt',
+            model: gptExec.slot.model,
+            effort: gptExec.slot.effort,
+            prompt: gptTask,
+          },
+          ceilingConfig,
+          ceilingConfig,
+        );
+        geminiRes = await runner.run(
+          {
+            provider: 'gemini',
+            model: geminiExec.slot.model,
+            effort: geminiExec.slot.effort,
+            prompt: geminiTask,
+          },
+          ceilingConfig,
+          ceilingConfig,
+        );
+      } else {
+        [gptRes, geminiRes] = await Promise.all([
           runner.run(
             {
               provider: 'gpt',
@@ -397,7 +469,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
               effort: gptExec.slot.effort,
               prompt: gptTask,
             },
-            config,
+            ceilingConfig,
+            ceilingConfig,
           ),
           runner.run(
             {
@@ -406,52 +479,61 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
               effort: geminiExec.slot.effort,
               prompt: geminiTask,
             },
-            config,
+            ceilingConfig,
+            ceilingConfig,
           ),
         ]);
+      }
 
-        steps.push(
-          {
-            stage: 'execution',
-            provider: 'gpt',
-            model: gptExec.slot.model,
-            effort: gptExec.slot.effort,
-            role: '智能拆单 · 逻辑/核查分支',
-            round: 1,
-            durationMs: gptRes.durationMs,
-            summary: gptRes.text.slice(0, 100),
-          },
-          {
-            stage: 'execution',
-            provider: 'gemini',
-            model: geminiExec.slot.model,
-            effort: geminiExec.slot.effort,
-            role: '智能拆单 · 整合/表达分支',
-            round: 1,
-            durationMs: geminiRes.durationMs,
-            summary: geminiRes.text.slice(0, 100),
-          },
-        );
+      steps.push(
+        {
+          stage: 'execution',
+          provider: 'gpt',
+          model: gptExec.slot.model,
+          effort: gptExec.slot.effort,
+          role: '智能拆单 · 逻辑/核查分支',
+          round: 1,
+          durationMs: gptRes.durationMs,
+          summary: gptRes.text.slice(0, 100),
+        },
+        {
+          stage: 'execution',
+          provider: 'gemini',
+          model: geminiExec.slot.model,
+          effort: geminiExec.slot.effort,
+          role: '智能拆单 · 整合/表达分支',
+          round: 1,
+          durationMs: geminiRes.durationMs,
+          summary: geminiRes.text.slice(0, 100),
+        },
+      );
 
-        const combined = [
-          `### 1. ${gptLabel}（严谨逻辑与核心子任务）\n${gptRes.text}`,
-          `### 2. ${geminiLabel}（综合整合与表达子任务）\n${geminiRes.text}`,
-        ].join('\n\n---\n\n');
+      const combined = [
+        `### 1. ${gptLabel}（严谨逻辑与核心子任务）\n${gptRes.text}`,
+        `### 2. ${geminiLabel}（综合整合与表达子任务）\n${geminiRes.text}`,
+      ].join('\n\n---\n\n');
 
-        return {
-          id: `exec_split_${idx}`,
-          title:
-            approvedCards.length > 1
-              ? `双执行拆单成果（${item.sourceTitle}）`
-              : `双执行拆单并行成果（${gptLabel} + ${geminiLabel}）`,
-          providerLabel: 'GPT + Gemini',
-          model: `${gptExec.slot.model} + ${geminiExec.slot.model}`,
-          effort: `${gptExec.slot.effort}/${geminiExec.slot.effort}`,
-          content: combined,
-        };
-      }),
-    );
-    return splitOutputs;
+      return {
+        id: `exec_split_${idx}`,
+        title:
+          approvedCards.length > 1
+            ? `双执行拆单成果（${item.sourceTitle}）`
+            : `双执行拆单成果（${gptLabel} + ${geminiLabel}）`,
+        providerLabel: 'GPT + Gemini',
+        model: `${gptExec.slot.model} + ${geminiExec.slot.model}`,
+        effort: `${gptExec.slot.effort}/${geminiExec.slot.effort}`,
+        content: combined,
+      };
+    };
+
+    if (writableWorkspace) {
+      const splitOutputs: DeliverableItem[] = [];
+      for (let idx = 0; idx < approvedCards.length; idx++) {
+        splitOutputs.push(await runSplitItem(approvedCards[idx], idx));
+      }
+      return splitOutputs;
+    }
+    return Promise.all(approvedCards.map((item, idx) => runSplitItem(item, idx)));
   };
 
   // Single decision model enabled
@@ -467,7 +549,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
           effort: sole.slot.effort,
           prompt: compactTask,
         },
-        config,
+        ceilingConfig,
+        ceilingConfig,
       );
       steps.push({
         stage: 'decision',
@@ -514,7 +597,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         effort: sole.slot.effort,
         prompt: planPrompt,
       },
-      config,
+      readOnlyConfig,
+      ceilingConfig,
     );
     const card = parseDecisionCard(decRes.text);
     steps.push({
@@ -563,7 +647,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
           effort: first.slot.effort,
           prompt: isolatedPrompt,
         },
-        config,
+        readOnlyConfig,
+        ceilingConfig,
       ),
       runner.run(
         {
@@ -572,7 +657,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
           effort: second.slot.effort,
           prompt: isolatedPrompt,
         },
-        config,
+        readOnlyConfig,
+        ceilingConfig,
       ),
     ]);
 
@@ -662,11 +748,13 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     const [r1A, r1B] = await Promise.all([
       runner.run(
         { provider: first.provider, model: first.slot.model, effort: first.slot.effort, prompt: r1Prompt },
-        config,
+        readOnlyConfig,
+        ceilingConfig,
       ),
       runner.run(
         { provider: second.provider, model: second.slot.model, effort: second.slot.effort, prompt: r1Prompt },
-        config,
+        readOnlyConfig,
+        ceilingConfig,
       ),
     ]);
 
@@ -714,7 +802,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
             effort: first.slot.effort,
             prompt: makeR2Prompt(cardA, secondLabel, cardB),
           },
-          config,
+          readOnlyConfig,
+          ceilingConfig,
         ),
         runner.run(
           {
@@ -723,7 +812,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
             effort: second.slot.effort,
             prompt: makeR2Prompt(cardB, firstLabel, cardA),
           },
-          config,
+          readOnlyConfig,
+          ceilingConfig,
         ),
       ]);
 
@@ -778,7 +868,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
             effort: first.slot.effort,
             prompt: tieBreakPrompt,
           },
-          config,
+          readOnlyConfig,
+          ceilingConfig,
         );
         consensusCard = parseDecisionCard(r3.text);
         steps.push({
@@ -874,7 +965,8 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
           effort: worker.slot.effort,
           prompt: workerPrompt,
         },
-        config,
+        readOnlyConfig,
+        ceilingConfig,
       );
       currentDraft = workerRes.text;
       steps.push({
@@ -904,7 +996,8 @@ ${currentDraft}
           effort: reviewer.slot.effort,
           prompt: auditPrompt,
         },
-        config,
+        readOnlyConfig,
+        ceilingConfig,
       );
       const verdict = parseReviewVerdict(auditRes.text);
       steps.push({
@@ -925,7 +1018,7 @@ ${currentDraft}
       }
       approved = false;
       lastFixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
-      reviewerComment = `待修正：${lastFixes.join('；')}`;
+      reviewerComment = `${verdict.verdict === 'INVALID' ? '审查输出无效' : '待修正'}：${lastFixes.join('；')}`;
     }
   } else {
     // hasExecutors && maxRounds === 1: Worker drafts compact plan once, then Executors run, then Reviewer gates final deliverable!
@@ -937,7 +1030,8 @@ ${currentDraft}
         effort: worker.slot.effort,
         prompt: workerPrompt,
       },
-      config,
+      readOnlyConfig,
+      ceilingConfig,
     );
     currentDraft = workerRes.text;
     steps.push({
@@ -982,7 +1076,33 @@ ${currentDraft}
     };
   }
 
-  // Executors run the draft plan, then #1 Reviewer conducts final PASS/REVISE gate
+  // Halt before execution if pre-execution supervision loop ran and did not return PASS
+  if (config.maxRounds >= 2 && !approved) {
+    return {
+      runId,
+      timestamp: Date.now(),
+      topology,
+      orchestratorEnabled: true,
+      decisionMode: 'supervise',
+      executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
+      approved: false,
+      reviewerComment,
+      deliverables: [
+        {
+          id: 'supervise_precheck_rejected',
+          title: `监督预审未通过（已阻止进入执行层 · 审查：${reviewerLabel}）`,
+          providerLabel: `${reviewerLabel} 监督 ${workerLabel}`,
+          model: worker.slot.model,
+          effort: worker.slot.effort,
+          content: `> ⚠️ 执行前方案审查未通过（${reviewerComment}），已按监督门禁阻断，未调用执行层。\n\n---\n\n${currentDraft}`,
+        },
+      ],
+      steps,
+      totalDurationMs: Date.now() - startedAt,
+    };
+  }
+
+  // Executors run the approved plan, then #1 Reviewer conducts final PASS/REVISE gate
   const planCard = parseDecisionCard(currentDraft);
   const execDeliverables = await runExecutorStage([{ sourceTitle: workerLabel, card: planCard }]);
   const combinedExecBody = execDeliverables
@@ -1005,7 +1125,8 @@ ${combinedExecBody}
       effort: reviewer.slot.effort,
       prompt: finalGatePrompt,
     },
-    config,
+    readOnlyConfig,
+    ceilingConfig,
   );
   const gateVerdict = parseReviewVerdict(gateRes.text);
   steps.push({

@@ -1,52 +1,53 @@
-# BiMo — ChatGPT Desktop & OpenAI Codex Setup Guide
+# BiMo — OpenAI Codex & ChatGPT Desktop Setup Guide (Windows Beta)
 
-**BiMo** runs as a standard **MCP App (SEP-1865)** over local `stdio`. **Google Antigravity**, **ChatGPT Desktop**, and **OpenAI Codex** share the exact same local MCP server binary and persistent configuration file (`~/.bimo/config.json` / `%USERPROFILE%\.bimo\config.json`).
+**BiMo** runs as a **SEP-1865 MCP App** over local `stdio`. **Google Antigravity** and **OpenAI Codex CLI / Codex Desktop App** share the exact same local MCP server binary and configuration under `%USERPROFILE%\.bimo\`.
 
 ---
 
-## Method A: OpenAI Codex CLI / Codex Desktop App (One-Command GitHub Marketplace)
+## Method A: OpenAI Codex CLI / Codex Desktop App (Recommended — Two-Step Installation)
 
-Register BiMo directly from the GitHub plugin marketplace (no `npm install` or build needed):
+Codex supports local `stdio` MCP servers natively through its plugin marketplace. Run these two commands in PowerShell:
 
-```bash
+```powershell
 codex plugin marketplace add XShuyeX/BiMo
 codex plugin add bimo@bimo
 ```
 
-Verify with:
-
-```bash
-codex plugin list
-```
-
----
-
-## Method B: ChatGPT Desktop (Developer Mode)
-
-1. Sign in to **ChatGPT Desktop** with your ChatGPT Plus / Pro / Team account.
-2. Open **Settings → Features** and enable **Developer mode**.
-3. Open **Settings → MCP Servers / Connectors** and add a local `stdio` server (matching `mcp-config.json`):
-   - **Name**: `bimo`
-   - **Command**: `node`
-   - **Args**: `<YOUR_HOME>/.gemini/config/plugins/bimo/dist/server.cjs`
-     *(On Windows replace `<YOUR_HOME>` with e.g. `C:/Users/<YourUsername>`; on macOS/Linux replace with `/Users/<YourUsername>` or `/home/<YourUsername>`.)*
-4. Ask ChatGPT to call **`open_panel`** to launch the interactive **BiMo** panel.
-
-> **Note:** If your ChatGPT Desktop build restricts custom connectors to remote HTTPS URLs, use **Method A** above right away — it uses the exact same ChatGPT Plus subscription.
-
----
-
-## Prerequisites Check
-
-Ensure both subscriptions' CLIs are signed in:
-- **GPT (`codex`)**: `npm install -g @openai/codex && codex login` (choose **Sign in with ChatGPT**)
-- **Gemini (`agy`)**:
-  - Windows PowerShell: `irm https://antigravity.google/cli/install.ps1 | iex`
-  - macOS / Linux: `curl -fsSL https://antigravity.google/cli/install.sh | sh`
-  - Then run `agy` once to sign in with your Google AI Pro / Workspace account.
-
-On Windows, run the included environment check script from the repository root:
+Verify installation and check live authentication status:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File ".\scripts\check-env.ps1"
+codex plugin list
+codex login status
+```
+
+> **Billing note**: Use **Sign in with ChatGPT** (`codex login`) if you intend to use your ChatGPT Plus/Pro subscription rather than a pay-as-you-go OpenAI API key. Run `node bin/bimo.mjs doctor` from the BiMo repo to verify auth mode.
+
+---
+
+## Method B: ChatGPT Desktop App (Important Limitation)
+
+Standard ChatGPT custom MCP connectors in ChatGPT Desktop use **remote HTTPS MCP endpoints**, whereas BiMo's plugin server executes local `codex` and `agy` CLI processes over local **`stdio`**:
+- Local `stdio` MCP servers are **not supported directly** as custom connectors in standard ChatGPT Desktop builds.
+- If you want the interactive BiMo control panel with your ChatGPT Plus subscription on Windows, use **Codex Desktop / Codex CLI (Method A)** or **Google Antigravity**.
+
+If you deploy your own authenticated local-to-HTTPS MCP bridge, point it to the standalone bundle built by:
+
+```powershell
+node scripts/install-plugin.mjs
+```
+
+Which installs `plugins/bimo/dist/server.cjs` under `%USERPROFILE%\.gemini\config\plugins\bimo\dist\server.cjs`.
+
+---
+
+## Prerequisites Check (Windows)
+
+Ensure both CLIs are installed and signed in:
+- **GPT (`codex`)**: `npm install -g @openai/codex`, then `codex login` (choose **Sign in with ChatGPT**)
+- **Gemini (`agy`)**: `irm https://antigravity.google/cli/install.ps1 | iex`, then run `agy` once to complete browser sign-in.
+
+Run BiMo's Windows diagnostic command from the repository root:
+
+```powershell
+node bin/bimo.mjs doctor
 ```

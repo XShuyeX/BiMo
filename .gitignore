@@ -7,3 +7,13 @@ node_modules/
 .DS_Store
 Thumbs.db
 *.local.json
+.bimo/
+.dual-orchestrator/
+history*.jsonl
+quota-cache.json
+auth.json
+credentials.json
+*.pem
+*.key
+*.p12
+*.pfx

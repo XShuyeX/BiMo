@@ -109,6 +109,7 @@ interface PermissionConfig {
 interface OrchestratorConfig {
   active: boolean;
   orchestratorEnabled: boolean;
+  saveHistory: boolean;
   normal: { provider: ProviderId; model: string; effort: string };
   decisionOrder: ['gpt', 'gemini'] | ['gemini', 'gpt'];
   decisionModels: Record<ProviderId, SlotConfig>;
@@ -167,6 +168,7 @@ interface PanelState {
   summary: string;
   quotas: DualQuotaSnapshot | null;
   recentRuns: RunRecord[];
+  historyCount?: number;
   latestResult?: {
     topology: string;
     decisionMode: string;
@@ -181,6 +183,7 @@ let state: PanelState = {
   config: {
     active: true,
     orchestratorEnabled: false,
+    saveHistory: false,
     normal: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'medium' },
     decisionOrder: ['gpt', 'gemini'],
     decisionModels: {
@@ -206,10 +209,13 @@ let state: PanelState = {
   summary: 'Loading...',
   quotas: null,
   recentRuns: [],
+  historyCount: 0,
 };
 
 let syncing = false;
 let refreshingQuotas = false;
+let loadingHistory = false;
+let clearingHistory = false;
 let runningTest = false;
 let statusMessage = 'Ready';
 let testPromptDraft = '';
@@ -231,7 +237,7 @@ function getSkybridge(): OpenAISkybridge | undefined {
 
 let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
 
-const app = new App({ name: 'bimo', version: '1.1.1' });
+const app = new App({ name: 'bimo', version: '1.2.0' });
 
 async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (bridgeMode === 'skybridge') {
@@ -709,16 +715,35 @@ function renderRunnerAndHistory(): string {
   }
 
   if (historyOpen) {
+    const cfg = state.config;
+    const savedCount = state.historyCount ?? state.recentRuns.length;
     parts.push(`
       <div class="surface">
         <div class="section-top">
-          <span class="section-label">Recent Runs</span>
+          <span class="section-label">Recent Runs${savedCount > 0 ? ` (${savedCount})` : ''}</span>
           ${latest?.approved === true ? '<span class="micro-tag">Approved</span>' : ''}
           ${latest?.approved === false ? '<span class="micro-tag">Not Passed</span>' : ''}
+          <span style="margin-left:auto;display:inline-flex;align-items:center;gap:6px;">
+            <button
+              type="button"
+              class="micro-tag ${cfg.saveHistory ? 'is-active' : ''}"
+              data-action="toggle-save-history"
+              title="Persist run outputs locally for this workspace (off by default)"
+            >${cfg.saveHistory ? 'Save: On' : 'Save: Off'}</button>
+            <button
+              type="button"
+              class="micro-tag"
+              data-action="clear-history"
+              title="Clear workspace history"
+              ${clearingHistory || (savedCount === 0 && !latest) ? 'disabled' : ''}
+            >Clear</button>
+          </span>
         </div>
         ${
-          deliverables.length > 0
-            ? `
+          loadingHistory
+            ? '<div class="quota-err">Loading history...</div>'
+            : deliverables.length > 0
+              ? `
           <div class="results-grid">
             ${deliverables
               .map(
@@ -735,7 +760,7 @@ function renderRunnerAndHistory(): string {
               .join('')}
           </div>
         `
-            : '<div class="quota-err">No runs yet</div>'
+              : `<div class="quota-err">${cfg.saveHistory ? 'No saved runs yet' : 'History saving is Off (privacy default)'}</div>`
         }
         ${
           state.recentRuns.length > 1
@@ -860,7 +885,11 @@ async function syncHostContext(): Promise<void> {
       statusMessage = 'Off (native)';
       return;
     }
-    const directive = `BiMo routing: ${state.summary}\nRun via bimo run_orchestration (pass concise brief only, never full history).`;
+    const safeDirFlag = state.config.permissions.workingDir ? ' (custom workspace)' : '';
+    const modeLabel = state.config.orchestratorEnabled
+      ? `${state.config.decisionMode}`
+      : `${state.config.normal.model} (${state.config.normal.effort})`;
+    const directive = `BiMo routing: ${modeLabel} | Perm: ${state.config.permissions.preset}${safeDirFlag}\nRun via bimo run_orchestration (pass concise brief <=400 chars only, never full history).`;
     await app.updateModelContext({
       content: [
         {
@@ -892,6 +921,9 @@ async function persistAndSync(): Promise<void> {
     if (sc?.summary) {
       state.summary = sc.summary;
     }
+    if (typeof sc?.historyCount === 'number') {
+      state.historyCount = sc.historyCount;
+    }
     await syncHostContext();
   } catch (err) {
     statusMessage = `Error: ${err instanceof Error ? err.message : String(err)}`;
@@ -907,7 +939,7 @@ function extractStructuredContent(raw: unknown): Partial<PanelState> | null {
   if (obj.structuredContent && typeof obj.structuredContent === 'object') {
     return obj.structuredContent as Partial<PanelState>;
   }
-  if (obj.config || obj.quotas || obj.latestResult) {
+  if (obj.config || obj.quotas || obj.latestResult || obj.recentRuns || typeof obj.historyCount === 'number') {
     return obj as Partial<PanelState>;
   }
   return null;
@@ -920,6 +952,7 @@ function applyResultPayload(raw: unknown): void {
   if (sc.summary) state.summary = sc.summary;
   if (sc.quotas) state.quotas = sc.quotas;
   if (sc.recentRuns) state.recentRuns = sc.recentRuns;
+  if (typeof sc.historyCount === 'number') state.historyCount = sc.historyCount;
   if (sc.latestResult) state.latestResult = sc.latestResult;
   render();
 }
@@ -1181,7 +1214,45 @@ function bindEvents(): void {
 
     if (action === 'toggle-history') {
       historyOpen = !historyOpen;
+      if (historyOpen) {
+        loadingHistory = true;
+        render();
+        try {
+          const res = await callHostTool('app_get_history', { limit: 8 });
+          applyResultPayload(res);
+        } catch (err) {
+          statusMessage = `Error: ${err instanceof Error ? err.message : String(err)}`;
+        } finally {
+          loadingHistory = false;
+          render();
+        }
+      } else {
+        render();
+      }
+      return;
+    }
+
+    if (action === 'toggle-save-history') {
+      state.config.saveHistory = !state.config.saveHistory;
+      await persistAndSync();
+      return;
+    }
+
+    if (action === 'clear-history') {
+      clearingHistory = true;
       render();
+      try {
+        await callHostTool('app_clear_history', {});
+        state.recentRuns = [];
+        state.latestResult = undefined;
+        state.historyCount = 0;
+        statusMessage = 'History cleared';
+      } catch (err) {
+        statusMessage = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      } finally {
+        clearingHistory = false;
+        render();
+      }
       return;
     }
 
