@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-  Safe Windows installer / updater for BiMo (v1.2.3 Windows Beta).
-  Defaults to pinned release v1.2.3 with SHA-256 verification before execution,
+  Safe Windows installer / updater for BiMo (v1.3.0 Windows Beta).
+  Defaults to pinned release v1.3.0 with SHA-256 verification before execution,
   uses a unique GUID temporary directory, checks every exit code, and forwards
   bimo CLI exit codes (0..5).
 #>
 param(
   [ValidateSet('install', 'update', 'rollback', 'uninstall', 'doctor')]
   [string]$Action = 'install',
-  [string]$Version = 'v1.2.3',
+  [string]$Version = 'v1.3.0',
   [string]$Branch = '',
   [switch]$RemoveLegacy,
   [switch]$SkipCodex,
@@ -33,7 +33,7 @@ function Resolve-TargetTag([string]$Requested) {
   if ($Requested -ne 'latest') {
     return $Requested
   }
-  $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'bimo-installer/1.2.3' }
+  $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'bimo-installer/1.3.0' }
   $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/XShuyeX/BiMo/releases' -Headers $headers -UseBasicParsing
   if (-not $rels -or $rels.Count -eq 0) {
     throw 'No GitHub releases found.'

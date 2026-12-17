@@ -745,3 +745,29 @@ body {
   color: var(--text-tertiary);
   padding: 0 4px;
 }
+
+.run-controls { border: 1px solid var(--border-medium); border-radius: 10px; overflow: hidden; }
+.run-controls [hidden] { display: none !important; }
+.run-head, .run-actions { display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
+.run-head { padding:6px 9px; background:var(--bg-secondary); }
+.run-head span, .run-controls small, #run-estimate { font-size:11px; color:var(--text-secondary); }
+#run-state { margin-left:auto; font-variant-numeric:tabular-nums; }
+.run-controls :is(button,input,select,textarea) { font:inherit; background:var(--bg-primary); color:inherit; border:1px solid var(--border-medium); border-radius:6px; min-width:0; padding:5px 8px; }
+.run-controls button { cursor:pointer; font-weight:550; }
+.run-controls button:hover { background:var(--surface-hover); }
+.run-controls button:disabled { opacity:.5; cursor:default; }
+.run-controls [data-control=expand] { background:none; border:0; padding-left:0; }
+.run-controls [data-control=stop] { color:#d4443a; }
+#run-body, .run-controls fieldset, #review-area:not(:empty) { display:grid; gap:10px; padding:10px; min-width:0; grid-template-columns:minmax(0,1fr); }
+.run-controls fieldset { border:1px solid var(--border-medium); border-radius:8px; margin:0; }
+.run-controls legend { font-weight:600; padding:0 5px; }
+.limits-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(108px,1fr)); gap:8px; }
+.run-controls label { font-size:11px; display:grid; gap:4px; min-width:0; }
+.run-controls textarea { resize:vertical; width:100%; }
+.run-actions :is(input,select) { flex:1; }
+#run-events div { display:grid; grid-template-columns:1.2fr 1.5fr 1fr 48px; gap:4px; font-size:11px; border-bottom:1px solid var(--border-subtle); padding:5px 0; }
+#run-events span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.run-controls progress { accent-color:#16876b; width:100%; height:5px; }
+#run-message:not(:empty) { padding:8px; overflow-wrap:anywhere; }
+#review-area:not(:empty) { background:var(--bg-secondary); border-radius:8px; }
+#review-area pre { font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:240px; overflow:auto; }

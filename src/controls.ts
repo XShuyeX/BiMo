@@ -1,0 +1,153 @@
+import { randomUUID } from 'node:crypto';
+import { ConfigStore, resolveWorkspaceHash } from './config-store.js';
+import { getDualQuotas } from './quota.js';
+import { ModelRunner, RunModelRequest } from './runners.js';
+import { OrchestratorConfig, getActiveDecisionSlots, getActiveExecutionSlots, normalizeConfig } from './types.js';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const defaults = {
+  calls: 16, minutes: 15, quotaFloor: 0, repeatLimit: 3, rubric: '',
+};
+export type Policy = typeof defaults;
+export function policy(raw: Partial<Policy> = {}): Policy {
+  const num = (v: unknown, min: number, max: number, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.floor(v))) : fallback;
+  return {
+    calls: num(raw.calls, 1, 60, defaults.calls),
+    minutes: num(raw.minutes, 1, 120, defaults.minutes),
+    quotaFloor: num(raw.quotaFloor, 0, 99, 0),
+    repeatLimit: num(raw.repeatLimit, 0, 10, defaults.repeatLimit),
+    rubric: typeof raw.rubric === 'string' ? raw.rubric.trim().slice(0, 1200) : '',
+  };
+}
+
+export function estimate(c: OrchestratorConfig) {
+  const d = getActiveDecisionSlots(c).length;
+  const e = getActiveExecutionSlots(c).length;
+  if (!c.orchestratorEnabled) return 1;
+  if (d === 1) return 1 + e;
+  if (c.decisionMode === 'compare') return 2 + 2 * e;
+  if (c.decisionMode === 'collaborate') return 2 + 3 * c.maxRounds + e;
+  return 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
+}
+
+// Profiles never restore permissions, the active switch or a saved directory.
+function routing(c: OrchestratorConfig) {
+  const { normal, orchestratorEnabled, decisionOrder, decisionModels, executionModels,
+    decisionMode, maxRounds, executionStrategy } = c;
+  return { normal, orchestratorEnabled, decisionOrder, decisionModels, executionModels,
+    decisionMode, maxRounds, executionStrategy };
+}
+interface Profile { name: string; route: ReturnType<typeof routing>; limits: Policy }
+export class Workspace {
+  file: string;
+  profiles: Profile[] = [];
+  limits = policy();
+  constructor(private store: ConfigStore, scope?: string) {
+    this.file = path.join(store.dataDir, 'controls-' + resolveWorkspaceHash(scope) + '.json');
+    if (fs.existsSync(this.file)) {
+      const data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      this.limits = policy(data.limits);
+      this.profiles = data.profiles;
+    }
+  }
+  change(action: string, name: string, limits: Partial<Policy>) {
+    const config = this.store.loadConfig();
+    const existing = this.profiles.find(p => p.name === name);
+    if (action === 'save') {
+      this.limits = policy(limits);
+      if (name) {
+        if (!existing && this.profiles.length >= 12) throw new Error('Maximum 12 profiles.');
+        this.profiles = this.profiles.filter(p => p !== existing);
+        this.profiles.push({ name, route: routing(config), limits: this.limits });
+      }
+    } else {
+      if (!existing) throw new Error('Select a saved profile.');
+      if (action === 'load') {
+        this.store.saveConfig({ ...config, ...routing(normalizeConfig(existing.route)) });
+        this.limits = policy(existing.limits);
+      } else if (action === 'delete') this.profiles = this.profiles.filter(p => p !== existing);
+      else throw new Error('Unknown profile action.');
+    }
+    this.store.ensureDir();
+    const tmp = this.file + '.' + randomUUID() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ limits: this.limits, profiles: this.profiles }), {mode: 0o600});
+    fs.renameSync(tmp, this.file);
+  }
+}
+
+export interface Activity {
+  stage: string; provider: string; model: string; started: number; elapsed?: number; status: string;
+}
+export class Session implements ModelRunner {
+  id = randomUUID();
+  started = Date.now();
+  status = 'Running';
+  events: Activity[] = [];
+  controller = new AbortController();
+  timer: NodeJS.Timeout;
+  private pendingQuota?: ReturnType<typeof getDualQuotas>;
+  constructor(readonly store: ConfigStore, readonly limits: Policy, readonly inner: ModelRunner,
+    readonly scope: string, signal?: AbortSignal) {
+    this.timer = setTimeout(() => this.stop('Time limit reached'), limits.minutes * 60_000);
+    this.timer.unref();
+    if (signal?.aborted) this.stop();
+    else signal?.addEventListener('abort', () => this.stop(), {once: true});
+  }
+  get running() { return this.status === 'Running'; }
+  stop(reason = 'Cancelled') {
+    if (!this.running) return;
+    this.status = reason;
+    clearTimeout(this.timer);
+    this.controller.abort(new Error(reason));
+  }
+  finish(ok: boolean, report?: string) {
+    clearTimeout(this.timer);
+    if (this.running) this.status = ok ? 'Completed' : 'Review required';
+    this.report = report;
+  }
+  report?: string;
+  snapshot() {
+    return { id: this.id, started: this.started, status: this.status, events: this.events,
+      budget: this.limits.calls, running: this.running, hasReport: !!this.report };
+  }
+  async run(req: RunModelRequest, config: OrchestratorConfig, ceiling = config) {
+    const signal = this.controller.signal;
+    signal.throwIfAborted();
+    if (!this.running) throw new Error('Session closed.');
+    if (this.limits.quotaFloor) {
+      this.pendingQuota ??= getDualQuotas(this.store).finally(() => { this.pendingQuota = undefined; });
+      const q = (await this.pendingQuota)[req.provider];
+      signal.throwIfAborted();
+      const windows = [q.fiveHour, q.weekly].filter(w => w !== null);
+      if (q.status !== 'ok' || !windows.length ||
+          windows.some(w => !Number.isFinite(w.remainingPercent) || w.remainingPercent <= this.limits.quotaFloor)) {
+        this.stop('Quota low or unavailable');
+        signal.throwIfAborted();
+      }
+    }
+    // No await between checking and reserving the next slot, including parallel branches.
+    if (this.events.length >= this.limits.calls) {
+      this.stop('Call budget reached');
+      signal.throwIfAborted();
+    }
+    const event: Activity = { stage: req.stage ?? 'Direct', provider: req.provider,
+      model: req.model, started: Date.now(), status: 'Running' };
+    this.events.push(event);
+    try {
+      const extra = this.limits.rubric && /Review|Verify/.test(event.stage)
+        ? '\n\nAdditional review criteria (retain the requested JSON schema):\n' + this.limits.rubric : '';
+      const result = await this.inner.run({ ...req, prompt: req.prompt + extra, signal }, config, ceiling);
+      signal.throwIfAborted();
+      event.status = 'Done';
+      return result;
+    } catch (e) {
+      event.status = signal.aborted ? 'Stopped' : 'Failed';
+      this.stop('Call failed');
+      throw e;
+    } finally {
+      event.elapsed = Date.now() - event.started;
+    }
+  }
+}

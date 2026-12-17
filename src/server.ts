@@ -1,3 +1,4 @@
+import { Session, Workspace, estimate, Policy } from './controls.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -76,7 +77,7 @@ function formatResultMarkdown(res: OrchestrationResult): string {
       ? `（审核轮次 ${res.roundsUsed}/${res.maxRounds}）`
       : '';
   if (res.decisionMode === 'supervise') {
-    const badge = res.approved ? '✅ 审查通过' : '⚠️ 未通过（已达轮次上限）';
+    const badge = res.approved ? '✅ 审查通过' : '⚠️ 审核未通过';
     headerLines.push(`> 监督状态：${badge}${roundInfo}${res.reviewerComment ? ` — ${res.reviewerComment}` : ''}`);
   } else if (res.decisionMode === 'collaborate' && res.consensusStatus) {
     const badge =
@@ -222,11 +223,18 @@ function buildModelSafePanelState(state: Awaited<ReturnType<typeof buildUiPanelS
 
 export function createBiMoServer(store: ConfigStore) {
   const runner = new CliModelRunner();
+  let current: Session | undefined;
+  function begin(scope: string | undefined, signal: AbortSignal) {
+    if (current?.running) throw new Error('Another run is active in this server.');
+    const workspace = new Workspace(store, scope);
+    current = new Session(store, workspace.limits, runner, resolveWorkspaceHash(scope), signal);
+    return current;
+  }
 
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.2.3',
+      version: '1.3.0',
     },
     {
       capabilities: {
@@ -291,6 +299,15 @@ export function createBiMoServer(store: ConfigStore) {
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
       tools: [
+        {
+          name: 'app_controls',
+          description: 'Workspace limits, routing presets, run status, stop and report. Panel only.',
+          inputSchema: { type: 'object', properties: {
+            action: { type: 'string' }, id: { type: 'string' }, name: { type: 'string' },
+            limits: { type: 'object' },
+          }, required: ['action'] },
+          _meta: { ui: { visibility: ['app'] }, 'openai/widgetAccessible': true },
+        },
         {
           name: 'open_panel',
           title: 'BiMo',
@@ -458,10 +475,35 @@ export function createBiMoServer(store: ConfigStore) {
     };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    let session: Session | undefined;
     const { name, arguments: args = {} } = request.params;
 
     try {
+      if (name === 'app_controls') {
+        const action = String(args.action);
+        const config = store.loadConfig();
+        const root = await resolveHostWorkspaceRoot(server);
+        const scope = resolveHistoryScope(config, root.scopeRoot);
+        const key = resolveWorkspaceHash(scope);
+        const active = current?.scope === key ? current : undefined;
+        const workspace = new Workspace(store, scope);
+        let report: string | undefined;
+        if (['save', 'load', 'delete'].includes(action)) {
+          if (current?.running) throw new Error('Wait for the active run to finish.');
+          workspace.change(action, String(args.name ?? '').trim().slice(0,48), (args.limits ?? {}) as Partial<Policy>);
+        } else if (action !== 'status') {
+          if (!active || active.id !== args.id) throw new Error('Run changed. Refresh the panel.');
+          if (action === 'stop') active.stop();
+          else if (action === 'report') report = active.report;
+          else throw new Error('Unknown action.');
+        }
+        return { content: [], structuredContent: {
+          key, limits: workspace.limits, profiles: workspace.profiles.map(p => p.name),
+          estimate: estimate(store.loadConfig()), session: active?.snapshot(), report,
+        } };
+      }
+
       if (name === 'open_panel') {
         const hostInfo = await resolveHostWorkspaceRoot(server);
         const uiState = await buildUiPanelState(store, false, hostInfo);
@@ -525,7 +567,13 @@ export function createBiMoServer(store: ConfigStore) {
         const userPrompt = typeof args.prompt === 'string' ? args.prompt : '';
         const fullPrompt = sys ? `${sys}\n\n${userPrompt}` : userPrompt;
 
-        const res = await runner.run({ provider, model, effort, prompt: fullPrompt }, config, config);
+        if (config.lockOrchestration && config.orchestratorEnabled) {
+          throw new Error('Routing locked. Use run_orchestration.');
+        }
+        const host = await resolveHostWorkspaceRoot(server);
+        session = begin(resolveHistoryScope(config, host.scopeRoot), extra.signal);
+        const res = await session.run({ provider, model, effort, prompt: fullPrompt }, config, config);
+        session.finish(true, res.text);
         return {
           content: [{ type: 'text', text: res.text }],
           structuredContent: {
@@ -570,15 +618,17 @@ export function createBiMoServer(store: ConfigStore) {
             : null;
         const activeConfig = mergeConfig(baseConfig, override);
 
+        const hostInfo = await resolveHostWorkspaceRoot(server);
+        const historyScope = resolveHistoryScope(activeConfig, hostInfo.scopeRoot);
+        session = begin(historyScope, extra.signal);
         const result = await runOrchestration({
           task,
           contextBrief,
           config: activeConfig,
-          runner,
+          runner: session,
+          repeatLimit: session.limits.repeatLimit,
         });
-
-        const hostInfo = await resolveHostWorkspaceRoot(server);
-        const historyScope = resolveHistoryScope(activeConfig, hostInfo.scopeRoot);
+        session.finish(result.approved !== false, formatResultMarkdown(result));
 
         if (activeConfig.saveHistory) {
           const record: RunRecord = {
@@ -623,6 +673,10 @@ export function createBiMoServer(store: ConfigStore) {
           args.config && typeof args.config === 'object'
             ? (args.config as Partial<OrchestratorConfig>)
             : {};
+        if (current?.running) {
+          if (rawCfg.active === false) current.stop('BiMo switched off');
+          else throw new Error('Wait for the active run to finish before changing routing.');
+        }
         const saved = store.saveConfig(rawCfg);
         const scope = resolveHistoryScope(saved, hostInfo.scopeRoot);
         const summary = summarizeConfig(saved, { includeWorkingDir: true });
@@ -686,8 +740,8 @@ export function createBiMoServer(store: ConfigStore) {
           args.scope === 'legacy' || args.scope === 'all' || args.scope === 'current'
             ? args.scope
             : args.includeLegacy === true
-              ? 'all'
-              : 'current';
+              ? 'legacy'
+              : (() => { throw new Error('Explicit clear scope required'); })();
 
         const clearedCurrent =
           clearScope === 'current' || clearScope === 'all' ? store.clearHistory(scope) : false;
@@ -730,6 +784,7 @@ export function createBiMoServer(store: ConfigStore) {
         content: [{ type: 'text', text: `Unknown tool: ${name}` }],
       };
     } catch (err) {
+      session?.stop('Failed');
       if (err instanceof RunnerError) {
         const safeErrMsg = sanitizePathText(err.message);
         const fallbackTip =

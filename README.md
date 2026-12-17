@@ -2,7 +2,7 @@
   <img src="plugins/bimo/assets/logo.svg" width="88" height="88" alt="BiMo Logo" />
 </p>
 
-<h1 align="center">BiMo (Windows Beta · v1.2.3)</h1>
+<h1 align="center">BiMo (Windows Beta · v1.3.0)</h1>
 
 <p align="center">
   <strong>Local-first SEP-1865 MCP App orchestrating ChatGPT Plus (Codex) &amp; Gemini Pro (Antigravity) on Windows using your existing CLI logins.</strong>
@@ -85,16 +85,16 @@ cd BiMo
 node bin/bimo.mjs install
 ```
 
-Or run the pinned release PowerShell installer (`v1.2.3`), which downloads the `install-windows.ps1` / `bimo-v1.2.3.zip` / `dist` release assets + `SHA256SUMS.txt` into a unique GUID temporary folder and **verifies SHA-256 checksums for `install-windows.ps1`, `server.cjs`, and `app.html` before installing**:
+Or run the pinned release PowerShell installer (`v1.3.0`), which downloads the `install-windows.ps1` / `bimo-v1.3.0.zip` / `dist` release assets + `SHA256SUMS.txt` into a unique GUID temporary folder and **verifies SHA-256 checksums for `install-windows.ps1`, `server.cjs`, and `app.html` before installing**:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Version v1.2.3
+powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Version v1.3.0
 ```
 
 Or directly from the pinned release tag after inspecting `install-windows.ps1`:
 
 ```powershell
-$ErrorActionPreference='Stop'; $s=Join-Path $env:TEMP ("bimo-"+[guid]::NewGuid().ToString("N")+".ps1"); try { irm https://github.com/XShuyeX/BiMo/releases/download/v1.2.3/install-windows.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Version v1.2.3 } finally { Remove-Item $s -Force -ErrorAction SilentlyContinue }
+$ErrorActionPreference='Stop'; $s=Join-Path $env:TEMP ("bimo-"+[guid]::NewGuid().ToString("N")+".ps1"); try { irm https://github.com/XShuyeX/BiMo/releases/download/v1.3.0/install-windows.ps1 -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Version v1.3.0 } finally { Remove-Item $s -Force -ErrorAction SilentlyContinue }
 ```
 
 ### 4. CLI Maintenance & Exit Codes

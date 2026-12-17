@@ -17,6 +17,7 @@ const tmpTestBundle = path.join(os.tmpdir(), `bimo-test-lib-${process.pid}.cjs`)
 esbuild.buildSync({
   stdin: {
     contents: `
+      export * from "./src/controls.ts";
       export * from ${JSON.stringify(path.join(ROOT, 'src', 'types.ts'))};
       export * from ${JSON.stringify(path.join(ROOT, 'src', 'config-store.ts'))};
       export * from ${JSON.stringify(path.join(ROOT, 'src', 'orchestrator.ts'))};
@@ -33,7 +34,7 @@ esbuild.buildSync({
   outfile: tmpTestBundle,
 });
 
-const lib = await import(`file://${tmpTestBundle.replace(/\\/g, '/')}`);
+const lib = await import((await import('node:url')).pathToFileURL(tmpTestBundle).href);
 const {
   DEFAULT_CONFIG,
   MAX_CONTEXT_BRIEF_CHARS,
@@ -865,6 +866,38 @@ async function testSecurityAndPrivacyHardening() {
   console.log('[PASS] Security, privacy, permission-ceiling, and supervise fail-closed unit tests');
 }
 
+async function testSessions() {
+  const { Workspace, Session, estimate } = lib.default ?? lib;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-controls-'));
+  try {
+    const store = new ConfigStore(dir);
+    const ws = new Workspace(store, 'first');
+    ws.change('save','Study',{ calls: 1, minutes: 10, rubric: 'Check units' });
+    assert.equal(new Workspace(store, 'first').limits.calls, 1);
+    assert.equal(new Workspace(store, 'second').profiles.length, 0);
+    const c = normalizeConfig({orchestratorEnabled:true, decisionMode:'collaborate', maxRounds:3});
+    assert.equal(estimate(c), 12);
+    const req = { stage:'Review plan', model:'demo', provider:'gpt', prompt:'test' };
+    let hits = 0;
+    const session = new Session(store, ws.limits, createMockRunner(r => {
+      hits++;
+      assert.ok(r.prompt.includes('Check units'));
+      return 'OK';
+    }), 'first');
+    await session.run(req, c);
+    await assert.rejects(session.run(req,c), /budget/);
+    assert.equal(hits,1);
+    const cancelled = new Session(store, ws.limits, { run(r) {
+      return new Promise((_,fail) => r.signal.addEventListener('abort',()=>fail(r.signal.reason)));
+    }}, 'first');
+    const pending = cancelled.run(req,c);
+    cancelled.stop();
+    await assert.rejects(pending, /Cancelled/);
+    assert.equal(cancelled.events[0].status, 'Stopped');
+    console.log('[PASS] Profiles, estimates, call budget, reviewer rubric and cancellation');
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+}
+
 async function testMcpServerEndToEnd() {
   assert.ok(fs.existsSync(SERVER_CJS), `Missing built server: ${SERVER_CJS}`);
   assert.ok(fs.existsSync(APP_HTML), `Missing built UI html: ${APP_HTML}`);
@@ -882,7 +915,9 @@ async function testMcpServerEndToEnd() {
 
   const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-e2e-'));
   fs.writeFileSync(path.join(tempDataDir, 'history.jsonl'), '{"id":"legacy-e2e"}\n', 'utf8');
-  const child = spawn('node', [SERVER_CJS, `--data-dir=${tempDataDir}`], {
+  const child = spawn(process.execPath, [SERVER_CJS, `--data-dir=${tempDataDir}`], {
+    env: { SystemRoot: process.env.SystemRoot, PATH: tempDataDir, HOME: tempDataDir,
+      USERPROFILE: tempDataDir, APPDATA: tempDataDir, LOCALAPPDATA: tempDataDir },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -1041,4 +1076,5 @@ async function testMcpServerEndToEnd() {
 await testCatalogAndPermissions();
 await testOrchestratorModes();
 await testSecurityAndPrivacyHardening();
+await testSessions();
 await testMcpServerEndToEnd();

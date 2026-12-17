@@ -1,3 +1,4 @@
+import { createControls } from './controls.js';
 import {
   App,
   applyDocumentTheme,
@@ -253,7 +254,7 @@ function getSkybridge(): OpenAISkybridge | undefined {
 
 let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
 
-const app = new App({ name: 'bimo', version: '1.2.3' });
+const app = new App({ name: 'bimo', version: '1.3.0' });
 
 async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (bridgeMode === 'skybridge') {
@@ -839,6 +840,11 @@ function renderRunnerAndHistory(): string {
   return parts.join('');
 }
 
+const controls = createControls(callHostTool, async () => {
+  await refreshFullStateFromUi();
+  await syncHostContext();
+});
+
 function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
@@ -915,6 +921,7 @@ function render(): void {
       <span>${syncing ? 'Syncing...' : esc(statusMessage)}</span>
     </div>
   `;
+  controls.mount(root);
 }
 
 async function syncHostContext(): Promise<void> {
@@ -971,6 +978,7 @@ async function persistAndSync(): Promise<void> {
       applyResultPayload(hRes);
     }
     await syncHostContext();
+    void controls.request('status', true);
   } catch (err) {
     statusMessage = `Error: ${err instanceof Error ? err.message : String(err)}`;
   } finally {
@@ -1440,6 +1448,7 @@ function bindEvents(): void {
         return;
       }
       runningTest = true;
+      setTimeout(() => void controls.request(), 350);
       statusMessage = 'Running...';
       render();
       try {
@@ -1460,6 +1469,7 @@ function bindEvents(): void {
         statusMessage = `Error: ${err instanceof Error ? err.message : String(err)}`;
       } finally {
         runningTest = false;
+        void controls.request();
         render();
       }
     }

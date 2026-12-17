@@ -3259,8 +3259,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path4) {
-      let input = path4;
+    function removeDotSegments(path5) {
+      let input = path5;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3334,11 +3334,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path4) {
-      if (path4 === "" || path4[0] === "/") {
-        return removeDotSegments(path4);
+    function removeDotSegmentsRelative(path5) {
+      if (path5 === "" || path5[0] === "/") {
+        return removeDotSegments(path5);
       }
-      const segments = path4.split("/");
+      const segments = path5.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3701,8 +3701,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path4 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path4 && path4 !== "/" ? path4 : void 0;
+        const path5 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path5 && path5 !== "/" ? path5 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -7239,12 +7239,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs4, exportName) {
+    function addFormats(ajv, list, fs5, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs4[f]);
+        ajv.addFormat(f, fs5[f]);
     }
     module2.exports = exports2 = formatsPlugin;
     Object.defineProperty(exports2, "__esModule", { value: true });
@@ -7259,8 +7259,1730 @@ __export(server_exports, {
   mergeConfig: () => mergeConfig
 });
 module.exports = __toCommonJS(server_exports);
+
+// src/controls.ts
+var import_node_crypto2 = require("node:crypto");
+
+// src/config-store.ts
+var import_node_crypto = __toESM(require("node:crypto"), 1);
+var import_node_fs = __toESM(require("node:fs"), 1);
+var import_node_os = __toESM(require("node:os"), 1);
+var import_node_path = __toESM(require("node:path"), 1);
+
+// src/types.ts
+var MODEL_CATALOG = {
+  "gpt-6.3-astra": {
+    id: "gpt-6.3-astra",
+    label: "GPT-6.3 Astra",
+    provider: "gpt",
+    roleHint: "decision",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    defaultEffort: "medium"
+  },
+  "gpt-6.2-sol": {
+    id: "gpt-6.2-sol",
+    label: "GPT-6.2 Sol",
+    provider: "gpt",
+    roleHint: "decision",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    defaultEffort: "medium"
+  },
+  "gpt-6.1-terra": {
+    id: "gpt-6.1-terra",
+    label: "GPT-6.1 Terra",
+    provider: "gpt",
+    roleHint: "execution",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    defaultEffort: "low"
+  },
+  "gpt-6-luna": {
+    id: "gpt-6-luna",
+    label: "GPT-6 Luna",
+    provider: "gpt",
+    roleHint: "execution",
+    efforts: ["low", "medium", "high", "xhigh", "max"],
+    defaultEffort: "medium"
+  },
+  "Gemini 4 Neon": {
+    id: "Gemini 4 Neon",
+    label: "Gemini 4 Neon",
+    provider: "gemini",
+    roleHint: "decision",
+    efforts: ["low", "medium", "high", "xhigh"],
+    defaultEffort: "high"
+  },
+  "Gemini 4 Carbon": {
+    id: "Gemini 4 Carbon",
+    label: "Gemini 4 Carbon",
+    provider: "gemini",
+    roleHint: "decision",
+    efforts: ["low", "medium", "high"],
+    defaultEffort: "medium"
+  },
+  "Gemini 4 Hydrogen": {
+    id: "Gemini 4 Hydrogen",
+    label: "Gemini 4 Hydrogen",
+    provider: "gemini",
+    roleHint: "execution",
+    efforts: ["low", "medium", "high", "xhigh"],
+    defaultEffort: "medium"
+  }
+};
+var DECISION_MODELS_BY_PROVIDER = {
+  gpt: ["gpt-6.3-astra", "gpt-6.2-sol"],
+  gemini: ["Gemini 4 Neon", "Gemini 4 Carbon"]
+};
+var EXECUTION_MODELS_BY_PROVIDER = {
+  gpt: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
+  gemini: ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen"]
+};
+var NORMAL_MODELS_BY_PROVIDER = {
+  gpt: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
+  gemini: ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen"]
+};
+var DEFAULT_PERMISSIONS = {
+  preset: "read-only",
+  customOverride: false,
+  gptSandbox: "read-only",
+  geminiMode: "plan-sandbox",
+  workingDir: ""
+};
+var PERMISSION_LABELS = {
+  "read-only": "Read-only",
+  "workspace-write": "Workspace",
+  "auto-sandbox": "Auto",
+  "full-access": "Full"
+};
+var PRESET_PROVIDER_MAP = {
+  "read-only": { gptSandbox: "read-only", geminiMode: "plan-sandbox" },
+  "workspace-write": { gptSandbox: "workspace-write", geminiMode: "accept-edits-sandbox" },
+  "auto-sandbox": { gptSandbox: "approve-for-me", geminiMode: "auto-sandbox" },
+  "full-access": { gptSandbox: "danger-full-access", geminiMode: "skip-permissions" }
+};
+function resolveEffectivePermissions(perms) {
+  if (perms.customOverride) {
+    return {
+      gptSandbox: perms.gptSandbox,
+      geminiMode: perms.geminiMode,
+      workingDir: perms.workingDir.trim()
+    };
+  }
+  const mapped = PRESET_PROVIDER_MAP[perms.preset] ?? PRESET_PROVIDER_MAP["read-only"];
+  return {
+    gptSandbox: mapped.gptSandbox,
+    geminiMode: mapped.geminiMode,
+    workingDir: perms.workingDir.trim()
+  };
+}
+var MAX_CONTEXT_BRIEF_CHARS = 300;
+var MIN_REVIEW_ROUNDS = 1;
+var MAX_REVIEW_ROUNDS = 10;
+var MIN_SUPERVISE_EXEC_ROUNDS = 2;
+var DEFAULT_CONFIG = {
+  active: true,
+  orchestratorEnabled: false,
+  lockOrchestration: true,
+  saveHistory: false,
+  normal: {
+    provider: "gpt",
+    model: "gpt-6.3-astra",
+    effort: "medium"
+  },
+  decisionOrder: ["gpt", "gemini"],
+  decisionModels: {
+    gpt: {
+      enabled: true,
+      model: "gpt-6.3-astra",
+      effort: "medium"
+    },
+    gemini: {
+      enabled: true,
+      model: "Gemini 4 Neon",
+      effort: "high"
+    }
+  },
+  decisionMode: "collaborate",
+  maxRounds: 2,
+  executionModels: {
+    gpt: {
+      enabled: false,
+      model: "gpt-6.2-sol",
+      effort: "medium"
+    },
+    gemini: {
+      enabled: true,
+      model: "Gemini 4 Hydrogen",
+      effort: "medium"
+    }
+  },
+  executionStrategy: "split",
+  permissions: { ...DEFAULT_PERMISSIONS },
+  modelAliases: {}
+};
+function getModelSpec(modelId, fallbackProvider = "gpt") {
+  if (MODEL_CATALOG[modelId]) {
+    return MODEL_CATALOG[modelId];
+  }
+  return fallbackProvider === "gpt" ? MODEL_CATALOG["gpt-6.3-astra"] : MODEL_CATALOG["Gemini 4 Neon"];
+}
+function normalizeEffort(modelId, effort, provider) {
+  const spec = getModelSpec(modelId, provider);
+  if (effort && spec.efforts.includes(effort)) {
+    return effort;
+  }
+  return spec.defaultEffort;
+}
+function normalizeSlot(raw, provider, defaults2, allowedModelIds) {
+  const candidateModel = typeof raw?.model === "string" ? raw.model : defaults2.model;
+  const spec = MODEL_CATALOG[candidateModel];
+  const isAllowed = !allowedModelIds || allowedModelIds.includes(candidateModel);
+  const model = spec && spec.provider === provider && isAllowed ? spec.id : defaults2.model;
+  const effort = normalizeEffort(model, raw?.effort ?? defaults2.effort, provider);
+  const enabled = typeof raw?.enabled === "boolean" ? raw.enabled : defaults2.enabled;
+  return { enabled, model, effort };
+}
+var VALID_PRESETS = [
+  "read-only",
+  "workspace-write",
+  "auto-sandbox",
+  "full-access"
+];
+var VALID_GPT_PERMS = [
+  "read-only",
+  "workspace-write",
+  "approve-for-me",
+  "danger-full-access"
+];
+var VALID_GEMINI_PERMS = [
+  "plan-sandbox",
+  "accept-edits-sandbox",
+  "auto-sandbox",
+  "skip-permissions"
+];
+function normalizePermissions(raw) {
+  const preset = raw?.preset && VALID_PRESETS.includes(raw.preset) ? raw.preset : DEFAULT_PERMISSIONS.preset;
+  const customOverride = Boolean(raw?.customOverride);
+  const gptSandbox = raw?.gptSandbox && VALID_GPT_PERMS.includes(raw.gptSandbox) ? raw.gptSandbox : PRESET_PROVIDER_MAP[preset].gptSandbox;
+  const geminiMode = raw?.geminiMode && VALID_GEMINI_PERMS.includes(raw.geminiMode) ? raw.geminiMode : PRESET_PROVIDER_MAP[preset].geminiMode;
+  const workingDir = typeof raw?.workingDir === "string" ? raw.workingDir.trim() : "";
+  return {
+    preset,
+    customOverride,
+    gptSandbox,
+    geminiMode,
+    workingDir
+  };
+}
+function normalizeConfig(input) {
+  const raw = input ?? {};
+  const normalProvider = raw.normal?.provider === "gemini" ? "gemini" : "gpt";
+  const rawNormalModel = raw.normal?.model ?? (normalProvider === "gpt" ? "gpt-6.3-astra" : "Gemini 4 Neon");
+  const normalSpec = MODEL_CATALOG[rawNormalModel];
+  const normalModel = normalSpec && normalSpec.provider === normalProvider && NORMAL_MODELS_BY_PROVIDER[normalProvider].includes(normalSpec.id) ? normalSpec.id : normalProvider === "gpt" ? "gpt-6.3-astra" : "Gemini 4 Neon";
+  const normalEffort = normalizeEffort(normalModel, raw.normal?.effort, normalProvider);
+  const decisionOrder = Array.isArray(raw.decisionOrder) && raw.decisionOrder[0] === "gemini" && raw.decisionOrder[1] === "gpt" ? ["gemini", "gpt"] : ["gpt", "gemini"];
+  const decisionModels = {
+    gpt: normalizeSlot(
+      raw.decisionModels?.gpt,
+      "gpt",
+      DEFAULT_CONFIG.decisionModels.gpt,
+      DECISION_MODELS_BY_PROVIDER.gpt
+    ),
+    gemini: normalizeSlot(
+      raw.decisionModels?.gemini,
+      "gemini",
+      DEFAULT_CONFIG.decisionModels.gemini,
+      DECISION_MODELS_BY_PROVIDER.gemini
+    )
+  };
+  const executionModels = {
+    gpt: normalizeSlot(
+      raw.executionModels?.gpt,
+      "gpt",
+      DEFAULT_CONFIG.executionModels.gpt,
+      EXECUTION_MODELS_BY_PROVIDER.gpt
+    ),
+    gemini: normalizeSlot(
+      raw.executionModels?.gemini,
+      "gemini",
+      DEFAULT_CONFIG.executionModels.gemini,
+      EXECUTION_MODELS_BY_PROVIDER.gemini
+    )
+  };
+  const active = typeof raw.active === "boolean" ? raw.active : DEFAULT_CONFIG.active;
+  const orchestratorEnabled = typeof raw.orchestratorEnabled === "boolean" ? raw.orchestratorEnabled : DEFAULT_CONFIG.orchestratorEnabled;
+  if (orchestratorEnabled && !decisionModels.gpt.enabled && !decisionModels.gemini.enabled) {
+    decisionModels[decisionOrder[0]].enabled = true;
+  }
+  const decisionMode = raw.decisionMode === "compare" || raw.decisionMode === "supervise" ? raw.decisionMode : "collaborate";
+  const rawRounds = typeof raw.maxRounds === "number" && Number.isFinite(raw.maxRounds) ? Math.round(raw.maxRounds) : DEFAULT_CONFIG.maxRounds;
+  const hasAnyExecutor = executionModels.gpt.enabled || executionModels.gemini.enabled;
+  const minAllowedRounds = orchestratorEnabled && decisionMode === "supervise" && hasAnyExecutor ? MIN_SUPERVISE_EXEC_ROUNDS : MIN_REVIEW_ROUNDS;
+  const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(minAllowedRounds, rawRounds));
+  const lockOrchestration = typeof raw.lockOrchestration === "boolean" ? raw.lockOrchestration : DEFAULT_CONFIG.lockOrchestration;
+  const executionStrategy = raw.executionStrategy === "compare" ? "compare" : "split";
+  const permissions = normalizePermissions(raw.permissions);
+  const saveHistory = raw.saveHistory === true;
+  const modelAliases = {};
+  if (raw.modelAliases && typeof raw.modelAliases === "object") {
+    for (const [k, v] of Object.entries(raw.modelAliases)) {
+      if (typeof k === "string" && typeof v === "string" && v.trim().length > 0) {
+        modelAliases[k] = v.trim();
+      }
+    }
+  }
+  return {
+    active,
+    orchestratorEnabled,
+    lockOrchestration,
+    saveHistory,
+    normal: {
+      provider: normalProvider,
+      model: normalModel,
+      effort: normalEffort
+    },
+    decisionOrder,
+    decisionModels,
+    decisionMode,
+    maxRounds,
+    executionModels,
+    executionStrategy,
+    permissions,
+    modelAliases
+  };
+}
+var GPT_PERM_RANK = {
+  "read-only": 0,
+  "workspace-write": 1,
+  "approve-for-me": 2,
+  "danger-full-access": 3
+};
+var GEMINI_PERM_RANK = {
+  "plan-sandbox": 0,
+  "accept-edits-sandbox": 1,
+  "auto-sandbox": 2,
+  "skip-permissions": 3
+};
+function isWritablePermission(perms) {
+  const eff = resolveEffectivePermissions(perms);
+  return eff.gptSandbox !== "read-only" || eff.geminiMode !== "plan-sandbox";
+}
+function withReadOnlyPermissions(config2) {
+  return {
+    ...config2,
+    permissions: {
+      ...config2.permissions,
+      preset: "read-only",
+      customOverride: false,
+      gptSandbox: "read-only",
+      geminiMode: "plan-sandbox"
+    }
+  };
+}
+function enforcePermissionCeiling(candidate, ceiling) {
+  const effCand = resolveEffectivePermissions(candidate);
+  const effCeil = resolveEffectivePermissions(ceiling);
+  const gptSandbox = GPT_PERM_RANK[effCand.gptSandbox] <= GPT_PERM_RANK[effCeil.gptSandbox] ? effCand.gptSandbox : effCeil.gptSandbox;
+  const geminiMode = GEMINI_PERM_RANK[effCand.geminiMode] <= GEMINI_PERM_RANK[effCeil.geminiMode] ? effCand.geminiMode : effCeil.geminiMode;
+  const sameAsCeiling = gptSandbox === effCeil.gptSandbox && geminiMode === effCeil.geminiMode;
+  const workingDir = effCeil.workingDir ? effCeil.workingDir : "";
+  return {
+    preset: sameAsCeiling ? ceiling.preset : gptSandbox === "read-only" && geminiMode === "plan-sandbox" ? "read-only" : candidate.preset,
+    customOverride: sameAsCeiling ? ceiling.customOverride : !(gptSandbox === "read-only" && geminiMode === "plan-sandbox"),
+    gptSandbox,
+    geminiMode,
+    workingDir
+  };
+}
+function sanitizePathText(text) {
+  return text.replace(/[A-Za-z]:\\Users\\[^\\\s'"`<>|]+/g, "<USER_HOME>").replace(/[A-Za-z]:\/Users\/[^/\s'"`<>|]+/g, "<USER_HOME>").replace(/\/(?:Users|home)\/[^/\s'"`<>|]+/g, "<USER_HOME>");
+}
+function sanitizeConfigForModel(config2) {
+  return {
+    active: config2.active,
+    orchestratorEnabled: config2.orchestratorEnabled,
+    lockOrchestration: config2.lockOrchestration,
+    saveHistory: config2.saveHistory,
+    normal: config2.normal,
+    decisionOrder: config2.decisionOrder,
+    decisionModels: config2.decisionModels,
+    decisionMode: config2.decisionMode,
+    maxRounds: config2.maxRounds,
+    executionModels: config2.executionModels,
+    executionStrategy: config2.executionStrategy,
+    permissions: {
+      preset: config2.permissions.preset,
+      customOverride: config2.permissions.customOverride,
+      gptSandbox: config2.permissions.gptSandbox,
+      geminiMode: config2.permissions.geminiMode,
+      hasWorkingDir: Boolean(config2.permissions.workingDir)
+    },
+    modelAliases: config2.modelAliases
+  };
+}
+function sanitizeEnvForModel(env) {
+  return {
+    codex: {
+      installed: env.codex.installed,
+      version: env.codex.version,
+      installHint: env.codex.installHint
+    },
+    agy: {
+      installed: env.agy.installed,
+      version: env.agy.version,
+      installHint: env.agy.installHint
+    },
+    checkedAt: env.checkedAt
+  };
+}
+function sanitizeQuotasForModel(quotas) {
+  return {
+    fetchedAt: quotas.fetchedAt,
+    gpt: {
+      ...quotas.gpt,
+      message: quotas.gpt.message ? sanitizePathText(quotas.gpt.message) : void 0
+    },
+    gemini: {
+      ...quotas.gemini,
+      message: quotas.gemini.message ? sanitizePathText(quotas.gemini.message) : void 0
+    }
+  };
+}
+function getActiveDecisionSlots(config2) {
+  return config2.decisionOrder.map((provider) => ({ provider, slot: config2.decisionModels[provider] })).filter((entry) => entry.slot.enabled);
+}
+function getActiveExecutionSlots(config2) {
+  const order = ["gpt", "gemini"];
+  return order.map((provider) => ({ provider, slot: config2.executionModels[provider] })).filter((entry) => entry.slot.enabled);
+}
+var MODE_LABELS = {
+  collaborate: "Collaborate",
+  compare: "Compare",
+  supervise: "Supervise"
+};
+function getTopologyTag(config2) {
+  if (!config2.active) {
+    return "Off";
+  }
+  if (!config2.orchestratorEnabled) {
+    const spec = getModelSpec(config2.normal.model, config2.normal.provider);
+    return `${spec.label} \xB7 ${config2.normal.effort}`;
+  }
+  const dCount = getActiveDecisionSlots(config2).length;
+  const eCount = getActiveExecutionSlots(config2).length;
+  const modeText = dCount >= 2 ? ` \xB7 ${MODE_LABELS[config2.decisionMode]}` : "";
+  return `${dCount}\u2192${eCount}${modeText}`;
+}
+function summarizePermissions(perms, opts) {
+  const dirSuffix = perms.workingDir ? opts?.includeWorkingDir ? ` (${perms.workingDir})` : " (custom workspace)" : "";
+  if (perms.customOverride) {
+    return `Perm: GPT=${perms.gptSandbox} / Gemini=${perms.geminiMode}${dirSuffix}`;
+  }
+  return `Perm: ${PERMISSION_LABELS[perms.preset]}${dirSuffix}`;
+}
+function summarizeConfig(config2, opts) {
+  if (!config2.active) {
+    return "BiMo: Off (native mode)";
+  }
+  const permDesc = summarizePermissions(config2.permissions, opts);
+  if (!config2.orchestratorEnabled) {
+    const spec = getModelSpec(config2.normal.model, config2.normal.provider);
+    return `Single: ${spec.label} (${config2.normal.effort}) | ${permDesc}`;
+  }
+  const decisions = getActiveDecisionSlots(config2).map((d, idx) => {
+    const label = getModelSpec(d.slot.model, d.provider).label;
+    const roleTag = config2.decisionMode === "supervise" && getActiveDecisionSlots(config2).length >= 2 ? idx === 0 ? "[Review]" : "[Draft]" : "";
+    return `${roleTag}${label}(${d.slot.effort})`;
+  });
+  const executors = getActiveExecutionSlots(config2).map((e) => {
+    const label = getModelSpec(e.slot.model, e.provider).label;
+    return `${label}(${e.slot.effort})`;
+  });
+  const modeDesc = decisions.length >= 2 ? ` | ${MODE_LABELS[config2.decisionMode]}(${config2.maxRounds}r)` : "";
+  const execDesc = executors.length === 0 ? " | Exec: none" : executors.length === 1 ? ` | Exec: ${executors[0]}` : ` | Exec: ${executors.join(" + ")} (${config2.executionStrategy === "compare" ? "Compare" : "Split"})`;
+  return `[${getTopologyTag(config2)}] Decision: ${decisions.join(" -> ")}${modeDesc}${execDesc} | ${permDesc}`;
+}
+
+// src/config-store.ts
+var MAX_HISTORY_RECORDS = 50;
+function resolveDataDir(cliArg) {
+  if (cliArg && cliArg.trim().length > 0) {
+    return import_node_path.default.resolve(cliArg.trim());
+  }
+  const envDir = process.env.BIMO_DATA_DIR || process.env.DUAL_ORCHESTRATOR_DATA_DIR;
+  if (envDir && envDir.trim().length > 0) {
+    return import_node_path.default.resolve(envDir.trim());
+  }
+  return import_node_path.default.join(import_node_os.default.homedir(), ".bimo");
+}
+function sleepSync(ms) {
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.wait(new Int32Array(sab), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+    }
+  }
+}
+function withFileLock(lockPath, fn) {
+  const dir = import_node_path.default.dirname(lockPath);
+  import_node_fs.default.mkdirSync(dir, { recursive: true });
+  const staleMs = 1e4;
+  let fd = null;
+  for (let attempt = 0; attempt < 150; attempt++) {
+    try {
+      fd = import_node_fs.default.openSync(lockPath, "wx");
+      break;
+    } catch (err) {
+      const code = err?.code;
+      if (code !== "EEXIST") {
+        throw err;
+      }
+      try {
+        const stat = import_node_fs.default.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          import_node_fs.default.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+      }
+      sleepSync(10);
+    }
+  }
+  if (fd === null) {
+    throw new Error(`Timed out acquiring lock: ${import_node_path.default.basename(lockPath)}`);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      import_node_fs.default.closeSync(fd);
+    } catch {
+    }
+    try {
+      import_node_fs.default.unlinkSync(lockPath);
+    } catch {
+    }
+  }
+}
+function atomicWriteJson(filePath, payload) {
+  const dir = import_node_path.default.dirname(filePath);
+  import_node_fs.default.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  import_node_fs.default.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+  import_node_fs.default.renameSync(tmpPath, filePath);
+}
+function resolveWorkspaceHash(workingDir) {
+  const base = workingDir && workingDir.trim().length > 0 ? import_node_path.default.resolve(workingDir.trim()) : process.cwd();
+  const normalized = process.platform === "win32" ? base.toLowerCase() : base;
+  return import_node_crypto.default.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+}
+var ConfigStore = class {
+  dataDir;
+  configPath;
+  quotaCachePath;
+  historyPath;
+  legacyHistoryPath;
+  constructor(dataDir) {
+    this.dataDir = resolveDataDir(dataDir);
+    this.configPath = import_node_path.default.join(this.dataDir, "config.json");
+    this.quotaCachePath = import_node_path.default.join(this.dataDir, "quota-cache.json");
+    this.historyPath = this.getHistoryPath();
+    this.legacyHistoryPath = import_node_path.default.join(this.dataDir, "history.jsonl");
+  }
+  getHistoryPath(workingDir) {
+    return import_node_path.default.join(this.dataDir, `history-${resolveWorkspaceHash(workingDir)}.jsonl`);
+  }
+  ensureDir() {
+    import_node_fs.default.mkdirSync(this.dataDir, { recursive: true });
+  }
+  loadConfig() {
+    try {
+      if (!import_node_fs.default.existsSync(this.configPath)) {
+        const legacyPath = import_node_path.default.join(import_node_os.default.homedir(), ".dual-orchestrator", "config.json");
+        if (this.dataDir === import_node_path.default.join(import_node_os.default.homedir(), ".bimo") && import_node_fs.default.existsSync(legacyPath)) {
+          try {
+            const legacyRaw = import_node_fs.default.readFileSync(legacyPath, "utf8");
+            const migrated = normalizeConfig(JSON.parse(legacyRaw));
+            this.saveConfig(migrated);
+            return migrated;
+          } catch {
+          }
+        }
+        const normalized = normalizeConfig(DEFAULT_CONFIG);
+        this.saveConfig(normalized);
+        return normalized;
+      }
+      const raw = import_node_fs.default.readFileSync(this.configPath, "utf8");
+      const parsed = JSON.parse(raw);
+      return normalizeConfig(parsed);
+    } catch (err) {
+      console.error("[bimo] Failed to load config.json, falling back to safe Off state:", err);
+      return normalizeConfig({ ...DEFAULT_CONFIG, active: false });
+    }
+  }
+  saveConfig(input) {
+    const normalized = normalizeConfig(input);
+    atomicWriteJson(this.configPath, normalized);
+    return normalized;
+  }
+  loadQuotaCache() {
+    try {
+      if (!import_node_fs.default.existsSync(this.quotaCachePath)) {
+        return null;
+      }
+      const raw = import_node_fs.default.readFileSync(this.quotaCachePath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.fetchedAt === "number" && parsed.gpt && parsed.gemini) {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  saveQuotaCache(snapshot) {
+    try {
+      atomicWriteJson(this.quotaCachePath, snapshot);
+    } catch (err) {
+      console.error("[bimo] Failed to save quota cache:", err);
+    }
+  }
+  appendRun(record2, workingDir) {
+    try {
+      this.ensureDir();
+      const targetPath = this.getHistoryPath(workingDir);
+      withFileLock(`${targetPath}.lock`, () => {
+        const existing = this.loadAllRunsRaw(workingDir);
+        existing.push(record2);
+        const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
+        const body = trimmed.map((item) => JSON.stringify(item)).join("\n") + (trimmed.length > 0 ? "\n" : "");
+        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+        import_node_fs.default.writeFileSync(tmpPath, body, "utf8");
+        import_node_fs.default.renameSync(tmpPath, targetPath);
+      });
+    } catch (err) {
+      console.error("[bimo] Failed to append run history:", err);
+    }
+  }
+  loadRecentRuns(limit = 10, workingDir) {
+    const all = this.loadAllRunsRaw(workingDir);
+    if (all.length === 0) return [];
+    return all.slice(-Math.max(1, limit)).reverse();
+  }
+  getHistoryCount(workingDir) {
+    return this.loadAllRunsRaw(workingDir).length;
+  }
+  clearHistory(workingDir) {
+    try {
+      const targetPath = this.getHistoryPath(workingDir);
+      return withFileLock(`${targetPath}.lock`, () => {
+        if (import_node_fs.default.existsSync(targetPath)) {
+          import_node_fs.default.unlinkSync(targetPath);
+        }
+        return !import_node_fs.default.existsSync(targetPath);
+      });
+    } catch (err) {
+      console.error("[bimo] Failed to clear run history:", err);
+      return false;
+    }
+  }
+  hasLegacyHistory() {
+    return import_node_fs.default.existsSync(this.legacyHistoryPath);
+  }
+  clearLegacyHistory() {
+    try {
+      return withFileLock(`${this.legacyHistoryPath}.lock`, () => {
+        if (import_node_fs.default.existsSync(this.legacyHistoryPath)) {
+          import_node_fs.default.unlinkSync(this.legacyHistoryPath);
+        }
+        return !import_node_fs.default.existsSync(this.legacyHistoryPath);
+      });
+    } catch (err) {
+      console.error("[bimo] Failed to clear legacy run history:", err);
+      return false;
+    }
+  }
+  loadAllRunsRaw(workingDir) {
+    try {
+      const targetPath = this.getHistoryPath(workingDir);
+      if (!import_node_fs.default.existsSync(targetPath)) {
+        return [];
+      }
+      const lines = import_node_fs.default.readFileSync(targetPath, "utf8").split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+      const records = [];
+      for (const line of lines) {
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed && typeof parsed.runId === "string") {
+            records.push(parsed);
+          }
+        } catch {
+        }
+      }
+      return records;
+    } catch {
+      return [];
+    }
+  }
+};
+
+// src/runners.ts
+var import_node_child_process = require("node:child_process");
+var import_node_fs2 = __toESM(require("node:fs"), 1);
+var import_node_os2 = __toESM(require("node:os"), 1);
+var import_node_path2 = __toESM(require("node:path"), 1);
+var RunnerError = class extends Error {
+  code;
+  provider;
+  constructor(code, provider, message) {
+    super(message);
+    this.name = "RunnerError";
+    this.code = code;
+    this.provider = provider;
+  }
+};
+function quoteWinCmdArg(arg) {
+  if (/^[a-zA-Z0-9_./:=+-]+$/.test(arg)) {
+    return arg;
+  }
+  return `"${arg.replace(/"/g, '""')}"`;
+}
+function spawnBinary(binaryPath, args, options) {
+  options?.signal?.throwIfAborted();
+  const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
+  const child = isWinCmd ? (0, import_node_child_process.spawn)(
+    process.env.ComSpec || "cmd.exe",
+    ["/d", "/s", "/c", `"${[quoteWinCmdArg(binaryPath), ...args.map(quoteWinCmdArg)].join(" ")}"`],
+    {
+      cwd: options?.cwd || process.cwd(),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      windowsVerbatimArguments: true
+    }
+  ) : (0, import_node_child_process.spawn)(binaryPath, args, {
+    cwd: options?.cwd || process.cwd(),
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    shell: false
+  });
+  const timeoutMs = options?.timeoutMs ?? 18e4;
+  const resultPromise = new Promise(
+    (resolve, reject) => {
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      function terminate(reason) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (process.platform === "win32" && child.pid) {
+          (0, import_node_child_process.spawnSync)(
+            import_node_path2.default.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"),
+            ["/pid", String(child.pid), "/t", "/f"],
+            { windowsHide: true, timeout: 2500, stdio: "ignore" }
+          );
+        }
+        try {
+          child.kill("SIGTERM");
+        } catch {
+        }
+        reject(new Error(reason));
+      }
+      const timer = setTimeout(() => terminate("CLI timeout"), timeoutMs);
+      const abort = () => terminate("Cancelled");
+      options?.signal?.addEventListener("abort", abort, { once: true });
+      child.once("close", () => options?.signal?.removeEventListener("abort", abort));
+      child.stdin?.on("error", () => terminate("CLI closed input early"));
+      child.stdout?.on("data", (chunk) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr?.on("data", (chunk) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ stdout, stderr, exitCode: code });
+      });
+      if (options?.stdinText !== void 0) {
+        child.stdin?.write(options.stdinText, "utf8");
+        child.stdin?.end();
+      }
+    }
+  );
+  return { child, resultPromise };
+}
+function resolveBinary(name) {
+  const candidates = [];
+  try {
+    const cmd = process.platform === "win32" ? "where.exe" : "which";
+    const raw = (0, import_node_child_process.execFileSync)(cmd, [name], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 3e3,
+      windowsHide: true
+    });
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (process.platform === "win32") {
+        if (/\.(exe|cmd|bat|com)$/i.test(trimmed)) {
+          candidates.push(trimmed);
+        }
+      } else {
+        candidates.push(trimmed);
+      }
+    }
+  } catch {
+  }
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA || import_node_path2.default.join(import_node_os2.default.homedir(), "AppData", "Local");
+    const appData = process.env.APPDATA || import_node_path2.default.join(import_node_os2.default.homedir(), "AppData", "Roaming");
+    const userProfile = import_node_os2.default.homedir();
+    if (name === "codex") {
+      candidates.push(
+        import_node_path2.default.join(appData, "npm", "codex.exe"),
+        import_node_path2.default.join(appData, "npm", "codex.cmd")
+      );
+    } else if (name === "agy") {
+      candidates.push(
+        import_node_path2.default.join(localAppData, "agy", "bin", "agy.exe"),
+        import_node_path2.default.join(localAppData, "Programs", "antigravity-cli", "agy.exe"),
+        import_node_path2.default.join(localAppData, "Google", "AntigravityCLI", "agy.exe"),
+        import_node_path2.default.join(localAppData, "Microsoft", "WinGet", "Links", "agy.exe"),
+        import_node_path2.default.join(userProfile, ".local", "bin", "agy.exe"),
+        import_node_path2.default.join(userProfile, ".antigravity", "bin", "agy.exe")
+      );
+    }
+  }
+  const existing = candidates.filter((p) => {
+    try {
+      return import_node_fs2.default.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
+  if (existing.length === 0) return null;
+  const exeMatch = existing.find((p) => /\.exe$/i.test(p));
+  return exeMatch || existing[0];
+}
+function readBinaryVersion(binaryPath) {
+  try {
+    const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
+    const res = isWinCmd ? (0, import_node_child_process.spawnSync)(
+      process.env.ComSpec || "cmd.exe",
+      ["/d", "/s", "/c", `"${quoteWinCmdArg(binaryPath)} --version"`],
+      { encoding: "utf8", timeout: 5e3, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: true }
+    ) : (0, import_node_child_process.spawnSync)(binaryPath, ["--version"], {
+      encoding: "utf8",
+      timeout: 5e3,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    const raw = res.stdout || "";
+    const line = raw.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0 && !l.startsWith("WARNING:"));
+    return line || null;
+  } catch {
+    return null;
+  }
+}
+var AGY_INSTALL_HINT = "PowerShell \u8FD0\u884C: winget install -e --id Google.AntigravityCLI  (\u6216 irm https://antigravity.google/cli/install.ps1 | iex)\uFF0C\u7136\u540E\u8FD0\u884C agy \u5B8C\u6210\u767B\u5F55\u3002";
+var CODEX_INSTALL_HINT = "\u8FD0\u884C: npm install -g @openai/codex && codex login (\u9009\u62E9 Sign in with ChatGPT)\u3002";
+function checkEnvironment() {
+  const codexPath = resolveBinary("codex");
+  const agyPath = resolveBinary("agy");
+  const codex = {
+    installed: Boolean(codexPath),
+    path: codexPath,
+    version: codexPath ? readBinaryVersion(codexPath) : null,
+    installHint: codexPath ? void 0 : CODEX_INSTALL_HINT
+  };
+  const agy = {
+    installed: Boolean(agyPath),
+    path: agyPath,
+    version: agyPath ? readBinaryVersion(agyPath) : null,
+    installHint: agyPath ? void 0 : AGY_INSTALL_HINT
+  };
+  return {
+    codex,
+    agy,
+    checkedAt: Date.now()
+  };
+}
+function resolveConfiguredModel(model, config2) {
+  const alias = config2.modelAliases?.[model];
+  return alias && alias.trim().length > 0 ? alias.trim() : model;
+}
+function resolveAgyModelSlug(model, effort, config2) {
+  const alias = config2.modelAliases?.[model];
+  if (alias && alias.trim().length > 0) {
+    return alias.trim();
+  }
+  const normalizedEffort = (effort || "medium").toLowerCase();
+  if (model === "Gemini 4 Neon") {
+    return `gemini-4-neon-${normalizedEffort}`;
+  }
+  if (model === "Gemini 4 Carbon") {
+    return `gemini-4-carbon-${normalizedEffort}`;
+  }
+  if (model === "Gemini 4 Hydrogen") {
+    return `gemini-4-hydrogen-${normalizedEffort}`;
+  }
+  return model;
+}
+function buildCodexExecArgs(resolvedModel, effort, tmpOutFile, config2) {
+  const eff = resolveEffectivePermissions(config2.permissions);
+  const permArgs = [];
+  if (eff.gptSandbox === "read-only") {
+    permArgs.push("-s", "read-only");
+  } else if (eff.gptSandbox === "workspace-write") {
+    permArgs.push("-s", "workspace-write");
+  } else if (eff.gptSandbox === "approve-for-me") {
+    permArgs.push("--approve-for-me");
+  } else if (eff.gptSandbox === "danger-full-access") {
+    permArgs.push("--dangerously-bypass-approvals-and-sandbox");
+  }
+  const dirArgs = eff.workingDir ? ["-C", eff.workingDir] : [];
+  return [
+    "exec",
+    "-m",
+    resolvedModel,
+    "-c",
+    `model_reasoning_effort=${effort}`,
+    "--skip-git-repo-check",
+    "--ephemeral",
+    ...permArgs,
+    ...dirArgs,
+    "-o",
+    tmpOutFile,
+    "-"
+  ];
+}
+function buildAgyExecArgs(resolvedModel, effort, promptArg, config2) {
+  const eff = resolveEffectivePermissions(config2.permissions);
+  const permArgs = [];
+  if (eff.geminiMode === "plan-sandbox") {
+    permArgs.push("--mode", "plan", "--sandbox");
+  } else if (eff.geminiMode === "accept-edits-sandbox") {
+    permArgs.push("--mode", "accept-edits", "--sandbox");
+  } else if (eff.geminiMode === "auto-sandbox") {
+    permArgs.push("--mode", "auto", "--sandbox");
+  } else if (eff.geminiMode === "skip-permissions") {
+    permArgs.push("--mode", "auto", "--dangerously-skip-permissions");
+  }
+  const dirArgs = eff.workingDir ? ["--add-dir", eff.workingDir] : [];
+  return [
+    "-p",
+    promptArg,
+    "--disable-slash-commands",
+    "--model",
+    resolvedModel,
+    "--effort",
+    effort,
+    ...permArgs,
+    ...dirArgs,
+    "--output-format",
+    "json"
+  ];
+}
+var CliModelRunner = class {
+  async run(req, config2, ceilingConfig) {
+    if (!config2.active || ceilingConfig && !ceilingConfig.active) {
+      throw new RunnerError(
+        "PERMISSION_DENIED",
+        req.provider,
+        "BiMo is Off; CLI invocation denied."
+      );
+    }
+    const clampedConfig = ceilingConfig ? {
+      ...config2,
+      permissions: enforcePermissionCeiling(config2.permissions, ceilingConfig.permissions)
+    } : config2;
+    const dir = clampedConfig.permissions.workingDir;
+    if (dir && (!import_node_path2.default.isAbsolute(dir) || !import_node_fs2.default.statSync(dir, { throwIfNoEntry: false })?.isDirectory())) {
+      throw new Error("Choose an existing absolute working directory.");
+    }
+    if (req.provider === "gpt") {
+      return this.runCodex(req, clampedConfig);
+    }
+    return this.runAgy(req, clampedConfig);
+  }
+  async runCodex(req, config2) {
+    const codexPath = resolveBinary("codex");
+    if (!codexPath) {
+      throw new RunnerError(
+        "CODEX_NOT_INSTALLED",
+        "gpt",
+        `codex CLI not found. ${CODEX_INSTALL_HINT}`
+      );
+    }
+    const resolvedModel = resolveConfiguredModel(req.model, config2);
+    const tmpOutFile = import_node_path2.default.join(
+      import_node_os2.default.tmpdir(),
+      `bimo-codex-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`
+    );
+    const safePerms = enforcePermissionCeiling(config2.permissions, config2.permissions);
+    const safeConfig = { ...config2, permissions: safePerms };
+    const eff = resolveEffectivePermissions(safePerms);
+    const args = buildCodexExecArgs(resolvedModel, req.effort, tmpOutFile, safeConfig);
+    const started = Date.now();
+    try {
+      const { resultPromise } = spawnBinary(codexPath, args, {
+        cwd: eff.workingDir && import_node_fs2.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
+        signal: req.signal,
+        stdinText: req.prompt,
+        timeoutMs: req.timeoutMs ?? 18e4
+      });
+      const { stdout, stderr, exitCode } = await resultPromise;
+      const durationMs = Date.now() - started;
+      let outputText = "";
+      if (import_node_fs2.default.existsSync(tmpOutFile)) {
+        outputText = import_node_fs2.default.readFileSync(tmpOutFile, "utf8").trim();
+      }
+      if (!outputText) {
+        outputText = stdout.trim();
+      }
+      if (exitCode !== 0 || !outputText) {
+        const errDetail = sanitizePathText(
+          stderr.trim() || stdout.trim() || `exit code ${exitCode}`
+        );
+        const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
+        throw new RunnerError(
+          isAuth ? "UNAUTHENTICATED" : "EXECUTION_FAILED",
+          "gpt",
+          `Codex failed (${resolvedModel}, exit ${exitCode}): ${errDetail.slice(0, 400)}`
+        );
+      }
+      return {
+        text: outputText,
+        durationMs,
+        resolvedModel
+      };
+    } catch (err) {
+      if (err instanceof RunnerError) throw err;
+      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
+      const code = /timed out/i.test(msg) ? "TIMEOUT" : "EXECUTION_FAILED";
+      throw new RunnerError(code, "gpt", `Codex execution error (${resolvedModel}): ${msg}`);
+    } finally {
+      try {
+        if (import_node_fs2.default.existsSync(tmpOutFile)) {
+          import_node_fs2.default.unlinkSync(tmpOutFile);
+        }
+      } catch {
+      }
+    }
+  }
+  async runAgy(req, config2) {
+    const agyPath = resolveBinary("agy");
+    if (!agyPath) {
+      throw new RunnerError(
+        "AGY_NOT_INSTALLED",
+        "gemini",
+        `agy CLI not found; cannot invoke ${req.model}. ${AGY_INSTALL_HINT}`
+      );
+    }
+    const resolvedModel = resolveAgyModelSlug(req.model, req.effort, config2);
+    const safePerms = enforcePermissionCeiling(config2.permissions, config2.permissions);
+    const safeConfig = { ...config2, permissions: safePerms };
+    const eff = resolveEffectivePermissions(safePerms);
+    const promptArg = "Follow the prompt provided on stdin strictly and concisely.";
+    const args = buildAgyExecArgs(resolvedModel, req.effort, promptArg, safeConfig);
+    const started = Date.now();
+    try {
+      const { resultPromise } = spawnBinary(agyPath, args, {
+        cwd: eff.workingDir && import_node_fs2.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
+        signal: req.signal,
+        stdinText: req.prompt,
+        timeoutMs: req.timeoutMs ?? 18e4
+      });
+      const { stdout, stderr, exitCode } = await resultPromise;
+      const durationMs = Date.now() - started;
+      const agyResult = parseAgyJsonResult(stdout);
+      if (exitCode !== 0 || agyResult.isError || !agyResult.text) {
+        const errDetail = sanitizePathText(
+          agyResult.errorDetail || stderr.trim() || stdout.trim() || `exit code ${exitCode}`
+        );
+        const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
+        throw new RunnerError(
+          isAuth ? "UNAUTHENTICATED" : "EXECUTION_FAILED",
+          "gemini",
+          `Antigravity CLI failed (${resolvedModel}, exit ${exitCode}): ${errDetail.slice(0, 400)}`
+        );
+      }
+      return {
+        text: agyResult.text,
+        durationMs,
+        resolvedModel
+      };
+    } catch (err) {
+      if (err instanceof RunnerError) throw err;
+      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
+      const code = /timed out/i.test(msg) ? "TIMEOUT" : "EXECUTION_FAILED";
+      throw new RunnerError(code, "gemini", `Antigravity CLI error (${resolvedModel}): ${msg}`);
+    }
+  }
+};
+function parseAgyJsonResult(stdout) {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return { text: "", isError: false, format: "empty" };
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    const statusStr = typeof parsed.status === "string" ? parsed.status.trim().toUpperCase() : "";
+    const rawError = typeof parsed.error === "string" ? parsed.error.trim() : parsed.error && typeof parsed.error === "object" ? JSON.stringify(parsed.error) : "";
+    const hasErrorFlag = parsed.is_error === true || Boolean(rawError) || statusStr.length > 0 && !["SUCCESS", "OK", "COMPLETED"].includes(statusStr);
+    const candidate = parsed.response ?? parsed.text ?? parsed.result ?? parsed.content ?? parsed.output ?? parsed.message;
+    let text = "";
+    if (typeof candidate === "string") {
+      text = candidate.trim();
+    } else if (Array.isArray(candidate)) {
+      text = candidate.map((part) => typeof part === "string" ? part : JSON.stringify(part)).join("\n").trim();
+    } else if (!hasErrorFlag) {
+      text = trimmed;
+    }
+    return {
+      text,
+      isError: hasErrorFlag,
+      format: "json",
+      errorDetail: hasErrorFlag ? rawError || text || `status=${statusStr}` : void 0
+    };
+  } catch {
+    const looksLikeCliError = /^(?:error|fatal|usage:|unknown (?:flag|command|option)|invalid (?:argument|flag|model)|unauthenticated)/i.test(
+      trimmed
+    ) || /\b(?:not logged in|authentication required|please sign in|access denied|rate limit exceeded)\b/i.test(
+      trimmed
+    );
+    return {
+      text: trimmed,
+      isError: looksLikeCliError,
+      format: "plain",
+      errorDetail: looksLikeCliError ? trimmed.slice(0, 300) : void 0
+    };
+  }
+}
+
+// src/quota.ts
+var QUOTA_CACHE_TTL_MS = 6e4;
+function toQuotaWindow(raw, defaultWindowMins) {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw;
+  const usedRaw = typeof obj.usedPercent === "number" ? obj.usedPercent : typeof obj.used_percent === "number" ? obj.used_percent : typeof obj.remainingPercent === "number" ? 100 - obj.remainingPercent : typeof obj.remaining_percent === "number" ? 100 - obj.remaining_percent : null;
+  if (usedRaw === null || !Number.isFinite(usedRaw)) return null;
+  const usedPercent = Math.max(0, Math.round(usedRaw));
+  const remainingPercent = Math.max(0, Math.min(100, Math.round(100 - usedPercent)));
+  const windowMins = typeof obj.windowDurationMins === "number" ? obj.windowDurationMins : typeof obj.window_minutes === "number" ? obj.window_minutes : defaultWindowMins;
+  const resetsAtRaw = obj.resetsAt ?? obj.resets_at ?? obj.resetAt ?? null;
+  let resetsAt = null;
+  if (typeof resetsAtRaw === "number" && Number.isFinite(resetsAtRaw)) {
+    resetsAt = resetsAtRaw > 1e12 ? Math.round(resetsAtRaw / 1e3) : Math.round(resetsAtRaw);
+  } else if (typeof resetsAtRaw === "string") {
+    const parsedMs = Date.parse(resetsAtRaw);
+    if (!Number.isNaN(parsedMs)) {
+      resetsAt = Math.round(parsedMs / 1e3);
+    }
+  }
+  return {
+    usedPercent,
+    remainingPercent,
+    windowMins,
+    resetsAt
+  };
+}
+function parseCodexRateLimitsPayload(result, now = Date.now()) {
+  if (!result || typeof result !== "object") {
+    return {
+      provider: "gpt",
+      status: "error",
+      planType: null,
+      fiveHour: null,
+      weekly: null,
+      message: "Codex app-server \u8FD4\u56DE\u4E3A\u7A7A",
+      updatedAt: now
+    };
+  }
+  const obj = result;
+  const byLimit = obj.rateLimitsByLimitId;
+  const bucket = obj.rateLimits ?? byLimit?.codex ?? (byLimit ? Object.values(byLimit)[0] : null);
+  if (!bucket || typeof bucket !== "object") {
+    return {
+      provider: "gpt",
+      status: "error",
+      planType: null,
+      fiveHour: null,
+      weekly: null,
+      message: "\u672A\u8FD4\u56DE rateLimits \u6570\u636E\uFF08\u8BF7\u786E\u8BA4\u5DF2\u7528 Plus \u8D26\u53F7\u767B\u5F55 codex\uFF09",
+      updatedAt: now
+    };
+  }
+  const fiveHour = toQuotaWindow(bucket.primary, 300);
+  const weekly = toQuotaWindow(bucket.secondary, 10080);
+  const planType = typeof bucket.planType === "string" ? bucket.planType : null;
+  return {
+    provider: "gpt",
+    status: fiveHour || weekly ? "ok" : "error",
+    planType,
+    fiveHour,
+    weekly,
+    message: fiveHour || weekly ? void 0 : "\u8D26\u53F7\u672A\u8FD4\u56DE 5 \u5C0F\u65F6\u6216\u5468\u989D\u5EA6\u7A97\u53E3",
+    updatedAt: now
+  };
+}
+async function readCodexQuota(timeoutMs = 12e3) {
+  const now = Date.now();
+  const codexPath = resolveBinary("codex");
+  if (!codexPath) {
+    return {
+      provider: "gpt",
+      status: "not_installed",
+      planType: null,
+      fiveHour: null,
+      weekly: null,
+      message: `\u672A\u68C0\u6D4B\u5230 codex CLI\u3002${CODEX_INSTALL_HINT}`,
+      updatedAt: now
+    };
+  }
+  const { child, resultPromise } = spawnBinary(codexPath, ["app-server", "--stdio"], {
+    timeoutMs
+  });
+  return new Promise((resolve) => {
+    let buffer = "";
+    let stderrBuf = "";
+    let settled = false;
+    let initSentAck = false;
+    const finish = (quota) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.stdin?.end();
+      } catch {
+      }
+      try {
+        child.kill("SIGTERM");
+      } catch {
+      }
+      resolve(quota);
+    };
+    const timer = setTimeout(() => {
+      finish({
+        provider: "gpt",
+        status: "error",
+        planType: null,
+        fiveHour: null,
+        weekly: null,
+        message: "\u8BFB\u53D6 Codex \u989D\u5EA6\u8D85\u65F6",
+        updatedAt: Date.now()
+      });
+    }, timeoutMs);
+    child.stderr?.on("data", (chunk) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+    child.stdout?.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith("{")) continue;
+        try {
+          const msg = JSON.parse(trimmed);
+          if (msg.id === 1) {
+            if (msg.error) {
+              finish({
+                provider: "gpt",
+                status: "error",
+                planType: null,
+                fiveHour: null,
+                weekly: null,
+                message: msg.error.message || "Codex app-server \u521D\u59CB\u5316\u5931\u8D25",
+                updatedAt: Date.now()
+              });
+              return;
+            }
+            if (!initSentAck) {
+              initSentAck = true;
+              child.stdin?.write(
+                JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }) + "\n",
+                "utf8"
+              );
+              child.stdin?.write(
+                JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", params: {} }) + "\n",
+                "utf8"
+              );
+            }
+          } else if (msg.id === 2) {
+            if (msg.error) {
+              const errMsg = msg.error.message || "\u8BFB\u53D6\u989D\u5EA6\u5931\u8D25";
+              const unauth = /auth|login|sign in|unauthorized/i.test(errMsg);
+              finish({
+                provider: "gpt",
+                status: unauth ? "unauthenticated" : "error",
+                planType: null,
+                fiveHour: null,
+                weekly: null,
+                message: errMsg,
+                updatedAt: Date.now()
+              });
+              return;
+            }
+            finish(parseCodexRateLimitsPayload(msg.result, Date.now()));
+            return;
+          }
+        } catch {
+        }
+      }
+    });
+    resultPromise.then(
+      ({ exitCode }) => {
+        if (!settled) {
+          const unauth = /login|unauth|sign in/i.test(stderrBuf);
+          finish({
+            provider: "gpt",
+            status: unauth ? "unauthenticated" : "error",
+            planType: null,
+            fiveHour: null,
+            weekly: null,
+            message: stderrBuf.trim() || `Codex app-server \u63D0\u524D\u9000\u51FA (code ${exitCode})`,
+            updatedAt: Date.now()
+          });
+        }
+      },
+      (err) => {
+        if (!settled) {
+          finish({
+            provider: "gpt",
+            status: "error",
+            planType: null,
+            fiveHour: null,
+            weekly: null,
+            message: err instanceof Error ? err.message : String(err),
+            updatedAt: Date.now()
+          });
+        }
+      }
+    );
+    try {
+      child.stdin?.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            clientInfo: {
+              name: "bimo",
+              version: "1.1.0"
+            }
+          }
+        }) + "\n",
+        "utf8"
+      );
+    } catch (err) {
+      finish({
+        provider: "gpt",
+        status: "error",
+        planType: null,
+        fiveHour: null,
+        weekly: null,
+        message: err instanceof Error ? err.message : String(err),
+        updatedAt: Date.now()
+      });
+    }
+  });
+}
+function parseAgyQuotaOutput(stdout, now = Date.now()) {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return {
+      provider: "gemini",
+      status: "error",
+      planType: null,
+      fiveHour: null,
+      weekly: null,
+      message: "agy usage \u8FD4\u56DE\u4E3A\u7A7A",
+      updatedAt: now
+    };
+  }
+  try {
+    const data = JSON.parse(trimmed);
+    const commandData = data.command?.data;
+    const groups = Array.isArray(commandData?.groups) ? commandData.groups : null;
+    if (groups && groups.length > 0) {
+      const geminiGroup = groups.find(
+        (g) => g && typeof g === "object" && /gemini/i.test(String(g.name ?? ""))
+      ) ?? groups[0];
+      const groupBuckets = Array.isArray(geminiGroup?.buckets) ? geminiGroup.buckets : [];
+      const parseBucket = (bucket, defaultMins) => {
+        if (!bucket) return null;
+        const frac = bucket.remaining_fraction;
+        if (typeof frac !== "number" || !Number.isFinite(frac)) {
+          return toQuotaWindow(bucket, defaultMins);
+        }
+        const remainingPercent = Math.max(0, Math.min(100, Math.round(frac * 100)));
+        const usedPercent = 100 - remainingPercent;
+        let resetsAt = null;
+        if (typeof bucket.reset_time === "string" && bucket.reset_time.trim().length > 0) {
+          const parsedMs = Date.parse(bucket.reset_time);
+          if (!Number.isNaN(parsedMs)) {
+            resetsAt = Math.round(parsedMs / 1e3);
+          }
+        }
+        return {
+          usedPercent,
+          remainingPercent,
+          windowMins: defaultMins,
+          resetsAt
+        };
+      };
+      const fiveBucket = groupBuckets.find((b) => {
+        if (!b || typeof b !== "object") return false;
+        const rec = b;
+        return rec.window === "5h" || rec.id === "gemini-5h";
+      });
+      const weeklyBucket = groupBuckets.find((b) => {
+        if (!b || typeof b !== "object") return false;
+        const rec = b;
+        return rec.window === "weekly" || rec.id === "gemini-weekly";
+      });
+      const fiveHour3 = parseBucket(fiveBucket, 300);
+      const weekly3 = parseBucket(weeklyBucket, 10080);
+      if (fiveHour3 || weekly3) {
+        const tierLabel = typeof data.plan === "string" ? data.plan : typeof data.planType === "string" ? data.planType : typeof data.tier === "string" ? data.tier : "Gemini Pro";
+        return {
+          provider: "gemini",
+          status: "ok",
+          planType: tierLabel,
+          fiveHour: fiveHour3,
+          weekly: weekly3,
+          updatedAt: now
+        };
+      }
+    }
+    const planType = typeof data.plan === "string" ? data.plan : typeof data.planType === "string" ? data.planType : typeof data.tier === "string" ? data.tier : null;
+    let fiveHour2 = toQuotaWindow(data.fiveHour ?? data.five_hour ?? data.primary, 300);
+    let weekly2 = toQuotaWindow(data.weekly ?? data.sevenDay ?? data.secondary, 10080);
+    if ((!fiveHour2 || !weekly2) && Array.isArray(data.quotas)) {
+      for (const item of data.quotas) {
+        if (!item || typeof item !== "object") continue;
+        const entry = item;
+        const name = String(entry.name ?? entry.window ?? entry.bucket ?? "").toLowerCase();
+        if (!fiveHour2 && (name.includes("5h") || name.includes("5-hour") || name.includes("primary"))) {
+          fiveHour2 = toQuotaWindow(entry, 300);
+        }
+        if (!weekly2 && (name.includes("week") || name.includes("7d") || name.includes("secondary"))) {
+          weekly2 = toQuotaWindow(entry, 10080);
+        }
+      }
+    }
+    if ((!fiveHour2 || !weekly2) && Array.isArray(data.buckets)) {
+      for (const item of data.buckets) {
+        if (!item || typeof item !== "object") continue;
+        const entry = item;
+        const mins = Number(entry.windowDurationMins ?? entry.window_minutes ?? 0);
+        if (!fiveHour2 && (mins === 300 || String(entry.label ?? "").includes("5"))) {
+          fiveHour2 = toQuotaWindow(entry, 300);
+        } else if (!weekly2 && (mins === 10080 || String(entry.label ?? "").toLowerCase().includes("week"))) {
+          weekly2 = toQuotaWindow(entry, 10080);
+        }
+      }
+    }
+    if (fiveHour2 || weekly2) {
+      return {
+        provider: "gemini",
+        status: "ok",
+        planType,
+        fiveHour: fiveHour2,
+        weekly: weekly2,
+        updatedAt: now
+      };
+    }
+  } catch {
+  }
+  const fiveMatch = trimmed.match(/(?:5\s*h|5-hour|5小时)[^\d%]*(\d{1,3})\s*%/i);
+  const weekMatch = trimmed.match(/(?:week|weekly|7d|周)[^\d%]*(\d{1,3})\s*%/i);
+  const isRemainingPhrase = /remain|left|剩余/i.test(trimmed);
+  const buildFromPct = (pctStr, mins) => {
+    if (!pctStr) return null;
+    const pct = Math.min(100, Math.max(0, Number(pctStr)));
+    const remainingPercent = isRemainingPhrase ? pct : 100 - pct;
+    const usedPercent = 100 - remainingPercent;
+    return {
+      usedPercent,
+      remainingPercent,
+      windowMins: mins,
+      resetsAt: null
+    };
+  };
+  const fiveHour = buildFromPct(fiveMatch?.[1], 300);
+  const weekly = buildFromPct(weekMatch?.[1], 10080);
+  return {
+    provider: "gemini",
+    status: fiveHour || weekly ? "ok" : "error",
+    planType: null,
+    fiveHour,
+    weekly,
+    message: fiveHour || weekly ? void 0 : "\u672A\u80FD\u89E3\u6790 agy usage \u8F93\u51FA",
+    updatedAt: now
+  };
+}
+async function readAgyQuota(timeoutMs = 1e4) {
+  const now = Date.now();
+  const agyPath = resolveBinary("agy");
+  if (!agyPath) {
+    return {
+      provider: "gemini",
+      status: "not_installed",
+      planType: null,
+      fiveHour: null,
+      weekly: null,
+      message: `\u672A\u68C0\u6D4B\u5230 agy CLI\uFF0C\u5B89\u88C5\u5E76\u767B\u5F55\u540E\u81EA\u52A8\u663E\u793A Gemini 5h/\u5468\u989D\u5EA6\u3002${AGY_INSTALL_HINT}`,
+      updatedAt: now
+    };
+  }
+  try {
+    const { resultPromise } = spawnBinary(agyPath, ["usage", "--json"], {
+      stdinText: "",
+      timeoutMs
+    });
+    const { stdout, stderr, exitCode } = await resultPromise;
+    if (exitCode !== 0 && !stdout.trim()) {
+      const detail = stderr.trim() || `exit code ${exitCode}`;
+      const unauth = /login|auth|sign in/i.test(detail);
+      return {
+        provider: "gemini",
+        status: unauth ? "unauthenticated" : "error",
+        planType: null,
+        fiveHour: null,
+        weekly: null,
+        message: detail.slice(0, 240),
+        updatedAt: Date.now()
+      };
+    }
+    return parseAgyQuotaOutput(stdout, Date.now());
+  } catch (err) {
+    return {
+      provider: "gemini",
+      status: "error",
+      planType: null,
+      fiveHour: null,
+      weekly: null,
+      message: err instanceof Error ? err.message : String(err),
+      updatedAt: Date.now()
+    };
+  }
+}
+var memoryQuotaCache = null;
+async function getDualQuotas(store, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh) {
+    if (memoryQuotaCache && now - memoryQuotaCache.fetchedAt < QUOTA_CACHE_TTL_MS) {
+      return memoryQuotaCache;
+    }
+    const diskCache = store.loadQuotaCache();
+    if (diskCache && now - diskCache.fetchedAt < QUOTA_CACHE_TTL_MS) {
+      memoryQuotaCache = diskCache;
+      return diskCache;
+    }
+  }
+  const [gpt, gemini] = await Promise.all([readCodexQuota(), readAgyQuota()]);
+  const snapshot = {
+    gpt,
+    gemini,
+    fetchedAt: Date.now()
+  };
+  memoryQuotaCache = snapshot;
+  store.saveQuotaCache(snapshot);
+  return snapshot;
+}
+
+// src/controls.ts
 var import_node_fs3 = __toESM(require("node:fs"), 1);
 var import_node_path3 = __toESM(require("node:path"), 1);
+var defaults = {
+  calls: 16,
+  minutes: 15,
+  quotaFloor: 0,
+  repeatLimit: 3,
+  rubric: ""
+};
+function policy(raw = {}) {
+  const num = (v, min, max, fallback) => typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.floor(v))) : fallback;
+  return {
+    calls: num(raw.calls, 1, 60, defaults.calls),
+    minutes: num(raw.minutes, 1, 120, defaults.minutes),
+    quotaFloor: num(raw.quotaFloor, 0, 99, 0),
+    repeatLimit: num(raw.repeatLimit, 0, 10, defaults.repeatLimit),
+    rubric: typeof raw.rubric === "string" ? raw.rubric.trim().slice(0, 1200) : ""
+  };
+}
+function estimate(c) {
+  const d = getActiveDecisionSlots(c).length;
+  const e = getActiveExecutionSlots(c).length;
+  if (!c.orchestratorEnabled) return 1;
+  if (d === 1) return 1 + e;
+  if (c.decisionMode === "compare") return 2 + 2 * e;
+  if (c.decisionMode === "collaborate") return 2 + 3 * c.maxRounds + e;
+  return 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
+}
+function routing(c) {
+  const {
+    normal,
+    orchestratorEnabled,
+    decisionOrder,
+    decisionModels,
+    executionModels,
+    decisionMode,
+    maxRounds,
+    executionStrategy
+  } = c;
+  return {
+    normal,
+    orchestratorEnabled,
+    decisionOrder,
+    decisionModels,
+    executionModels,
+    decisionMode,
+    maxRounds,
+    executionStrategy
+  };
+}
+var Workspace = class {
+  constructor(store, scope) {
+    this.store = store;
+    this.file = import_node_path3.default.join(store.dataDir, "controls-" + resolveWorkspaceHash(scope) + ".json");
+    if (import_node_fs3.default.existsSync(this.file)) {
+      const data = JSON.parse(import_node_fs3.default.readFileSync(this.file, "utf8"));
+      this.limits = policy(data.limits);
+      this.profiles = data.profiles;
+    }
+  }
+  file;
+  profiles = [];
+  limits = policy();
+  change(action, name, limits) {
+    const config2 = this.store.loadConfig();
+    const existing = this.profiles.find((p) => p.name === name);
+    if (action === "save") {
+      this.limits = policy(limits);
+      if (name) {
+        if (!existing && this.profiles.length >= 12) throw new Error("Maximum 12 profiles.");
+        this.profiles = this.profiles.filter((p) => p !== existing);
+        this.profiles.push({ name, route: routing(config2), limits: this.limits });
+      }
+    } else {
+      if (!existing) throw new Error("Select a saved profile.");
+      if (action === "load") {
+        this.store.saveConfig({ ...config2, ...routing(normalizeConfig(existing.route)) });
+        this.limits = policy(existing.limits);
+      } else if (action === "delete") this.profiles = this.profiles.filter((p) => p !== existing);
+      else throw new Error("Unknown profile action.");
+    }
+    this.store.ensureDir();
+    const tmp = this.file + "." + (0, import_node_crypto2.randomUUID)() + ".tmp";
+    import_node_fs3.default.writeFileSync(tmp, JSON.stringify({ limits: this.limits, profiles: this.profiles }), { mode: 384 });
+    import_node_fs3.default.renameSync(tmp, this.file);
+  }
+};
+var Session = class {
+  constructor(store, limits, inner, scope, signal) {
+    this.store = store;
+    this.limits = limits;
+    this.inner = inner;
+    this.scope = scope;
+    this.timer = setTimeout(() => this.stop("Time limit reached"), limits.minutes * 6e4);
+    this.timer.unref();
+    if (signal?.aborted) this.stop();
+    else signal?.addEventListener("abort", () => this.stop(), { once: true });
+  }
+  id = (0, import_node_crypto2.randomUUID)();
+  started = Date.now();
+  status = "Running";
+  events = [];
+  controller = new AbortController();
+  timer;
+  pendingQuota;
+  get running() {
+    return this.status === "Running";
+  }
+  stop(reason = "Cancelled") {
+    if (!this.running) return;
+    this.status = reason;
+    clearTimeout(this.timer);
+    this.controller.abort(new Error(reason));
+  }
+  finish(ok, report) {
+    clearTimeout(this.timer);
+    if (this.running) this.status = ok ? "Completed" : "Review required";
+    this.report = report;
+  }
+  report;
+  snapshot() {
+    return {
+      id: this.id,
+      started: this.started,
+      status: this.status,
+      events: this.events,
+      budget: this.limits.calls,
+      running: this.running,
+      hasReport: !!this.report
+    };
+  }
+  async run(req, config2, ceiling = config2) {
+    const signal = this.controller.signal;
+    signal.throwIfAborted();
+    if (!this.running) throw new Error("Session closed.");
+    if (this.limits.quotaFloor) {
+      this.pendingQuota ??= getDualQuotas(this.store).finally(() => {
+        this.pendingQuota = void 0;
+      });
+      const q = (await this.pendingQuota)[req.provider];
+      signal.throwIfAborted();
+      const windows = [q.fiveHour, q.weekly].filter((w) => w !== null);
+      if (q.status !== "ok" || !windows.length || windows.some((w) => !Number.isFinite(w.remainingPercent) || w.remainingPercent <= this.limits.quotaFloor)) {
+        this.stop("Quota low or unavailable");
+        signal.throwIfAborted();
+      }
+    }
+    if (this.events.length >= this.limits.calls) {
+      this.stop("Call budget reached");
+      signal.throwIfAborted();
+    }
+    const event = {
+      stage: req.stage ?? "Direct",
+      provider: req.provider,
+      model: req.model,
+      started: Date.now(),
+      status: "Running"
+    };
+    this.events.push(event);
+    try {
+      const extra = this.limits.rubric && /Review|Verify/.test(event.stage) ? "\n\nAdditional review criteria (retain the requested JSON schema):\n" + this.limits.rubric : "";
+      const result = await this.inner.run({ ...req, prompt: req.prompt + extra, signal }, config2, ceiling);
+      signal.throwIfAborted();
+      event.status = "Done";
+      return result;
+    } catch (e) {
+      event.status = signal.aborted ? "Stopped" : "Failed";
+      this.stop("Call failed");
+      throw e;
+    } finally {
+      event.elapsed = Date.now() - event.started;
+    }
+  }
+};
+
+// src/server.ts
+var import_node_fs4 = __toESM(require("node:fs"), 1);
+var import_node_path4 = __toESM(require("node:path"), 1);
 var import_node_url = require("node:url");
 
 // node_modules/zod/v4/core/util.js
@@ -7500,10 +9222,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path4) {
-  if (!path4)
+function getElementAtPath(obj, path5) {
+  if (!path5)
     return obj;
-  return path4.reduce((acc, key) => acc?.[key], obj);
+  return path5.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -7843,11 +9565,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path4, issues) {
+function prefixIssues(path5, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path4);
+    iss.path.unshift(path5);
     return iss;
   });
 }
@@ -8305,16 +10027,16 @@ function flattenError(error2, mapper = (issue2) => issue2.message) {
 }
 function formatError(error2, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error3, path4 = []) => {
+  const processError = (error3, path5 = []) => {
     for (const issue2 of error3.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path4, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path5, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
       } else {
-        const fullpath = [...path4, ...issue2.path];
+        const fullpath = [...path5, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -17050,673 +18772,8 @@ var StdioServerTransport = class {
   }
 };
 
-// src/config-store.ts
-var import_node_crypto = __toESM(require("node:crypto"), 1);
-var import_node_fs = __toESM(require("node:fs"), 1);
-var import_node_os = __toESM(require("node:os"), 1);
-var import_node_path = __toESM(require("node:path"), 1);
-
-// src/types.ts
-var MODEL_CATALOG = {
-  "gpt-6.3-astra": {
-    id: "gpt-6.3-astra",
-    label: "GPT-6.3 Astra",
-    provider: "gpt",
-    roleHint: "decision",
-    efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
-    defaultEffort: "medium"
-  },
-  "gpt-6.2-sol": {
-    id: "gpt-6.2-sol",
-    label: "GPT-6.2 Sol",
-    provider: "gpt",
-    roleHint: "decision",
-    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    defaultEffort: "medium"
-  },
-  "gpt-6.1-terra": {
-    id: "gpt-6.1-terra",
-    label: "GPT-6.1 Terra",
-    provider: "gpt",
-    roleHint: "execution",
-    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    defaultEffort: "low"
-  },
-  "gpt-6-luna": {
-    id: "gpt-6-luna",
-    label: "GPT-6 Luna",
-    provider: "gpt",
-    roleHint: "execution",
-    efforts: ["low", "medium", "high", "xhigh", "max"],
-    defaultEffort: "medium"
-  },
-  "Gemini 4 Neon": {
-    id: "Gemini 4 Neon",
-    label: "Gemini 4 Neon",
-    provider: "gemini",
-    roleHint: "decision",
-    efforts: ["low", "medium", "high", "xhigh"],
-    defaultEffort: "high"
-  },
-  "Gemini 4 Carbon": {
-    id: "Gemini 4 Carbon",
-    label: "Gemini 4 Carbon",
-    provider: "gemini",
-    roleHint: "decision",
-    efforts: ["low", "medium", "high"],
-    defaultEffort: "medium"
-  },
-  "Gemini 4 Hydrogen": {
-    id: "Gemini 4 Hydrogen",
-    label: "Gemini 4 Hydrogen",
-    provider: "gemini",
-    roleHint: "execution",
-    efforts: ["low", "medium", "high", "xhigh"],
-    defaultEffort: "medium"
-  }
-};
-var DECISION_MODELS_BY_PROVIDER = {
-  gpt: ["gpt-6.3-astra", "gpt-6.2-sol"],
-  gemini: ["Gemini 4 Neon", "Gemini 4 Carbon"]
-};
-var EXECUTION_MODELS_BY_PROVIDER = {
-  gpt: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
-  gemini: ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen"]
-};
-var NORMAL_MODELS_BY_PROVIDER = {
-  gpt: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
-  gemini: ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen"]
-};
-var DEFAULT_PERMISSIONS = {
-  preset: "read-only",
-  customOverride: false,
-  gptSandbox: "read-only",
-  geminiMode: "plan-sandbox",
-  workingDir: ""
-};
-var PERMISSION_LABELS = {
-  "read-only": "Read-only",
-  "workspace-write": "Workspace",
-  "auto-sandbox": "Auto",
-  "full-access": "Full"
-};
-var PRESET_PROVIDER_MAP = {
-  "read-only": { gptSandbox: "read-only", geminiMode: "plan-sandbox" },
-  "workspace-write": { gptSandbox: "workspace-write", geminiMode: "accept-edits-sandbox" },
-  "auto-sandbox": { gptSandbox: "approve-for-me", geminiMode: "auto-sandbox" },
-  "full-access": { gptSandbox: "danger-full-access", geminiMode: "skip-permissions" }
-};
-function resolveEffectivePermissions(perms) {
-  if (perms.customOverride) {
-    return {
-      gptSandbox: perms.gptSandbox,
-      geminiMode: perms.geminiMode,
-      workingDir: perms.workingDir.trim()
-    };
-  }
-  const mapped = PRESET_PROVIDER_MAP[perms.preset] ?? PRESET_PROVIDER_MAP["read-only"];
-  return {
-    gptSandbox: mapped.gptSandbox,
-    geminiMode: mapped.geminiMode,
-    workingDir: perms.workingDir.trim()
-  };
-}
-var MAX_CONTEXT_BRIEF_CHARS = 300;
-var MIN_REVIEW_ROUNDS = 1;
-var MAX_REVIEW_ROUNDS = 10;
-var MIN_SUPERVISE_EXEC_ROUNDS = 2;
-var DEFAULT_CONFIG = {
-  active: true,
-  orchestratorEnabled: false,
-  lockOrchestration: true,
-  saveHistory: false,
-  normal: {
-    provider: "gpt",
-    model: "gpt-6.3-astra",
-    effort: "medium"
-  },
-  decisionOrder: ["gpt", "gemini"],
-  decisionModels: {
-    gpt: {
-      enabled: true,
-      model: "gpt-6.3-astra",
-      effort: "medium"
-    },
-    gemini: {
-      enabled: true,
-      model: "Gemini 4 Neon",
-      effort: "high"
-    }
-  },
-  decisionMode: "collaborate",
-  maxRounds: 2,
-  executionModels: {
-    gpt: {
-      enabled: false,
-      model: "gpt-6.2-sol",
-      effort: "medium"
-    },
-    gemini: {
-      enabled: true,
-      model: "Gemini 4 Hydrogen",
-      effort: "medium"
-    }
-  },
-  executionStrategy: "split",
-  permissions: { ...DEFAULT_PERMISSIONS },
-  modelAliases: {}
-};
-function getModelSpec(modelId, fallbackProvider = "gpt") {
-  if (MODEL_CATALOG[modelId]) {
-    return MODEL_CATALOG[modelId];
-  }
-  return fallbackProvider === "gpt" ? MODEL_CATALOG["gpt-6.3-astra"] : MODEL_CATALOG["Gemini 4 Neon"];
-}
-function normalizeEffort(modelId, effort, provider) {
-  const spec = getModelSpec(modelId, provider);
-  if (effort && spec.efforts.includes(effort)) {
-    return effort;
-  }
-  return spec.defaultEffort;
-}
-function normalizeSlot(raw, provider, defaults, allowedModelIds) {
-  const candidateModel = typeof raw?.model === "string" ? raw.model : defaults.model;
-  const spec = MODEL_CATALOG[candidateModel];
-  const isAllowed = !allowedModelIds || allowedModelIds.includes(candidateModel);
-  const model = spec && spec.provider === provider && isAllowed ? spec.id : defaults.model;
-  const effort = normalizeEffort(model, raw?.effort ?? defaults.effort, provider);
-  const enabled = typeof raw?.enabled === "boolean" ? raw.enabled : defaults.enabled;
-  return { enabled, model, effort };
-}
-var VALID_PRESETS = [
-  "read-only",
-  "workspace-write",
-  "auto-sandbox",
-  "full-access"
-];
-var VALID_GPT_PERMS = [
-  "read-only",
-  "workspace-write",
-  "approve-for-me",
-  "danger-full-access"
-];
-var VALID_GEMINI_PERMS = [
-  "plan-sandbox",
-  "accept-edits-sandbox",
-  "auto-sandbox",
-  "skip-permissions"
-];
-function normalizePermissions(raw) {
-  const preset = raw?.preset && VALID_PRESETS.includes(raw.preset) ? raw.preset : DEFAULT_PERMISSIONS.preset;
-  const customOverride = Boolean(raw?.customOverride);
-  const gptSandbox = raw?.gptSandbox && VALID_GPT_PERMS.includes(raw.gptSandbox) ? raw.gptSandbox : PRESET_PROVIDER_MAP[preset].gptSandbox;
-  const geminiMode = raw?.geminiMode && VALID_GEMINI_PERMS.includes(raw.geminiMode) ? raw.geminiMode : PRESET_PROVIDER_MAP[preset].geminiMode;
-  const workingDir = typeof raw?.workingDir === "string" ? raw.workingDir.trim() : "";
-  return {
-    preset,
-    customOverride,
-    gptSandbox,
-    geminiMode,
-    workingDir
-  };
-}
-function normalizeConfig(input) {
-  const raw = input ?? {};
-  const normalProvider = raw.normal?.provider === "gemini" ? "gemini" : "gpt";
-  const rawNormalModel = raw.normal?.model ?? (normalProvider === "gpt" ? "gpt-6.3-astra" : "Gemini 4 Neon");
-  const normalSpec = MODEL_CATALOG[rawNormalModel];
-  const normalModel = normalSpec && normalSpec.provider === normalProvider && NORMAL_MODELS_BY_PROVIDER[normalProvider].includes(normalSpec.id) ? normalSpec.id : normalProvider === "gpt" ? "gpt-6.3-astra" : "Gemini 4 Neon";
-  const normalEffort = normalizeEffort(normalModel, raw.normal?.effort, normalProvider);
-  const decisionOrder = Array.isArray(raw.decisionOrder) && raw.decisionOrder[0] === "gemini" && raw.decisionOrder[1] === "gpt" ? ["gemini", "gpt"] : ["gpt", "gemini"];
-  const decisionModels = {
-    gpt: normalizeSlot(
-      raw.decisionModels?.gpt,
-      "gpt",
-      DEFAULT_CONFIG.decisionModels.gpt,
-      DECISION_MODELS_BY_PROVIDER.gpt
-    ),
-    gemini: normalizeSlot(
-      raw.decisionModels?.gemini,
-      "gemini",
-      DEFAULT_CONFIG.decisionModels.gemini,
-      DECISION_MODELS_BY_PROVIDER.gemini
-    )
-  };
-  const executionModels = {
-    gpt: normalizeSlot(
-      raw.executionModels?.gpt,
-      "gpt",
-      DEFAULT_CONFIG.executionModels.gpt,
-      EXECUTION_MODELS_BY_PROVIDER.gpt
-    ),
-    gemini: normalizeSlot(
-      raw.executionModels?.gemini,
-      "gemini",
-      DEFAULT_CONFIG.executionModels.gemini,
-      EXECUTION_MODELS_BY_PROVIDER.gemini
-    )
-  };
-  const active = typeof raw.active === "boolean" ? raw.active : DEFAULT_CONFIG.active;
-  const orchestratorEnabled = typeof raw.orchestratorEnabled === "boolean" ? raw.orchestratorEnabled : DEFAULT_CONFIG.orchestratorEnabled;
-  if (orchestratorEnabled && !decisionModels.gpt.enabled && !decisionModels.gemini.enabled) {
-    decisionModels[decisionOrder[0]].enabled = true;
-  }
-  const decisionMode = raw.decisionMode === "compare" || raw.decisionMode === "supervise" ? raw.decisionMode : "collaborate";
-  const rawRounds = typeof raw.maxRounds === "number" && Number.isFinite(raw.maxRounds) ? Math.round(raw.maxRounds) : DEFAULT_CONFIG.maxRounds;
-  const hasAnyExecutor = executionModels.gpt.enabled || executionModels.gemini.enabled;
-  const minAllowedRounds = orchestratorEnabled && decisionMode === "supervise" && hasAnyExecutor ? MIN_SUPERVISE_EXEC_ROUNDS : MIN_REVIEW_ROUNDS;
-  const maxRounds = Math.min(MAX_REVIEW_ROUNDS, Math.max(minAllowedRounds, rawRounds));
-  const lockOrchestration = typeof raw.lockOrchestration === "boolean" ? raw.lockOrchestration : DEFAULT_CONFIG.lockOrchestration;
-  const executionStrategy = raw.executionStrategy === "compare" ? "compare" : "split";
-  const permissions = normalizePermissions(raw.permissions);
-  const saveHistory = raw.saveHistory === true;
-  const modelAliases = {};
-  if (raw.modelAliases && typeof raw.modelAliases === "object") {
-    for (const [k, v] of Object.entries(raw.modelAliases)) {
-      if (typeof k === "string" && typeof v === "string" && v.trim().length > 0) {
-        modelAliases[k] = v.trim();
-      }
-    }
-  }
-  return {
-    active,
-    orchestratorEnabled,
-    lockOrchestration,
-    saveHistory,
-    normal: {
-      provider: normalProvider,
-      model: normalModel,
-      effort: normalEffort
-    },
-    decisionOrder,
-    decisionModels,
-    decisionMode,
-    maxRounds,
-    executionModels,
-    executionStrategy,
-    permissions,
-    modelAliases
-  };
-}
-var GPT_PERM_RANK = {
-  "read-only": 0,
-  "workspace-write": 1,
-  "approve-for-me": 2,
-  "danger-full-access": 3
-};
-var GEMINI_PERM_RANK = {
-  "plan-sandbox": 0,
-  "accept-edits-sandbox": 1,
-  "auto-sandbox": 2,
-  "skip-permissions": 3
-};
-function isWritablePermission(perms) {
-  const eff = resolveEffectivePermissions(perms);
-  return eff.gptSandbox !== "read-only" || eff.geminiMode !== "plan-sandbox";
-}
-function withReadOnlyPermissions(config2) {
-  return {
-    ...config2,
-    permissions: {
-      ...config2.permissions,
-      preset: "read-only",
-      customOverride: false,
-      gptSandbox: "read-only",
-      geminiMode: "plan-sandbox"
-    }
-  };
-}
-function enforcePermissionCeiling(candidate, ceiling) {
-  const effCand = resolveEffectivePermissions(candidate);
-  const effCeil = resolveEffectivePermissions(ceiling);
-  const gptSandbox = GPT_PERM_RANK[effCand.gptSandbox] <= GPT_PERM_RANK[effCeil.gptSandbox] ? effCand.gptSandbox : effCeil.gptSandbox;
-  const geminiMode = GEMINI_PERM_RANK[effCand.geminiMode] <= GEMINI_PERM_RANK[effCeil.geminiMode] ? effCand.geminiMode : effCeil.geminiMode;
-  const sameAsCeiling = gptSandbox === effCeil.gptSandbox && geminiMode === effCeil.geminiMode;
-  const workingDir = effCeil.workingDir ? effCeil.workingDir : "";
-  return {
-    preset: sameAsCeiling ? ceiling.preset : gptSandbox === "read-only" && geminiMode === "plan-sandbox" ? "read-only" : candidate.preset,
-    customOverride: sameAsCeiling ? ceiling.customOverride : !(gptSandbox === "read-only" && geminiMode === "plan-sandbox"),
-    gptSandbox,
-    geminiMode,
-    workingDir
-  };
-}
-function sanitizePathText(text) {
-  return text.replace(/[A-Za-z]:\\Users\\[^\\\s'"`<>|]+/g, "<USER_HOME>").replace(/[A-Za-z]:\/Users\/[^/\s'"`<>|]+/g, "<USER_HOME>").replace(/\/(?:Users|home)\/[^/\s'"`<>|]+/g, "<USER_HOME>");
-}
-function sanitizeConfigForModel(config2) {
-  return {
-    active: config2.active,
-    orchestratorEnabled: config2.orchestratorEnabled,
-    lockOrchestration: config2.lockOrchestration,
-    saveHistory: config2.saveHistory,
-    normal: config2.normal,
-    decisionOrder: config2.decisionOrder,
-    decisionModels: config2.decisionModels,
-    decisionMode: config2.decisionMode,
-    maxRounds: config2.maxRounds,
-    executionModels: config2.executionModels,
-    executionStrategy: config2.executionStrategy,
-    permissions: {
-      preset: config2.permissions.preset,
-      customOverride: config2.permissions.customOverride,
-      gptSandbox: config2.permissions.gptSandbox,
-      geminiMode: config2.permissions.geminiMode,
-      hasWorkingDir: Boolean(config2.permissions.workingDir)
-    },
-    modelAliases: config2.modelAliases
-  };
-}
-function sanitizeEnvForModel(env) {
-  return {
-    codex: {
-      installed: env.codex.installed,
-      version: env.codex.version,
-      installHint: env.codex.installHint
-    },
-    agy: {
-      installed: env.agy.installed,
-      version: env.agy.version,
-      installHint: env.agy.installHint
-    },
-    checkedAt: env.checkedAt
-  };
-}
-function sanitizeQuotasForModel(quotas) {
-  return {
-    fetchedAt: quotas.fetchedAt,
-    gpt: {
-      ...quotas.gpt,
-      message: quotas.gpt.message ? sanitizePathText(quotas.gpt.message) : void 0
-    },
-    gemini: {
-      ...quotas.gemini,
-      message: quotas.gemini.message ? sanitizePathText(quotas.gemini.message) : void 0
-    }
-  };
-}
-function getActiveDecisionSlots(config2) {
-  return config2.decisionOrder.map((provider) => ({ provider, slot: config2.decisionModels[provider] })).filter((entry) => entry.slot.enabled);
-}
-function getActiveExecutionSlots(config2) {
-  const order = ["gpt", "gemini"];
-  return order.map((provider) => ({ provider, slot: config2.executionModels[provider] })).filter((entry) => entry.slot.enabled);
-}
-var MODE_LABELS = {
-  collaborate: "Collaborate",
-  compare: "Compare",
-  supervise: "Supervise"
-};
-function getTopologyTag(config2) {
-  if (!config2.active) {
-    return "Off";
-  }
-  if (!config2.orchestratorEnabled) {
-    const spec = getModelSpec(config2.normal.model, config2.normal.provider);
-    return `${spec.label} \xB7 ${config2.normal.effort}`;
-  }
-  const dCount = getActiveDecisionSlots(config2).length;
-  const eCount = getActiveExecutionSlots(config2).length;
-  const modeText = dCount >= 2 ? ` \xB7 ${MODE_LABELS[config2.decisionMode]}` : "";
-  return `${dCount}\u2192${eCount}${modeText}`;
-}
-function summarizePermissions(perms, opts) {
-  const dirSuffix = perms.workingDir ? opts?.includeWorkingDir ? ` (${perms.workingDir})` : " (custom workspace)" : "";
-  if (perms.customOverride) {
-    return `Perm: GPT=${perms.gptSandbox} / Gemini=${perms.geminiMode}${dirSuffix}`;
-  }
-  return `Perm: ${PERMISSION_LABELS[perms.preset]}${dirSuffix}`;
-}
-function summarizeConfig(config2, opts) {
-  if (!config2.active) {
-    return "BiMo: Off (native mode)";
-  }
-  const permDesc = summarizePermissions(config2.permissions, opts);
-  if (!config2.orchestratorEnabled) {
-    const spec = getModelSpec(config2.normal.model, config2.normal.provider);
-    return `Single: ${spec.label} (${config2.normal.effort}) | ${permDesc}`;
-  }
-  const decisions = getActiveDecisionSlots(config2).map((d, idx) => {
-    const label = getModelSpec(d.slot.model, d.provider).label;
-    const roleTag = config2.decisionMode === "supervise" && getActiveDecisionSlots(config2).length >= 2 ? idx === 0 ? "[Review]" : "[Draft]" : "";
-    return `${roleTag}${label}(${d.slot.effort})`;
-  });
-  const executors = getActiveExecutionSlots(config2).map((e) => {
-    const label = getModelSpec(e.slot.model, e.provider).label;
-    return `${label}(${e.slot.effort})`;
-  });
-  const modeDesc = decisions.length >= 2 ? ` | ${MODE_LABELS[config2.decisionMode]}(${config2.maxRounds}r)` : "";
-  const execDesc = executors.length === 0 ? " | Exec: none" : executors.length === 1 ? ` | Exec: ${executors[0]}` : ` | Exec: ${executors.join(" + ")} (${config2.executionStrategy === "compare" ? "Compare" : "Split"})`;
-  return `[${getTopologyTag(config2)}] Decision: ${decisions.join(" -> ")}${modeDesc}${execDesc} | ${permDesc}`;
-}
-
-// src/config-store.ts
-var MAX_HISTORY_RECORDS = 50;
-function resolveDataDir(cliArg) {
-  if (cliArg && cliArg.trim().length > 0) {
-    return import_node_path.default.resolve(cliArg.trim());
-  }
-  const envDir = process.env.BIMO_DATA_DIR || process.env.DUAL_ORCHESTRATOR_DATA_DIR;
-  if (envDir && envDir.trim().length > 0) {
-    return import_node_path.default.resolve(envDir.trim());
-  }
-  return import_node_path.default.join(import_node_os.default.homedir(), ".bimo");
-}
-function sleepSync(ms) {
-  try {
-    const sab = new SharedArrayBuffer(4);
-    Atomics.wait(new Int32Array(sab), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-    }
-  }
-}
-function withFileLock(lockPath, fn) {
-  const dir = import_node_path.default.dirname(lockPath);
-  import_node_fs.default.mkdirSync(dir, { recursive: true });
-  const staleMs = 1e4;
-  let fd = null;
-  for (let attempt = 0; attempt < 150; attempt++) {
-    try {
-      fd = import_node_fs.default.openSync(lockPath, "wx");
-      break;
-    } catch (err) {
-      const code = err?.code;
-      if (code !== "EEXIST") {
-        throw err;
-      }
-      try {
-        const stat = import_node_fs.default.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          import_node_fs.default.unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-      }
-      sleepSync(10);
-    }
-  }
-  if (fd === null) {
-    throw new Error(`Timed out acquiring lock: ${import_node_path.default.basename(lockPath)}`);
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      import_node_fs.default.closeSync(fd);
-    } catch {
-    }
-    try {
-      import_node_fs.default.unlinkSync(lockPath);
-    } catch {
-    }
-  }
-}
-function atomicWriteJson(filePath, payload) {
-  const dir = import_node_path.default.dirname(filePath);
-  import_node_fs.default.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  import_node_fs.default.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
-  import_node_fs.default.renameSync(tmpPath, filePath);
-}
-function resolveWorkspaceHash(workingDir) {
-  const base = workingDir && workingDir.trim().length > 0 ? import_node_path.default.resolve(workingDir.trim()) : process.cwd();
-  const normalized = process.platform === "win32" ? base.toLowerCase() : base;
-  return import_node_crypto.default.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
-}
-var ConfigStore = class {
-  dataDir;
-  configPath;
-  quotaCachePath;
-  historyPath;
-  legacyHistoryPath;
-  constructor(dataDir) {
-    this.dataDir = resolveDataDir(dataDir);
-    this.configPath = import_node_path.default.join(this.dataDir, "config.json");
-    this.quotaCachePath = import_node_path.default.join(this.dataDir, "quota-cache.json");
-    this.historyPath = this.getHistoryPath();
-    this.legacyHistoryPath = import_node_path.default.join(this.dataDir, "history.jsonl");
-  }
-  getHistoryPath(workingDir) {
-    return import_node_path.default.join(this.dataDir, `history-${resolveWorkspaceHash(workingDir)}.jsonl`);
-  }
-  ensureDir() {
-    import_node_fs.default.mkdirSync(this.dataDir, { recursive: true });
-  }
-  loadConfig() {
-    try {
-      if (!import_node_fs.default.existsSync(this.configPath)) {
-        const legacyPath = import_node_path.default.join(import_node_os.default.homedir(), ".dual-orchestrator", "config.json");
-        if (this.dataDir === import_node_path.default.join(import_node_os.default.homedir(), ".bimo") && import_node_fs.default.existsSync(legacyPath)) {
-          try {
-            const legacyRaw = import_node_fs.default.readFileSync(legacyPath, "utf8");
-            const migrated = normalizeConfig(JSON.parse(legacyRaw));
-            this.saveConfig(migrated);
-            return migrated;
-          } catch {
-          }
-        }
-        const normalized = normalizeConfig(DEFAULT_CONFIG);
-        this.saveConfig(normalized);
-        return normalized;
-      }
-      const raw = import_node_fs.default.readFileSync(this.configPath, "utf8");
-      const parsed = JSON.parse(raw);
-      return normalizeConfig(parsed);
-    } catch (err) {
-      console.error("[bimo] Failed to load config.json, falling back to safe Off state:", err);
-      return normalizeConfig({ ...DEFAULT_CONFIG, active: false });
-    }
-  }
-  saveConfig(input) {
-    const normalized = normalizeConfig(input);
-    atomicWriteJson(this.configPath, normalized);
-    return normalized;
-  }
-  loadQuotaCache() {
-    try {
-      if (!import_node_fs.default.existsSync(this.quotaCachePath)) {
-        return null;
-      }
-      const raw = import_node_fs.default.readFileSync(this.quotaCachePath, "utf8");
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.fetchedAt === "number" && parsed.gpt && parsed.gemini) {
-        return parsed;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-  saveQuotaCache(snapshot) {
-    try {
-      atomicWriteJson(this.quotaCachePath, snapshot);
-    } catch (err) {
-      console.error("[bimo] Failed to save quota cache:", err);
-    }
-  }
-  appendRun(record2, workingDir) {
-    try {
-      this.ensureDir();
-      const targetPath = this.getHistoryPath(workingDir);
-      withFileLock(`${targetPath}.lock`, () => {
-        const existing = this.loadAllRunsRaw(workingDir);
-        existing.push(record2);
-        const trimmed = existing.slice(-MAX_HISTORY_RECORDS);
-        const body = trimmed.map((item) => JSON.stringify(item)).join("\n") + (trimmed.length > 0 ? "\n" : "");
-        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-        import_node_fs.default.writeFileSync(tmpPath, body, "utf8");
-        import_node_fs.default.renameSync(tmpPath, targetPath);
-      });
-    } catch (err) {
-      console.error("[bimo] Failed to append run history:", err);
-    }
-  }
-  loadRecentRuns(limit = 10, workingDir) {
-    const all = this.loadAllRunsRaw(workingDir);
-    if (all.length === 0) return [];
-    return all.slice(-Math.max(1, limit)).reverse();
-  }
-  getHistoryCount(workingDir) {
-    return this.loadAllRunsRaw(workingDir).length;
-  }
-  clearHistory(workingDir) {
-    try {
-      const targetPath = this.getHistoryPath(workingDir);
-      return withFileLock(`${targetPath}.lock`, () => {
-        if (import_node_fs.default.existsSync(targetPath)) {
-          import_node_fs.default.unlinkSync(targetPath);
-        }
-        return !import_node_fs.default.existsSync(targetPath);
-      });
-    } catch (err) {
-      console.error("[bimo] Failed to clear run history:", err);
-      return false;
-    }
-  }
-  hasLegacyHistory() {
-    return import_node_fs.default.existsSync(this.legacyHistoryPath);
-  }
-  clearLegacyHistory() {
-    try {
-      return withFileLock(`${this.legacyHistoryPath}.lock`, () => {
-        if (import_node_fs.default.existsSync(this.legacyHistoryPath)) {
-          import_node_fs.default.unlinkSync(this.legacyHistoryPath);
-        }
-        return !import_node_fs.default.existsSync(this.legacyHistoryPath);
-      });
-    } catch (err) {
-      console.error("[bimo] Failed to clear legacy run history:", err);
-      return false;
-    }
-  }
-  loadAllRunsRaw(workingDir) {
-    try {
-      const targetPath = this.getHistoryPath(workingDir);
-      if (!import_node_fs.default.existsSync(targetPath)) {
-        return [];
-      }
-      const lines = import_node_fs.default.readFileSync(targetPath, "utf8").split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
-      const records = [];
-      for (const line of lines) {
-        try {
-          const parsed = JSON.parse(line);
-          if (parsed && typeof parsed.runId === "string") {
-            records.push(parsed);
-          }
-        } catch {
-        }
-      }
-      return records;
-    } catch {
-      return [];
-    }
-  }
-};
-
 // src/orchestrator.ts
-var import_node_crypto2 = __toESM(require("node:crypto"), 1);
+var import_node_crypto3 = __toESM(require("node:crypto"), 1);
 function makeRunId() {
   return `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -17776,7 +18833,7 @@ function computeProposalId(card) {
     geminiSubtasks: card.geminiSubtasks,
     finalAnswer: card.finalAnswer?.trim() ?? ""
   });
-  return `prop_${import_node_crypto2.default.createHash("sha256").update(canonical).digest("hex").slice(0, 10)}`;
+  return `prop_${import_node_crypto3.default.createHash("sha256").update(canonical).digest("hex").slice(0, 10)}`;
 }
 function hasSubstantiveProposal(card) {
   return card.plan.some((step) => step.trim().length > 0) || Boolean(card.finalAnswer && card.finalAnswer.trim().length > 0);
@@ -17985,6 +19042,9 @@ function splitSubtasks(card, taskContext) {
 async function runOrchestration(input) {
   const startedAt = Date.now();
   const { task, contextBrief, config: config2, runner } = input;
+  const stage = (name) => ({
+    run: (req, cfg, cap) => runner.run({ ...req, stage: name }, cfg, cap)
+  });
   const ceilingConfig = config2;
   const readOnlyConfig = withReadOnlyPermissions(config2);
   const runId = makeRunId();
@@ -17992,7 +19052,7 @@ async function runOrchestration(input) {
   const compactTask = buildCompactTaskBlock(task, contextBrief);
   if (!config2.orchestratorEnabled) {
     const { provider, model, effort } = config2.normal;
-    const res = await runner.run(
+    const res = await stage("Direct").run(
       {
         provider,
         model,
@@ -18068,7 +19128,7 @@ ${buildReworkExcerpt(revisionFeedback2.previousOutput, revisionFeedback2.fixes)}
 ${planText}${revisionSuffix}
 
 \u8BF7\u6309\u4E0A\u8FF0\u89C4\u5212\u76F4\u63A5\u5B8C\u6210\u6700\u7EC8\u4EA4\u4ED8\u5185\u5BB9\uFF0C\u8BED\u8A00\u81EA\u7136\u4E25\u8C28\u3002`;
-        const res = await runner.run(
+        const res = await stage("Execute").run(
           {
             provider: exec.provider,
             model: exec.slot.model,
@@ -18124,12 +19184,12 @@ ${planText}${revisionSuffix}
 
 \u8BF7\u72EC\u7ACB\u5B8C\u6210\u6700\u7EC8\u9AD8\u8D28\u91CF\u4EA4\u4ED8\u5185\u5BB9\u3002`;
         const [gptRes, geminiRes] = await Promise.all([
-          runner.run(
+          stage("Compare output").run(
             { provider: "gpt", model: gptExec.slot.model, effort: gptExec.slot.effort, prompt },
             compareExecConfig,
             ceilingConfig
           ),
-          runner.run(
+          stage("Compare output").run(
             {
               provider: "gemini",
               model: geminiExec.slot.model,
@@ -18191,7 +19251,7 @@ ${planText}${revisionSuffix}
       let gptRes;
       let geminiRes;
       if (writableWorkspace) {
-        gptRes = await runner.run(
+        gptRes = await stage("Split").run(
           {
             provider: "gpt",
             model: gptExec.slot.model,
@@ -18201,7 +19261,7 @@ ${planText}${revisionSuffix}
           ceilingConfig,
           ceilingConfig
         );
-        geminiRes = await runner.run(
+        geminiRes = await stage("Split").run(
           {
             provider: "gemini",
             model: geminiExec.slot.model,
@@ -18213,7 +19273,7 @@ ${planText}${revisionSuffix}
         );
       } else {
         [gptRes, geminiRes] = await Promise.all([
-          runner.run(
+          stage("Split").run(
             {
               provider: "gpt",
               model: gptExec.slot.model,
@@ -18223,7 +19283,7 @@ ${planText}${revisionSuffix}
             ceilingConfig,
             ceilingConfig
           ),
-          runner.run(
+          stage("Split").run(
             {
               provider: "gemini",
               model: geminiExec.slot.model,
@@ -18285,7 +19345,7 @@ ${geminiRes.text}`
     const sole = activeDecisions[0];
     const soleLabel = modelLabel(sole.provider, sole.slot.model);
     if (!hasExecutors) {
-      const res = await runner.run(
+      const res = await stage("Direct").run(
         {
           provider: sole.provider,
           model: sole.slot.model,
@@ -18331,7 +19391,7 @@ ${geminiRes.text}`
 
 \u8BF7\u4F5C\u4E3A\u51B3\u7B56\u89C4\u5212\u8005\uFF0C\u8F93\u51FA\u4E25\u683C JSON\uFF08\u4E0D\u8981\u8F93\u51FA\u591A\u4F59\u5E9F\u8BDD\uFF09\uFF0C\u5C06\u89C4\u5212\u538B\u7F29\u5728 220 \u5B57\u4EE5\u5185\uFF0C\u5E76\u628A\u9002\u5408\u6267\u884C\u5C42\u7684\u5B50\u4EFB\u52A1\u62C6\u7ED9 GPT \u548C Gemini\uFF1A
 {"stance":"\u4E00\u53E5\u8BDD\u6838\u5FC3\u601D\u8DEF","plan":["\u6B65\u9AA41","\u6B65\u9AA42"],"risks":["\u8FB9\u754C/\u98CE\u9669"],"gptSubtasks":["\u9002\u5408\u4E25\u8C28\u903B\u8F91/\u6821\u9A8C\u7684\u5B50\u4EFB\u52A1"],"geminiSubtasks":["\u9002\u5408\u6574\u5408/\u8868\u8FBE\u7684\u5B50\u4EFB\u52A1"]}`;
-    const decRes = await runner.run(
+    const decRes = await stage("Plan").run(
       {
         provider: sole.provider,
         model: sole.slot.model,
@@ -18378,7 +19438,7 @@ ${geminiRes.text}`
 
 \u8BF7\u72EC\u7ACB\u7ED9\u51FA\u4F60\u7684\u5B8C\u6574\u9AD8\u8D28\u91CF\u56DE\u7B54\u3002`;
     const [resA, resB] = await Promise.all([
-      runner.run(
+      stage("Compare").run(
         {
           provider: first.provider,
           model: first.slot.model,
@@ -18388,7 +19448,7 @@ ${geminiRes.text}`
         readOnlyConfig,
         ceilingConfig
       ),
-      runner.run(
+      stage("Compare").run(
         {
           provider: second.provider,
           model: second.slot.model,
@@ -18477,12 +19537,12 @@ ${geminiRes.text}`
 \u8BF7\u7528\u6781\u7B80 JSON \u5361\u7247\u8F93\u51FA\u4F60\u7684\u6838\u5FC3\u65B9\u6848\uFF08\u603B\u957F\u5EA6 \u2264 220 \u5B57\uFF0C\u907F\u514D\u5E9F\u8BDD\uFF09\uFF1A
 {"stance":"\u6838\u5FC3\u5224\u65AD","plan":["\u8981\u70B91","\u8981\u70B92"],"risks":["\u5173\u952E\u98CE\u9669"],"gptSubtasks":["\u9002\u5408GPT\u6267\u884C\u7684\u62C6\u5355"],"geminiSubtasks":["\u9002\u5408Gemini\u6267\u884C\u7684\u62C6\u5355"]${hasExecutors ? "" : ',"finalAnswer":"\u82E5\u76F4\u63A5\u4EA4\u4ED8\u7684\u7CBE\u70BC\u521D\u7A3F"'}}`;
     const [r1A, r1B] = await Promise.all([
-      runner.run(
+      stage("Draft").run(
         { provider: first.provider, model: first.slot.model, effort: first.slot.effort, prompt: r1Prompt },
         readOnlyConfig,
         ceilingConfig
       ),
-      runner.run(
+      stage("Draft").run(
         { provider: second.provider, model: second.slot.model, effort: second.slot.effort, prompt: r1Prompt },
         readOnlyConfig,
         ceilingConfig
@@ -18519,6 +19579,7 @@ ${geminiRes.text}`
     let roundsUsed = 0;
     let lastRoundInvalid = false;
     const disagreementLog = [];
+    const rejected = /* @__PURE__ */ new Map();
     for (let reviewRound = 1; reviewRound <= config2.maxRounds; reviewRound++) {
       const synthesizer = reviewRound % 2 === 1 ? first : second;
       const synthLabel = reviewRound % 2 === 1 ? firstLabel : secondLabel;
@@ -18532,7 +19593,7 @@ ${disagreementLog.slice(-3).join("\n")}` : ""}
 
 \u8F93\u51FA JSON\uFF1A
 {"stance":"\u7EDF\u4E00\u7ED3\u8BBA","plan":["\u6B65\u9AA41","\u6B65\u9AA42"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u7EDF\u4E00\u7684\u5B8C\u6574\u6700\u7EC8\u56DE\u7B54"'}}`;
-      const synthRes = await runner.run(
+      const synthRes = await stage("Synthesize").run(
         {
           provider: synthesizer.provider,
           model: synthesizer.slot.model,
@@ -18555,7 +19616,8 @@ ${disagreementLog.slice(-3).join("\n")}` : ""}
         durationMs: synthRes.durationMs,
         summary: `${proposalId}: ${candidateCard.stance || synthRes.text.slice(0, 80)}`
       });
-      if (!hasSubstantiveProposal(candidateCard)) {
+      const draft = extractJsonObject(synthRes.text);
+      if (!draft || draft.plan !== void 0 && !isStringArrayStrict(draft.plan) || !hasSubstantiveProposal(candidateCard)) {
         lastRoundInvalid = true;
         disagreementLog.push(`\u7B2C ${reviewRound} \u6B21\u5BA1\u6838\uFF1A\u5019\u9009\u65B9\u6848 ${proposalId} \u5185\u5BB9\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u786E\u8BA4\u3002`);
         continue;
@@ -18577,7 +19639,7 @@ ${candidatePayload}
 \u82E5\u4F60\u5B8C\u5168\u8BA4\u53EF\u8BE5\u7248\u672C\uFF08\u4E0D\u5F97\u518D\u9644\u5E26\u672A\u89E3\u51B3\u4FEE\u6539\uFF09\uFF0C\u5C06 "agreed" \u8BBE\u4E3A true \u4E14 "requiredChanges" \u7F6E\u7A7A\u6570\u7EC4 []\uFF1B\u5426\u5219\u8BBE\u4E3A false \u5E76\u5217\u51FA "requiredChanges"\u3002\u5FC5\u987B\u56DE\u4F20\u5B8C\u5168\u4E00\u81F4\u7684 "proposalId"\uFF1A
 {"proposalId":"${proposalId}","agreed":true,"edits":["\u5BA1\u6838\u610F\u89C1"],"requiredChanges":[]}`;
       const [rA, rB] = await Promise.all([
-        runner.run(
+        stage("Review proposal").run(
           {
             provider: first.provider,
             model: first.slot.model,
@@ -18587,7 +19649,7 @@ ${candidatePayload}
           readOnlyConfig,
           ceilingConfig
         ),
-        runner.run(
+        stage("Review proposal").run(
           {
             provider: second.provider,
             model: second.slot.model,
@@ -18630,11 +19692,16 @@ ${candidatePayload}
         break;
       }
       lastRoundInvalid = !parsedA.valid || !parsedB.valid;
+      rejected.set(proposalId, (rejected.get(proposalId) ?? 0) + 1);
       consensusCard = candidateCard;
       approvedProposalId = proposalId;
       disagreementLog.push(
         `\u7B2C ${reviewRound} \u6B21\u5BA1\u6838 (${proposalId})\uFF1A#1(${firstLabel}) agreed=${parsedA.agreed}, valid=${parsedA.valid}${parsedA.requiredChanges.length || parsedA.edits.length ? ` [${[...parsedA.requiredChanges, ...parsedA.edits].join("\uFF1B")}]` : ""}\uFF1B#2(${secondLabel}) agreed=${parsedB.agreed}, valid=${parsedB.valid}${parsedB.requiredChanges.length || parsedB.edits.length ? ` [${[...parsedB.requiredChanges, ...parsedB.edits].join("\uFF1B")}]` : ""}`
       );
+      if (input.repeatLimit && rejected.get(proposalId) >= input.repeatLimit) {
+        disagreementLog.push("Identical proposal rejected repeatedly. Stopped early.");
+        break;
+      }
     }
     if (!consensusApproved) {
       consensusStatus = lastRoundInvalid ? "INVALID" : "DISAGREEMENT";
@@ -18736,6 +19803,17 @@ ${cardB.finalAnswer || formatPlanText(cardB)}`
   let reviewerComment = "";
   let reviewsUsed = 0;
   const issueLog = [];
+  const repeated = /* @__PURE__ */ new Map();
+  function stalled(fixes, phase) {
+    const key = phase + JSON.stringify([...fixes].sort());
+    const count = 1 + (repeated.get(key) ?? 0);
+    repeated.set(key, count);
+    if (input.repeatLimit && count >= input.repeatLimit) {
+      issueLog.push("Repeated review feedback. Stopped early.");
+      return true;
+    }
+    return false;
+  }
   const preExecMaxRounds = !hasExecutors ? effectiveMaxRounds : Math.max(1, effectiveMaxRounds - 1);
   for (let round = 1; round <= preExecMaxRounds; round++) {
     const workerPrompt = round === 1 ? hasExecutors ? `${compactTask}
@@ -18752,7 +19830,7 @@ ${currentDraft}
 - ${lastFixes.join("\n- ")}
 
 \u8BF7\u7CBE\u51C6\u9488\u5BF9\u4E0A\u8FF0\u95EE\u9898\u4FEE\u6539\u5E76\u7ED9\u51FA\u5B8C\u6574\u66F4\u65B0\u7248\u3002`;
-    const workerRes = await runner.run(
+    const workerRes = await stage("Draft").run(
       {
         provider: worker.provider,
         model: worker.slot.model,
@@ -18781,7 +19859,7 @@ ${currentDraft}
 ---
 \u8BF7\u4E25\u683C\u68C0\u67E5\u4E8B\u5B9E\u3001\u903B\u8F91\u6F0F\u6D1E\u3001\u8FB9\u754C\u6761\u4EF6\u548C\u5B8C\u6574\u6027\uFF0C\u53EA\u8F93\u51FA JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
 {"verdict":"PASS \u6216 REVISE","issues":["\u53D1\u73B0\u7684\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u9700\u8981\u4FEE\u6539\u7684\u5177\u4F53\u8981\u6C42\uFF08\u7B80\u660E\u8981\u70B9\uFF09"],"finalSummary":"\u82E5PASS\u53EF\u9644\u5E26\u4E00\u53E5\u7B80\u77ED\u786E\u8BA4\u6216\u8865\u5145"}`;
-    const auditRes = await runner.run(
+    const auditRes = await stage("Review plan").run(
       {
         provider: reviewer.provider,
         model: reviewer.slot.model,
@@ -18813,6 +19891,7 @@ ${currentDraft}
     const roundNote = `\u7B2C ${reviewsUsed} \u6B21\u5BA1\u67E5 (${verdict.verdict})\uFF1A${(verdict.issues.length > 0 ? verdict.issues : lastFixes).join("\uFF1B")}`;
     issueLog.push(roundNote);
     reviewerComment = `${verdict.verdict === "INVALID" ? "\u5BA1\u67E5\u8F93\u51FA\u65E0\u6548" : "\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
+    if (stalled(lastFixes, "plan")) break;
   }
   if (!hasExecutors) {
     const finalContent = approved ? currentDraft : `> \u26A0\uFE0F \u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u6EE1\u610F\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u6E05\u5355\uFF1A
@@ -18901,7 +19980,7 @@ ${combinedExecBody}
 ---
 \u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
 {"verdict":"PASS \u6216 REVISE","issues":["\u9057\u7559\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u4FEE\u6539\u5EFA\u8BAE"],"finalSummary":"\u5BA1\u67E5\u7ED3\u8BBA"}`;
-    const gateRes = await runner.run(
+    const gateRes = await stage("Verify output").run(
       {
         provider: reviewer.provider,
         model: reviewer.slot.model,
@@ -18933,6 +20012,7 @@ ${combinedExecBody}
     const gateNote = `\u7B2C ${reviewsUsed} \u6B21\u7EC8\u5BA1 (${gateVerdict.verdict})\uFF1A${(gateVerdict.issues.length > 0 ? gateVerdict.issues : lastFixes).join("\uFF1B")}`;
     issueLog.push(gateNote);
     reviewerComment = `${gateVerdict.verdict === "INVALID" ? "\u7EC8\u5BA1\u8F93\u51FA\u65E0\u6548" : "\u7EC8\u5BA1\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
+    if (stalled(lastFixes, "output")) break;
     revisionFeedback = {
       reviewerLabel,
       previousOutput: combinedExecBody,
@@ -18944,7 +20024,7 @@ ${combinedExecBody}
     const flagged = execDeliverables.map((d) => ({
       ...d,
       title: `${d.title}\uFF08\u26A0\uFE0F \u5DF2\u8FBE ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\u4ECD\u672A\u6EE1\u610F\uFF09`,
-      content: `> \u26A0\uFE0F \u5DF2\u8FBE\u5230\u5BA1\u67E5\u6B21\u6570\u4E0A\u9650\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21\uFF09\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u7ED9\u51FA PASS\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u62A5\u544A\uFF1A
+      content: `> \u26A0\uFE0F \u5BA1\u6838\u5DF2\u505C\u6B62\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21\uFF09\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u7ED9\u51FA PASS\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u62A5\u544A\uFF1A
 >
 ${issueLog.map((item) => `> - ${item}`).join("\n")}
 
@@ -18996,862 +20076,6 @@ ${d.content}`
   };
 }
 
-// src/runners.ts
-var import_node_child_process = require("node:child_process");
-var import_node_fs2 = __toESM(require("node:fs"), 1);
-var import_node_os2 = __toESM(require("node:os"), 1);
-var import_node_path2 = __toESM(require("node:path"), 1);
-var RunnerError = class extends Error {
-  code;
-  provider;
-  constructor(code, provider, message) {
-    super(message);
-    this.name = "RunnerError";
-    this.code = code;
-    this.provider = provider;
-  }
-};
-function quoteWinCmdArg(arg) {
-  if (/^[a-zA-Z0-9_./:=+-]+$/.test(arg)) {
-    return arg;
-  }
-  return `"${arg.replace(/"/g, '""')}"`;
-}
-function spawnBinary(binaryPath, args, options) {
-  const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
-  const child = isWinCmd ? (0, import_node_child_process.spawn)(
-    process.env.ComSpec || "cmd.exe",
-    ["/d", "/s", "/c", `"${[quoteWinCmdArg(binaryPath), ...args.map(quoteWinCmdArg)].join(" ")}"`],
-    {
-      cwd: options?.cwd || process.cwd(),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      windowsVerbatimArguments: true
-    }
-  ) : (0, import_node_child_process.spawn)(binaryPath, args, {
-    cwd: options?.cwd || process.cwd(),
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
-    shell: false
-  });
-  const timeoutMs = options?.timeoutMs ?? 18e4;
-  const resultPromise = new Promise(
-    (resolve, reject) => {
-      let stdout = "";
-      let stderr = "";
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try {
-          child.kill("SIGTERM");
-        } catch {
-        }
-        reject(new Error(`Command timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      child.stdout?.on("data", (chunk) => {
-        stdout += chunk.toString("utf8");
-      });
-      child.stderr?.on("data", (chunk) => {
-        stderr += chunk.toString("utf8");
-      });
-      child.on("error", (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
-      });
-      child.on("close", (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve({ stdout, stderr, exitCode: code });
-      });
-      if (options?.stdinText !== void 0) {
-        child.stdin?.write(options.stdinText, "utf8");
-        child.stdin?.end();
-      }
-    }
-  );
-  return { child, resultPromise };
-}
-function resolveBinary(name) {
-  const candidates = [];
-  try {
-    const cmd = process.platform === "win32" ? "where.exe" : "which";
-    const raw = (0, import_node_child_process.execFileSync)(cmd, [name], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 3e3,
-      windowsHide: true
-    });
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      if (process.platform === "win32") {
-        if (/\.(exe|cmd|bat|com)$/i.test(trimmed)) {
-          candidates.push(trimmed);
-        }
-      } else {
-        candidates.push(trimmed);
-      }
-    }
-  } catch {
-  }
-  if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA || import_node_path2.default.join(import_node_os2.default.homedir(), "AppData", "Local");
-    const appData = process.env.APPDATA || import_node_path2.default.join(import_node_os2.default.homedir(), "AppData", "Roaming");
-    const userProfile = import_node_os2.default.homedir();
-    if (name === "codex") {
-      candidates.push(
-        import_node_path2.default.join(appData, "npm", "codex.exe"),
-        import_node_path2.default.join(appData, "npm", "codex.cmd")
-      );
-    } else if (name === "agy") {
-      candidates.push(
-        import_node_path2.default.join(localAppData, "agy", "bin", "agy.exe"),
-        import_node_path2.default.join(localAppData, "Programs", "antigravity-cli", "agy.exe"),
-        import_node_path2.default.join(localAppData, "Google", "AntigravityCLI", "agy.exe"),
-        import_node_path2.default.join(localAppData, "Microsoft", "WinGet", "Links", "agy.exe"),
-        import_node_path2.default.join(userProfile, ".local", "bin", "agy.exe"),
-        import_node_path2.default.join(userProfile, ".antigravity", "bin", "agy.exe")
-      );
-    }
-  }
-  const existing = candidates.filter((p) => {
-    try {
-      return import_node_fs2.default.existsSync(p);
-    } catch {
-      return false;
-    }
-  });
-  if (existing.length === 0) return null;
-  const exeMatch = existing.find((p) => /\.exe$/i.test(p));
-  return exeMatch || existing[0];
-}
-function readBinaryVersion(binaryPath) {
-  try {
-    const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
-    const res = isWinCmd ? (0, import_node_child_process.spawnSync)(
-      process.env.ComSpec || "cmd.exe",
-      ["/d", "/s", "/c", `"${quoteWinCmdArg(binaryPath)} --version"`],
-      { encoding: "utf8", timeout: 5e3, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: true }
-    ) : (0, import_node_child_process.spawnSync)(binaryPath, ["--version"], {
-      encoding: "utf8",
-      timeout: 5e3,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true
-    });
-    const raw = res.stdout || "";
-    const line = raw.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0 && !l.startsWith("WARNING:"));
-    return line || null;
-  } catch {
-    return null;
-  }
-}
-var AGY_INSTALL_HINT = "PowerShell \u8FD0\u884C: winget install -e --id Google.AntigravityCLI  (\u6216 irm https://antigravity.google/cli/install.ps1 | iex)\uFF0C\u7136\u540E\u8FD0\u884C agy \u5B8C\u6210\u767B\u5F55\u3002";
-var CODEX_INSTALL_HINT = "\u8FD0\u884C: npm install -g @openai/codex && codex login (\u9009\u62E9 Sign in with ChatGPT)\u3002";
-function checkEnvironment() {
-  const codexPath = resolveBinary("codex");
-  const agyPath = resolveBinary("agy");
-  const codex = {
-    installed: Boolean(codexPath),
-    path: codexPath,
-    version: codexPath ? readBinaryVersion(codexPath) : null,
-    installHint: codexPath ? void 0 : CODEX_INSTALL_HINT
-  };
-  const agy = {
-    installed: Boolean(agyPath),
-    path: agyPath,
-    version: agyPath ? readBinaryVersion(agyPath) : null,
-    installHint: agyPath ? void 0 : AGY_INSTALL_HINT
-  };
-  return {
-    codex,
-    agy,
-    checkedAt: Date.now()
-  };
-}
-function resolveConfiguredModel(model, config2) {
-  const alias = config2.modelAliases?.[model];
-  return alias && alias.trim().length > 0 ? alias.trim() : model;
-}
-function resolveAgyModelSlug(model, effort, config2) {
-  const alias = config2.modelAliases?.[model];
-  if (alias && alias.trim().length > 0) {
-    return alias.trim();
-  }
-  const normalizedEffort = (effort || "medium").toLowerCase();
-  if (model === "Gemini 4 Neon") {
-    return `gemini-4-neon-${normalizedEffort}`;
-  }
-  if (model === "Gemini 4 Carbon") {
-    return `gemini-4-carbon-${normalizedEffort}`;
-  }
-  if (model === "Gemini 4 Hydrogen") {
-    return `gemini-4-hydrogen-${normalizedEffort}`;
-  }
-  return model;
-}
-function buildCodexExecArgs(resolvedModel, effort, tmpOutFile, config2) {
-  const eff = resolveEffectivePermissions(config2.permissions);
-  const permArgs = [];
-  if (eff.gptSandbox === "read-only") {
-    permArgs.push("-s", "read-only");
-  } else if (eff.gptSandbox === "workspace-write") {
-    permArgs.push("-s", "workspace-write");
-  } else if (eff.gptSandbox === "approve-for-me") {
-    permArgs.push("--approve-for-me");
-  } else if (eff.gptSandbox === "danger-full-access") {
-    permArgs.push("--dangerously-bypass-approvals-and-sandbox");
-  }
-  const dirArgs = eff.workingDir ? ["-C", eff.workingDir] : [];
-  return [
-    "exec",
-    "-m",
-    resolvedModel,
-    "-c",
-    `model_reasoning_effort=${effort}`,
-    "--skip-git-repo-check",
-    "--ephemeral",
-    ...permArgs,
-    ...dirArgs,
-    "-o",
-    tmpOutFile,
-    "-"
-  ];
-}
-function buildAgyExecArgs(resolvedModel, effort, promptArg, config2) {
-  const eff = resolveEffectivePermissions(config2.permissions);
-  const permArgs = [];
-  if (eff.geminiMode === "plan-sandbox") {
-    permArgs.push("--mode", "plan", "--sandbox");
-  } else if (eff.geminiMode === "accept-edits-sandbox") {
-    permArgs.push("--mode", "accept-edits", "--sandbox");
-  } else if (eff.geminiMode === "auto-sandbox") {
-    permArgs.push("--mode", "auto", "--sandbox");
-  } else if (eff.geminiMode === "skip-permissions") {
-    permArgs.push("--mode", "auto", "--dangerously-skip-permissions");
-  }
-  const dirArgs = eff.workingDir ? ["--add-dir", eff.workingDir] : [];
-  return [
-    "-p",
-    promptArg,
-    "--disable-slash-commands",
-    "--model",
-    resolvedModel,
-    "--effort",
-    effort,
-    ...permArgs,
-    ...dirArgs,
-    "--output-format",
-    "json"
-  ];
-}
-var CliModelRunner = class {
-  async run(req, config2, ceilingConfig) {
-    if (!config2.active || ceilingConfig && !ceilingConfig.active) {
-      throw new RunnerError(
-        "PERMISSION_DENIED",
-        req.provider,
-        "BiMo is Off; CLI invocation denied."
-      );
-    }
-    const clampedConfig = ceilingConfig ? {
-      ...config2,
-      permissions: enforcePermissionCeiling(config2.permissions, ceilingConfig.permissions)
-    } : config2;
-    if (req.provider === "gpt") {
-      return this.runCodex(req, clampedConfig);
-    }
-    return this.runAgy(req, clampedConfig);
-  }
-  async runCodex(req, config2) {
-    const codexPath = resolveBinary("codex");
-    if (!codexPath) {
-      throw new RunnerError(
-        "CODEX_NOT_INSTALLED",
-        "gpt",
-        `codex CLI not found. ${CODEX_INSTALL_HINT}`
-      );
-    }
-    const resolvedModel = resolveConfiguredModel(req.model, config2);
-    const tmpOutFile = import_node_path2.default.join(
-      import_node_os2.default.tmpdir(),
-      `bimo-codex-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`
-    );
-    const safePerms = enforcePermissionCeiling(config2.permissions, config2.permissions);
-    const safeConfig = { ...config2, permissions: safePerms };
-    const eff = resolveEffectivePermissions(safePerms);
-    const args = buildCodexExecArgs(resolvedModel, req.effort, tmpOutFile, safeConfig);
-    const started = Date.now();
-    try {
-      const { resultPromise } = spawnBinary(codexPath, args, {
-        cwd: eff.workingDir && import_node_fs2.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
-        stdinText: req.prompt,
-        timeoutMs: req.timeoutMs ?? 18e4
-      });
-      const { stdout, stderr, exitCode } = await resultPromise;
-      const durationMs = Date.now() - started;
-      let outputText = "";
-      if (import_node_fs2.default.existsSync(tmpOutFile)) {
-        outputText = import_node_fs2.default.readFileSync(tmpOutFile, "utf8").trim();
-      }
-      if (!outputText) {
-        outputText = stdout.trim();
-      }
-      if (exitCode !== 0 || !outputText) {
-        const errDetail = sanitizePathText(
-          stderr.trim() || stdout.trim() || `exit code ${exitCode}`
-        );
-        const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
-        throw new RunnerError(
-          isAuth ? "UNAUTHENTICATED" : "EXECUTION_FAILED",
-          "gpt",
-          `Codex failed (${resolvedModel}, exit ${exitCode}): ${errDetail.slice(0, 400)}`
-        );
-      }
-      return {
-        text: outputText,
-        durationMs,
-        resolvedModel
-      };
-    } catch (err) {
-      if (err instanceof RunnerError) throw err;
-      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
-      const code = /timed out/i.test(msg) ? "TIMEOUT" : "EXECUTION_FAILED";
-      throw new RunnerError(code, "gpt", `Codex execution error (${resolvedModel}): ${msg}`);
-    } finally {
-      try {
-        if (import_node_fs2.default.existsSync(tmpOutFile)) {
-          import_node_fs2.default.unlinkSync(tmpOutFile);
-        }
-      } catch {
-      }
-    }
-  }
-  async runAgy(req, config2) {
-    const agyPath = resolveBinary("agy");
-    if (!agyPath) {
-      throw new RunnerError(
-        "AGY_NOT_INSTALLED",
-        "gemini",
-        `agy CLI not found; cannot invoke ${req.model}. ${AGY_INSTALL_HINT}`
-      );
-    }
-    const resolvedModel = resolveAgyModelSlug(req.model, req.effort, config2);
-    const safePerms = enforcePermissionCeiling(config2.permissions, config2.permissions);
-    const safeConfig = { ...config2, permissions: safePerms };
-    const eff = resolveEffectivePermissions(safePerms);
-    const promptArg = "Follow the prompt provided on stdin strictly and concisely.";
-    const args = buildAgyExecArgs(resolvedModel, req.effort, promptArg, safeConfig);
-    const started = Date.now();
-    try {
-      const { resultPromise } = spawnBinary(agyPath, args, {
-        cwd: eff.workingDir && import_node_fs2.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
-        stdinText: req.prompt,
-        timeoutMs: req.timeoutMs ?? 18e4
-      });
-      const { stdout, stderr, exitCode } = await resultPromise;
-      const durationMs = Date.now() - started;
-      const agyResult = parseAgyJsonResult(stdout);
-      if (exitCode !== 0 || agyResult.isError || !agyResult.text) {
-        const errDetail = sanitizePathText(
-          agyResult.errorDetail || stderr.trim() || stdout.trim() || `exit code ${exitCode}`
-        );
-        const isAuth = /login|unauth|auth|credential|sign in/i.test(errDetail);
-        throw new RunnerError(
-          isAuth ? "UNAUTHENTICATED" : "EXECUTION_FAILED",
-          "gemini",
-          `Antigravity CLI failed (${resolvedModel}, exit ${exitCode}): ${errDetail.slice(0, 400)}`
-        );
-      }
-      return {
-        text: agyResult.text,
-        durationMs,
-        resolvedModel
-      };
-    } catch (err) {
-      if (err instanceof RunnerError) throw err;
-      const msg = sanitizePathText(err instanceof Error ? err.message : String(err));
-      const code = /timed out/i.test(msg) ? "TIMEOUT" : "EXECUTION_FAILED";
-      throw new RunnerError(code, "gemini", `Antigravity CLI error (${resolvedModel}): ${msg}`);
-    }
-  }
-};
-function parseAgyJsonResult(stdout) {
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    return { text: "", isError: false, format: "empty" };
-  }
-  try {
-    const parsed = JSON.parse(trimmed);
-    const statusStr = typeof parsed.status === "string" ? parsed.status.trim().toUpperCase() : "";
-    const rawError = typeof parsed.error === "string" ? parsed.error.trim() : parsed.error && typeof parsed.error === "object" ? JSON.stringify(parsed.error) : "";
-    const hasErrorFlag = parsed.is_error === true || Boolean(rawError) || statusStr.length > 0 && !["SUCCESS", "OK", "COMPLETED"].includes(statusStr);
-    const candidate = parsed.response ?? parsed.text ?? parsed.result ?? parsed.content ?? parsed.output ?? parsed.message;
-    let text = "";
-    if (typeof candidate === "string") {
-      text = candidate.trim();
-    } else if (Array.isArray(candidate)) {
-      text = candidate.map((part) => typeof part === "string" ? part : JSON.stringify(part)).join("\n").trim();
-    } else if (!hasErrorFlag) {
-      text = trimmed;
-    }
-    return {
-      text,
-      isError: hasErrorFlag,
-      format: "json",
-      errorDetail: hasErrorFlag ? rawError || text || `status=${statusStr}` : void 0
-    };
-  } catch {
-    const looksLikeCliError = /^(?:error|fatal|usage:|unknown (?:flag|command|option)|invalid (?:argument|flag|model)|unauthenticated)/i.test(
-      trimmed
-    ) || /\b(?:not logged in|authentication required|please sign in|access denied|rate limit exceeded)\b/i.test(
-      trimmed
-    );
-    return {
-      text: trimmed,
-      isError: looksLikeCliError,
-      format: "plain",
-      errorDetail: looksLikeCliError ? trimmed.slice(0, 300) : void 0
-    };
-  }
-}
-
-// src/quota.ts
-var QUOTA_CACHE_TTL_MS = 6e4;
-function toQuotaWindow(raw, defaultWindowMins) {
-  if (!raw || typeof raw !== "object") return null;
-  const obj = raw;
-  const usedRaw = typeof obj.usedPercent === "number" ? obj.usedPercent : typeof obj.used_percent === "number" ? obj.used_percent : typeof obj.remainingPercent === "number" ? 100 - obj.remainingPercent : typeof obj.remaining_percent === "number" ? 100 - obj.remaining_percent : null;
-  if (usedRaw === null || !Number.isFinite(usedRaw)) return null;
-  const usedPercent = Math.max(0, Math.round(usedRaw));
-  const remainingPercent = Math.max(0, Math.min(100, Math.round(100 - usedPercent)));
-  const windowMins = typeof obj.windowDurationMins === "number" ? obj.windowDurationMins : typeof obj.window_minutes === "number" ? obj.window_minutes : defaultWindowMins;
-  const resetsAtRaw = obj.resetsAt ?? obj.resets_at ?? obj.resetAt ?? null;
-  let resetsAt = null;
-  if (typeof resetsAtRaw === "number" && Number.isFinite(resetsAtRaw)) {
-    resetsAt = resetsAtRaw > 1e12 ? Math.round(resetsAtRaw / 1e3) : Math.round(resetsAtRaw);
-  } else if (typeof resetsAtRaw === "string") {
-    const parsedMs = Date.parse(resetsAtRaw);
-    if (!Number.isNaN(parsedMs)) {
-      resetsAt = Math.round(parsedMs / 1e3);
-    }
-  }
-  return {
-    usedPercent,
-    remainingPercent,
-    windowMins,
-    resetsAt
-  };
-}
-function parseCodexRateLimitsPayload(result, now = Date.now()) {
-  if (!result || typeof result !== "object") {
-    return {
-      provider: "gpt",
-      status: "error",
-      planType: null,
-      fiveHour: null,
-      weekly: null,
-      message: "Codex app-server \u8FD4\u56DE\u4E3A\u7A7A",
-      updatedAt: now
-    };
-  }
-  const obj = result;
-  const byLimit = obj.rateLimitsByLimitId;
-  const bucket = obj.rateLimits ?? byLimit?.codex ?? (byLimit ? Object.values(byLimit)[0] : null);
-  if (!bucket || typeof bucket !== "object") {
-    return {
-      provider: "gpt",
-      status: "error",
-      planType: null,
-      fiveHour: null,
-      weekly: null,
-      message: "\u672A\u8FD4\u56DE rateLimits \u6570\u636E\uFF08\u8BF7\u786E\u8BA4\u5DF2\u7528 Plus \u8D26\u53F7\u767B\u5F55 codex\uFF09",
-      updatedAt: now
-    };
-  }
-  const fiveHour = toQuotaWindow(bucket.primary, 300);
-  const weekly = toQuotaWindow(bucket.secondary, 10080);
-  const planType = typeof bucket.planType === "string" ? bucket.planType : null;
-  return {
-    provider: "gpt",
-    status: fiveHour || weekly ? "ok" : "error",
-    planType,
-    fiveHour,
-    weekly,
-    message: fiveHour || weekly ? void 0 : "\u8D26\u53F7\u672A\u8FD4\u56DE 5 \u5C0F\u65F6\u6216\u5468\u989D\u5EA6\u7A97\u53E3",
-    updatedAt: now
-  };
-}
-async function readCodexQuota(timeoutMs = 12e3) {
-  const now = Date.now();
-  const codexPath = resolveBinary("codex");
-  if (!codexPath) {
-    return {
-      provider: "gpt",
-      status: "not_installed",
-      planType: null,
-      fiveHour: null,
-      weekly: null,
-      message: `\u672A\u68C0\u6D4B\u5230 codex CLI\u3002${CODEX_INSTALL_HINT}`,
-      updatedAt: now
-    };
-  }
-  const { child, resultPromise } = spawnBinary(codexPath, ["app-server", "--stdio"], {
-    timeoutMs
-  });
-  return new Promise((resolve) => {
-    let buffer = "";
-    let stderrBuf = "";
-    let settled = false;
-    let initSentAck = false;
-    const finish = (quota) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        child.stdin?.end();
-      } catch {
-      }
-      try {
-        child.kill("SIGTERM");
-      } catch {
-      }
-      resolve(quota);
-    };
-    const timer = setTimeout(() => {
-      finish({
-        provider: "gpt",
-        status: "error",
-        planType: null,
-        fiveHour: null,
-        weekly: null,
-        message: "\u8BFB\u53D6 Codex \u989D\u5EA6\u8D85\u65F6",
-        updatedAt: Date.now()
-      });
-    }, timeoutMs);
-    child.stderr?.on("data", (chunk) => {
-      stderrBuf += chunk.toString("utf8");
-    });
-    child.stdout?.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith("{")) continue;
-        try {
-          const msg = JSON.parse(trimmed);
-          if (msg.id === 1) {
-            if (msg.error) {
-              finish({
-                provider: "gpt",
-                status: "error",
-                planType: null,
-                fiveHour: null,
-                weekly: null,
-                message: msg.error.message || "Codex app-server \u521D\u59CB\u5316\u5931\u8D25",
-                updatedAt: Date.now()
-              });
-              return;
-            }
-            if (!initSentAck) {
-              initSentAck = true;
-              child.stdin?.write(
-                JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }) + "\n",
-                "utf8"
-              );
-              child.stdin?.write(
-                JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", params: {} }) + "\n",
-                "utf8"
-              );
-            }
-          } else if (msg.id === 2) {
-            if (msg.error) {
-              const errMsg = msg.error.message || "\u8BFB\u53D6\u989D\u5EA6\u5931\u8D25";
-              const unauth = /auth|login|sign in|unauthorized/i.test(errMsg);
-              finish({
-                provider: "gpt",
-                status: unauth ? "unauthenticated" : "error",
-                planType: null,
-                fiveHour: null,
-                weekly: null,
-                message: errMsg,
-                updatedAt: Date.now()
-              });
-              return;
-            }
-            finish(parseCodexRateLimitsPayload(msg.result, Date.now()));
-            return;
-          }
-        } catch {
-        }
-      }
-    });
-    resultPromise.then(
-      ({ exitCode }) => {
-        if (!settled) {
-          const unauth = /login|unauth|sign in/i.test(stderrBuf);
-          finish({
-            provider: "gpt",
-            status: unauth ? "unauthenticated" : "error",
-            planType: null,
-            fiveHour: null,
-            weekly: null,
-            message: stderrBuf.trim() || `Codex app-server \u63D0\u524D\u9000\u51FA (code ${exitCode})`,
-            updatedAt: Date.now()
-          });
-        }
-      },
-      (err) => {
-        if (!settled) {
-          finish({
-            provider: "gpt",
-            status: "error",
-            planType: null,
-            fiveHour: null,
-            weekly: null,
-            message: err instanceof Error ? err.message : String(err),
-            updatedAt: Date.now()
-          });
-        }
-      }
-    );
-    try {
-      child.stdin?.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "initialize",
-          params: {
-            clientInfo: {
-              name: "bimo",
-              version: "1.1.0"
-            }
-          }
-        }) + "\n",
-        "utf8"
-      );
-    } catch (err) {
-      finish({
-        provider: "gpt",
-        status: "error",
-        planType: null,
-        fiveHour: null,
-        weekly: null,
-        message: err instanceof Error ? err.message : String(err),
-        updatedAt: Date.now()
-      });
-    }
-  });
-}
-function parseAgyQuotaOutput(stdout, now = Date.now()) {
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    return {
-      provider: "gemini",
-      status: "error",
-      planType: null,
-      fiveHour: null,
-      weekly: null,
-      message: "agy usage \u8FD4\u56DE\u4E3A\u7A7A",
-      updatedAt: now
-    };
-  }
-  try {
-    const data = JSON.parse(trimmed);
-    const commandData = data.command?.data;
-    const groups = Array.isArray(commandData?.groups) ? commandData.groups : null;
-    if (groups && groups.length > 0) {
-      const geminiGroup = groups.find(
-        (g) => g && typeof g === "object" && /gemini/i.test(String(g.name ?? ""))
-      ) ?? groups[0];
-      const groupBuckets = Array.isArray(geminiGroup?.buckets) ? geminiGroup.buckets : [];
-      const parseBucket = (bucket, defaultMins) => {
-        if (!bucket) return null;
-        const frac = bucket.remaining_fraction;
-        if (typeof frac !== "number" || !Number.isFinite(frac)) {
-          return toQuotaWindow(bucket, defaultMins);
-        }
-        const remainingPercent = Math.max(0, Math.min(100, Math.round(frac * 100)));
-        const usedPercent = 100 - remainingPercent;
-        let resetsAt = null;
-        if (typeof bucket.reset_time === "string" && bucket.reset_time.trim().length > 0) {
-          const parsedMs = Date.parse(bucket.reset_time);
-          if (!Number.isNaN(parsedMs)) {
-            resetsAt = Math.round(parsedMs / 1e3);
-          }
-        }
-        return {
-          usedPercent,
-          remainingPercent,
-          windowMins: defaultMins,
-          resetsAt
-        };
-      };
-      const fiveBucket = groupBuckets.find((b) => {
-        if (!b || typeof b !== "object") return false;
-        const rec = b;
-        return rec.window === "5h" || rec.id === "gemini-5h";
-      });
-      const weeklyBucket = groupBuckets.find((b) => {
-        if (!b || typeof b !== "object") return false;
-        const rec = b;
-        return rec.window === "weekly" || rec.id === "gemini-weekly";
-      });
-      const fiveHour3 = parseBucket(fiveBucket, 300);
-      const weekly3 = parseBucket(weeklyBucket, 10080);
-      if (fiveHour3 || weekly3) {
-        const tierLabel = typeof data.plan === "string" ? data.plan : typeof data.planType === "string" ? data.planType : typeof data.tier === "string" ? data.tier : "Gemini Pro";
-        return {
-          provider: "gemini",
-          status: "ok",
-          planType: tierLabel,
-          fiveHour: fiveHour3,
-          weekly: weekly3,
-          updatedAt: now
-        };
-      }
-    }
-    const planType = typeof data.plan === "string" ? data.plan : typeof data.planType === "string" ? data.planType : typeof data.tier === "string" ? data.tier : null;
-    let fiveHour2 = toQuotaWindow(data.fiveHour ?? data.five_hour ?? data.primary, 300);
-    let weekly2 = toQuotaWindow(data.weekly ?? data.sevenDay ?? data.secondary, 10080);
-    if ((!fiveHour2 || !weekly2) && Array.isArray(data.quotas)) {
-      for (const item of data.quotas) {
-        if (!item || typeof item !== "object") continue;
-        const entry = item;
-        const name = String(entry.name ?? entry.window ?? entry.bucket ?? "").toLowerCase();
-        if (!fiveHour2 && (name.includes("5h") || name.includes("5-hour") || name.includes("primary"))) {
-          fiveHour2 = toQuotaWindow(entry, 300);
-        }
-        if (!weekly2 && (name.includes("week") || name.includes("7d") || name.includes("secondary"))) {
-          weekly2 = toQuotaWindow(entry, 10080);
-        }
-      }
-    }
-    if ((!fiveHour2 || !weekly2) && Array.isArray(data.buckets)) {
-      for (const item of data.buckets) {
-        if (!item || typeof item !== "object") continue;
-        const entry = item;
-        const mins = Number(entry.windowDurationMins ?? entry.window_minutes ?? 0);
-        if (!fiveHour2 && (mins === 300 || String(entry.label ?? "").includes("5"))) {
-          fiveHour2 = toQuotaWindow(entry, 300);
-        } else if (!weekly2 && (mins === 10080 || String(entry.label ?? "").toLowerCase().includes("week"))) {
-          weekly2 = toQuotaWindow(entry, 10080);
-        }
-      }
-    }
-    if (fiveHour2 || weekly2) {
-      return {
-        provider: "gemini",
-        status: "ok",
-        planType,
-        fiveHour: fiveHour2,
-        weekly: weekly2,
-        updatedAt: now
-      };
-    }
-  } catch {
-  }
-  const fiveMatch = trimmed.match(/(?:5\s*h|5-hour|5小时)[^\d%]*(\d{1,3})\s*%/i);
-  const weekMatch = trimmed.match(/(?:week|weekly|7d|周)[^\d%]*(\d{1,3})\s*%/i);
-  const isRemainingPhrase = /remain|left|剩余/i.test(trimmed);
-  const buildFromPct = (pctStr, mins) => {
-    if (!pctStr) return null;
-    const pct = Math.min(100, Math.max(0, Number(pctStr)));
-    const remainingPercent = isRemainingPhrase ? pct : 100 - pct;
-    const usedPercent = 100 - remainingPercent;
-    return {
-      usedPercent,
-      remainingPercent,
-      windowMins: mins,
-      resetsAt: null
-    };
-  };
-  const fiveHour = buildFromPct(fiveMatch?.[1], 300);
-  const weekly = buildFromPct(weekMatch?.[1], 10080);
-  return {
-    provider: "gemini",
-    status: fiveHour || weekly ? "ok" : "error",
-    planType: null,
-    fiveHour,
-    weekly,
-    message: fiveHour || weekly ? void 0 : "\u672A\u80FD\u89E3\u6790 agy usage \u8F93\u51FA",
-    updatedAt: now
-  };
-}
-async function readAgyQuota(timeoutMs = 1e4) {
-  const now = Date.now();
-  const agyPath = resolveBinary("agy");
-  if (!agyPath) {
-    return {
-      provider: "gemini",
-      status: "not_installed",
-      planType: null,
-      fiveHour: null,
-      weekly: null,
-      message: `\u672A\u68C0\u6D4B\u5230 agy CLI\uFF0C\u5B89\u88C5\u5E76\u767B\u5F55\u540E\u81EA\u52A8\u663E\u793A Gemini 5h/\u5468\u989D\u5EA6\u3002${AGY_INSTALL_HINT}`,
-      updatedAt: now
-    };
-  }
-  try {
-    const { resultPromise } = spawnBinary(agyPath, ["usage", "--json"], {
-      stdinText: "",
-      timeoutMs
-    });
-    const { stdout, stderr, exitCode } = await resultPromise;
-    if (exitCode !== 0 && !stdout.trim()) {
-      const detail = stderr.trim() || `exit code ${exitCode}`;
-      const unauth = /login|auth|sign in/i.test(detail);
-      return {
-        provider: "gemini",
-        status: unauth ? "unauthenticated" : "error",
-        planType: null,
-        fiveHour: null,
-        weekly: null,
-        message: detail.slice(0, 240),
-        updatedAt: Date.now()
-      };
-    }
-    return parseAgyQuotaOutput(stdout, Date.now());
-  } catch (err) {
-    return {
-      provider: "gemini",
-      status: "error",
-      planType: null,
-      fiveHour: null,
-      weekly: null,
-      message: err instanceof Error ? err.message : String(err),
-      updatedAt: Date.now()
-    };
-  }
-}
-var memoryQuotaCache = null;
-async function getDualQuotas(store, forceRefresh = false) {
-  const now = Date.now();
-  if (!forceRefresh) {
-    if (memoryQuotaCache && now - memoryQuotaCache.fetchedAt < QUOTA_CACHE_TTL_MS) {
-      return memoryQuotaCache;
-    }
-    const diskCache = store.loadQuotaCache();
-    if (diskCache && now - diskCache.fetchedAt < QUOTA_CACHE_TTL_MS) {
-      memoryQuotaCache = diskCache;
-      return diskCache;
-    }
-  }
-  const [gpt, gemini] = await Promise.all([readCodexQuota(), readAgyQuota()]);
-  const snapshot = {
-    gpt,
-    gemini,
-    fetchedAt: Date.now()
-  };
-  memoryQuotaCache = snapshot;
-  store.saveQuotaCache(snapshot);
-  return snapshot;
-}
-
 // src/server.ts
 var APP_URI = "ui://bimo/panel.html";
 var APP_MIME = "text/html;profile=mcp-app";
@@ -19871,13 +20095,13 @@ function loadAppHtml() {
   const override = process.env.BIMO_APP_HTML || process.env.DUAL_ORCHESTRATOR_APP_HTML;
   const candidates = [
     override,
-    import_node_path3.default.join(__dirname, "app.html"),
-    import_node_path3.default.resolve(__dirname, "../dist/app.html")
+    import_node_path4.default.join(__dirname, "app.html"),
+    import_node_path4.default.resolve(__dirname, "../dist/app.html")
   ].filter((p) => Boolean(p && p.trim().length > 0));
   for (const candidate of candidates) {
     try {
-      if (import_node_fs3.default.existsSync(candidate)) {
-        return import_node_fs3.default.readFileSync(candidate, "utf8");
+      if (import_node_fs4.default.existsSync(candidate)) {
+        return import_node_fs4.default.readFileSync(candidate, "utf8");
       }
     } catch {
     }
@@ -19890,7 +20114,7 @@ function formatResultMarkdown(res) {
   ];
   const roundInfo = typeof res.roundsUsed === "number" && typeof res.maxRounds === "number" ? `\uFF08\u5BA1\u6838\u8F6E\u6B21 ${res.roundsUsed}/${res.maxRounds}\uFF09` : "";
   if (res.decisionMode === "supervise") {
-    const badge = res.approved ? "\u2705 \u5BA1\u67E5\u901A\u8FC7" : "\u26A0\uFE0F \u672A\u901A\u8FC7\uFF08\u5DF2\u8FBE\u8F6E\u6B21\u4E0A\u9650\uFF09";
+    const badge = res.approved ? "\u2705 \u5BA1\u67E5\u901A\u8FC7" : "\u26A0\uFE0F \u5BA1\u6838\u672A\u901A\u8FC7";
     headerLines.push(`> \u76D1\u7763\u72B6\u6001\uFF1A${badge}${roundInfo}${res.reviewerComment ? ` \u2014 ${res.reviewerComment}` : ""}`);
   } else if (res.decisionMode === "collaborate" && res.consensusStatus) {
     const badge = res.consensusStatus === "CONSENSUS" ? "\u2705 CONSENSUS" : `\u26A0\uFE0F ${res.consensusStatus}`;
@@ -19949,18 +20173,18 @@ async function resolveHostWorkspaceRoot(server) {
     for (const root of roots) {
       if (typeof root?.uri === "string" && root.uri.startsWith("file://")) {
         try {
-          localPaths.push(import_node_path3.default.resolve((0, import_node_url.fileURLToPath)(root.uri)));
+          localPaths.push(import_node_path4.default.resolve((0, import_node_url.fileURLToPath)(root.uri)));
         } catch {
         }
       }
     }
     if (localPaths.length === 0) return { scopeRoot: void 0, rootCount: 0 };
     if (localPaths.length === 1) return { scopeRoot: localPaths[0], rootCount: 1 };
-    const cwdNorm = import_node_path3.default.resolve(process.cwd());
+    const cwdNorm = import_node_path4.default.resolve(process.cwd());
     const cmp = (p) => process.platform === "win32" ? p.toLowerCase() : p;
     const cwdCmp = cmp(cwdNorm);
     const matched = localPaths.find(
-      (p) => cwdCmp === cmp(p) || cwdCmp.startsWith(cmp(p) + import_node_path3.default.sep)
+      (p) => cwdCmp === cmp(p) || cwdCmp.startsWith(cmp(p) + import_node_path4.default.sep)
     );
     if (matched) {
       return { scopeRoot: matched, rootCount: localPaths.length };
@@ -20011,10 +20235,17 @@ function buildModelSafePanelState(state) {
 }
 function createBiMoServer(store) {
   const runner = new CliModelRunner();
+  let current;
+  function begin(scope, signal) {
+    if (current?.running) throw new Error("Another run is active in this server.");
+    const workspace = new Workspace(store, scope);
+    current = new Session(store, workspace.limits, runner, resolveWorkspaceHash(scope), signal);
+    return current;
+  }
   const server = new Server(
     {
       name: "bimo",
-      version: "1.2.3"
+      version: "1.3.0"
     },
     {
       capabilities: {
@@ -20076,6 +20307,17 @@ function createBiMoServer(store) {
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
       tools: [
+        {
+          name: "app_controls",
+          description: "Workspace limits, routing presets, run status, stop and report. Panel only.",
+          inputSchema: { type: "object", properties: {
+            action: { type: "string" },
+            id: { type: "string" },
+            name: { type: "string" },
+            limits: { type: "object" }
+          }, required: ["action"] },
+          _meta: { ui: { visibility: ["app"] }, "openai/widgetAccessible": true }
+        },
         {
           name: "open_panel",
           title: "BiMo",
@@ -20237,9 +20479,37 @@ function createBiMoServer(store) {
       ]
     };
   });
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    let session;
     const { name, arguments: args = {} } = request.params;
     try {
+      if (name === "app_controls") {
+        const action = String(args.action);
+        const config2 = store.loadConfig();
+        const root = await resolveHostWorkspaceRoot(server);
+        const scope = resolveHistoryScope(config2, root.scopeRoot);
+        const key = resolveWorkspaceHash(scope);
+        const active = current?.scope === key ? current : void 0;
+        const workspace = new Workspace(store, scope);
+        let report;
+        if (["save", "load", "delete"].includes(action)) {
+          if (current?.running) throw new Error("Wait for the active run to finish.");
+          workspace.change(action, String(args.name ?? "").trim().slice(0, 48), args.limits ?? {});
+        } else if (action !== "status") {
+          if (!active || active.id !== args.id) throw new Error("Run changed. Refresh the panel.");
+          if (action === "stop") active.stop();
+          else if (action === "report") report = active.report;
+          else throw new Error("Unknown action.");
+        }
+        return { content: [], structuredContent: {
+          key,
+          limits: workspace.limits,
+          profiles: workspace.profiles.map((p) => p.name),
+          estimate: estimate(store.loadConfig()),
+          session: active?.snapshot(),
+          report
+        } };
+      }
       if (name === "open_panel") {
         const hostInfo = await resolveHostWorkspaceRoot(server);
         const uiState = await buildUiPanelState(store, false, hostInfo);
@@ -20302,7 +20572,13 @@ CLI: codex=${env.codex.installed ? "ok" : "missing"}, agy=${env.agy.installed ? 
         const fullPrompt = sys ? `${sys}
 
 ${userPrompt}` : userPrompt;
-        const res = await runner.run({ provider, model, effort, prompt: fullPrompt }, config2, config2);
+        if (config2.lockOrchestration && config2.orchestratorEnabled) {
+          throw new Error("Routing locked. Use run_orchestration.");
+        }
+        const host = await resolveHostWorkspaceRoot(server);
+        session = begin(resolveHistoryScope(config2, host.scopeRoot), extra.signal);
+        const res = await session.run({ provider, model, effort, prompt: fullPrompt }, config2, config2);
+        session.finish(true, res.text);
         return {
           content: [{ type: "text", text: res.text }],
           structuredContent: {
@@ -20338,14 +20614,17 @@ ${userPrompt}` : userPrompt;
         const contextBrief = rawBrief ? rawBrief.slice(0, MAX_CONTEXT_BRIEF_CHARS) : void 0;
         const override = args.override_config && typeof args.override_config === "object" ? args.override_config : null;
         const activeConfig = mergeConfig(baseConfig, override);
+        const hostInfo = await resolveHostWorkspaceRoot(server);
+        const historyScope = resolveHistoryScope(activeConfig, hostInfo.scopeRoot);
+        session = begin(historyScope, extra.signal);
         const result = await runOrchestration({
           task,
           contextBrief,
           config: activeConfig,
-          runner
+          runner: session,
+          repeatLimit: session.limits.repeatLimit
         });
-        const hostInfo = await resolveHostWorkspaceRoot(server);
-        const historyScope = resolveHistoryScope(activeConfig, hostInfo.scopeRoot);
+        session.finish(result.approved !== false, formatResultMarkdown(result));
         if (activeConfig.saveHistory) {
           const record2 = {
             runId: result.runId,
@@ -20383,6 +20662,10 @@ ${userPrompt}` : userPrompt;
       if (name === "app_save_config") {
         const hostInfo = await resolveHostWorkspaceRoot(server);
         const rawCfg = args.config && typeof args.config === "object" ? args.config : {};
+        if (current?.running) {
+          if (rawCfg.active === false) current.stop("BiMo switched off");
+          else throw new Error("Wait for the active run to finish before changing routing.");
+        }
         const saved = store.saveConfig(rawCfg);
         const scope = resolveHistoryScope(saved, hostInfo.scopeRoot);
         const summary = summarizeConfig(saved, { includeWorkingDir: true });
@@ -20435,7 +20718,9 @@ ${userPrompt}` : userPrompt;
         const hostInfo = await resolveHostWorkspaceRoot(server);
         const cfg = store.loadConfig();
         const scope = resolveHistoryScope(cfg, hostInfo.scopeRoot);
-        const clearScope = args.scope === "legacy" || args.scope === "all" || args.scope === "current" ? args.scope : args.includeLegacy === true ? "all" : "current";
+        const clearScope = args.scope === "legacy" || args.scope === "all" || args.scope === "current" ? args.scope : args.includeLegacy === true ? "legacy" : (() => {
+          throw new Error("Explicit clear scope required");
+        })();
         const clearedCurrent = clearScope === "current" || clearScope === "all" ? store.clearHistory(scope) : false;
         const clearedLegacy = clearScope === "legacy" || clearScope === "all" ? store.clearLegacyHistory() : false;
         const cleared = clearScope === "current" ? clearedCurrent : clearScope === "legacy" ? clearedLegacy : clearedCurrent && clearedLegacy;
@@ -20466,6 +20751,7 @@ ${userPrompt}` : userPrompt;
         content: [{ type: "text", text: `Unknown tool: ${name}` }]
       };
     } catch (err) {
+      session?.stop("Failed");
       if (err instanceof RunnerError) {
         const safeErrMsg = sanitizePathText(err.message);
         const fallbackTip = err.code === "AGY_NOT_INSTALLED" ? '\n\n\u{1F4A1} Fallback tip: install `agy` CLI to unlock automated Gemini calls, or call `invoke_single_model(provider="gpt", ...)` when running inside Antigravity.' : "";

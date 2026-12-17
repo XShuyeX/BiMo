@@ -22,6 +22,7 @@ export interface OrchestrateInput {
   contextBrief?: string;
   config: OrchestratorConfig;
   runner: ModelRunner;
+  repeatLimit?: number;
 }
 
 interface DecisionCard {
@@ -395,6 +396,9 @@ function splitSubtasks(
 export async function runOrchestration(input: OrchestrateInput): Promise<OrchestrationResult> {
   const startedAt = Date.now();
   const { task, contextBrief, config, runner } = input;
+  const stage = (name: string): ModelRunner => ({
+    run: (req, cfg, cap) => runner.run({ ...req, stage: name }, cfg, cap),
+  });
   const ceilingConfig = config;
   const readOnlyConfig = withReadOnlyPermissions(config);
   const runId = makeRunId();
@@ -404,7 +408,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
   // Branch 1: Normal single-model mode
   if (!config.orchestratorEnabled) {
     const { provider, model, effort } = config.normal;
-    const res = await runner.run(
+    const res = await stage('Direct').run(
       {
         provider,
         model,
@@ -489,7 +493,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       const runSingleExec = async (item: { sourceTitle: string; card: DecisionCard }, idx: number) => {
         const planText = formatPlanText(item.card);
         const prompt = `${compactTask}\n\n已批准的决策规划（来自 ${item.sourceTitle}）：\n${planText}${revisionSuffix}\n\n请按上述规划直接完成最终交付内容，语言自然严谨。`;
-        const res = await runner.run(
+        const res = await stage('Execute').run(
           {
             provider: exec.provider,
             model: exec.slot.model,
@@ -549,12 +553,12 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         const prompt = `${compactTask}\n\n既定决策方案：\n${planText}${revisionSuffix}\n\n请独立完成最终高质量交付内容。`;
 
         const [gptRes, geminiRes] = await Promise.all([
-          runner.run(
+          stage('Compare output').run(
             { provider: 'gpt', model: gptExec.slot.model, effort: gptExec.slot.effort, prompt },
             compareExecConfig,
             ceilingConfig,
           ),
-          runner.run(
+          stage('Compare output').run(
             {
               provider: 'gemini',
               model: geminiExec.slot.model,
@@ -623,7 +627,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       let gptRes;
       let geminiRes;
       if (writableWorkspace) {
-        gptRes = await runner.run(
+        gptRes = await stage('Split').run(
           {
             provider: 'gpt',
             model: gptExec.slot.model,
@@ -633,7 +637,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
           ceilingConfig,
           ceilingConfig,
         );
-        geminiRes = await runner.run(
+        geminiRes = await stage('Split').run(
           {
             provider: 'gemini',
             model: geminiExec.slot.model,
@@ -645,7 +649,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         );
       } else {
         [gptRes, geminiRes] = await Promise.all([
-          runner.run(
+          stage('Split').run(
             {
               provider: 'gpt',
               model: gptExec.slot.model,
@@ -655,7 +659,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
             ceilingConfig,
             ceilingConfig,
           ),
-          runner.run(
+          stage('Split').run(
             {
               provider: 'gemini',
               model: geminiExec.slot.model,
@@ -725,7 +729,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     const soleLabel = modelLabel(sole.provider, sole.slot.model);
 
     if (!hasExecutors) {
-      const res = await runner.run(
+      const res = await stage('Direct').run(
         {
           provider: sole.provider,
           model: sole.slot.model,
@@ -773,7 +777,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
 请作为决策规划者，输出严格 JSON（不要输出多余废话），将规划压缩在 220 字以内，并把适合执行层的子任务拆给 GPT 和 Gemini：
 {"stance":"一句话核心思路","plan":["步骤1","步骤2"],"risks":["边界/风险"],"gptSubtasks":["适合严谨逻辑/校验的子任务"],"geminiSubtasks":["适合整合/表达的子任务"]}`;
 
-    const decRes = await runner.run(
+    const decRes = await stage('Plan').run(
       {
         provider: sole.provider,
         model: sole.slot.model,
@@ -823,7 +827,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       : `${compactTask}\n\n请独立给出你的完整高质量回答。`;
 
     const [resA, resB] = await Promise.all([
-      runner.run(
+      stage('Compare').run(
         {
           provider: first.provider,
           model: first.slot.model,
@@ -833,7 +837,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         readOnlyConfig,
         ceilingConfig,
       ),
-      runner.run(
+      stage('Compare').run(
         {
           provider: second.provider,
           model: second.slot.model,
@@ -929,12 +933,12 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
 {"stance":"核心判断","plan":["要点1","要点2"],"risks":["关键风险"],"gptSubtasks":["适合GPT执行的拆单"],"geminiSubtasks":["适合Gemini执行的拆单"]${hasExecutors ? '' : ',"finalAnswer":"若直接交付的精炼初稿"'}}`;
 
     const [r1A, r1B] = await Promise.all([
-      runner.run(
+      stage('Draft').run(
         { provider: first.provider, model: first.slot.model, effort: first.slot.effort, prompt: r1Prompt },
         readOnlyConfig,
         ceilingConfig,
       ),
-      runner.run(
+      stage('Draft').run(
         { provider: second.provider, model: second.slot.model, effort: second.slot.effort, prompt: r1Prompt },
         readOnlyConfig,
         ceilingConfig,
@@ -973,6 +977,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     let roundsUsed = 0;
     let lastRoundInvalid = false;
     const disagreementLog: string[] = [];
+    const rejected = new Map<string, number>();
 
     for (let reviewRound = 1; reviewRound <= config.maxRounds; reviewRound++) {
       const synthesizer = reviewRound % 2 === 1 ? first : second;
@@ -987,7 +992,7 @@ ${disagreementLog.length > 0 ? `- 前轮审核反馈：\n${disagreementLog.slice
 输出 JSON：
 {"stance":"统一结论","plan":["步骤1","步骤2"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]${hasExecutors ? '' : ',"finalAnswer":"统一的完整最终回答"'}}`;
 
-      const synthRes = await runner.run(
+      const synthRes = await stage('Synthesize').run(
         {
           provider: synthesizer.provider,
           model: synthesizer.slot.model,
@@ -1012,7 +1017,9 @@ ${disagreementLog.length > 0 ? `- 前轮审核反馈：\n${disagreementLog.slice
         summary: `${proposalId}: ${candidateCard.stance || synthRes.text.slice(0, 80)}`,
       });
 
-      if (!hasSubstantiveProposal(candidateCard)) {
+      const draft = extractJsonObject<Record<string, unknown>>(synthRes.text);
+      if (!draft || (draft.plan !== undefined && !isStringArrayStrict(draft.plan)) ||
+          !hasSubstantiveProposal(candidateCard)) {
         lastRoundInvalid = true;
         disagreementLog.push(`第 ${reviewRound} 次审核：候选方案 ${proposalId} 内容为空，无法确认。`);
         continue;
@@ -1037,7 +1044,7 @@ ${candidatePayload}
 {"proposalId":"${proposalId}","agreed":true,"edits":["审核意见"],"requiredChanges":[]}`;
 
       const [rA, rB] = await Promise.all([
-        runner.run(
+        stage('Review proposal').run(
           {
             provider: first.provider,
             model: first.slot.model,
@@ -1047,7 +1054,7 @@ ${candidatePayload}
           readOnlyConfig,
           ceilingConfig,
         ),
-        runner.run(
+        stage('Review proposal').run(
           {
             provider: second.provider,
             model: second.slot.model,
@@ -1094,11 +1101,16 @@ ${candidatePayload}
       }
 
       lastRoundInvalid = !parsedA.valid || !parsedB.valid;
+      rejected.set(proposalId, (rejected.get(proposalId) ?? 0) + 1);
       consensusCard = candidateCard;
       approvedProposalId = proposalId;
       disagreementLog.push(
         `第 ${reviewRound} 次审核 (${proposalId})：#1(${firstLabel}) agreed=${parsedA.agreed}, valid=${parsedA.valid}${parsedA.requiredChanges.length || parsedA.edits.length ? ` [${[...parsedA.requiredChanges, ...parsedA.edits].join('；')}]` : ''}；#2(${secondLabel}) agreed=${parsedB.agreed}, valid=${parsedB.valid}${parsedB.requiredChanges.length || parsedB.edits.length ? ` [${[...parsedB.requiredChanges, ...parsedB.edits].join('；')}]` : ''}`,
       );
+      if (input.repeatLimit && rejected.get(proposalId)! >= input.repeatLimit) {
+        disagreementLog.push('Identical proposal rejected repeatedly. Stopped early.');
+        break;
+      }
     }
 
     if (!consensusApproved) {
@@ -1207,6 +1219,17 @@ ${candidatePayload}
   let reviewerComment = '';
   let reviewsUsed = 0;
   const issueLog: string[] = [];
+  const repeated = new Map<string, number>();
+  function stalled(fixes: string[], phase: string) {
+    const key = phase + JSON.stringify([...fixes].sort());
+    const count = 1 + (repeated.get(key) ?? 0);
+    repeated.set(key, count);
+    if (input.repeatLimit && count >= input.repeatLimit) {
+      issueLog.push('Repeated review feedback. Stopped early.');
+      return true;
+    }
+    return false;
+  }
 
   const preExecMaxRounds = !hasExecutors
     ? effectiveMaxRounds
@@ -1220,7 +1243,7 @@ ${candidatePayload}
           : `${compactTask}\n\n请作为主干产出者直接给出完整高质量回答（将由 ${reviewerLabel} 严格审查）。`
         : `任务：${task}\n\n你上一版产出：\n${currentDraft}\n\n审查者（${reviewerLabel}）打回要求：\n- ${lastFixes.join('\n- ')}\n\n请精准针对上述问题修改并给出完整更新版。`;
 
-    const workerRes = await runner.run(
+    const workerRes = await stage('Draft').run(
       {
         provider: worker.provider,
         model: worker.slot.model,
@@ -1251,7 +1274,7 @@ ${currentDraft}
 请严格检查事实、逻辑漏洞、边界条件和完整性，只输出 JSON（issues 必须为字符串数组）：
 {"verdict":"PASS 或 REVISE","issues":["发现的问题（若PASS必须为空数组 []）"],"fixes":["需要修改的具体要求（简明要点）"],"finalSummary":"若PASS可附带一句简短确认或补充"}`;
 
-    const auditRes = await runner.run(
+    const auditRes = await stage('Review plan').run(
       {
         provider: reviewer.provider,
         model: reviewer.slot.model,
@@ -1284,6 +1307,7 @@ ${currentDraft}
     const roundNote = `第 ${reviewsUsed} 次审查 (${verdict.verdict})：${(verdict.issues.length > 0 ? verdict.issues : lastFixes).join('；')}`;
     issueLog.push(roundNote);
     reviewerComment = `${verdict.verdict === 'INVALID' ? '审查输出无效' : '待修正'}：${lastFixes.join('；')}`;
+    if (stalled(lastFixes, 'plan')) break;
   }
 
   if (!hasExecutors) {
@@ -1372,7 +1396,7 @@ ${combinedExecBody}
 只输出严格 JSON（issues 必须为字符串数组）：
 {"verdict":"PASS 或 REVISE","issues":["遗留问题（若PASS必须为空数组 []）"],"fixes":["修改建议"],"finalSummary":"审查结论"}`;
 
-    const gateRes = await runner.run(
+    const gateRes = await stage('Verify output').run(
       {
         provider: reviewer.provider,
         model: reviewer.slot.model,
@@ -1406,6 +1430,7 @@ ${combinedExecBody}
     const gateNote = `第 ${reviewsUsed} 次终审 (${gateVerdict.verdict})：${(gateVerdict.issues.length > 0 ? gateVerdict.issues : lastFixes).join('；')}`;
     issueLog.push(gateNote);
     reviewerComment = `${gateVerdict.verdict === 'INVALID' ? '终审输出无效' : '终审待修正'}：${lastFixes.join('；')}`;
+    if (stalled(lastFixes, 'output')) break;
     revisionFeedback = {
       reviewerLabel,
       previousOutput: combinedExecBody,
@@ -1418,7 +1443,7 @@ ${combinedExecBody}
     const flagged = execDeliverables.map((d) => ({
       ...d,
       title: `${d.title}（⚠️ 已达 ${reviewsUsed}/${effectiveMaxRounds} 次审查仍未满意）`,
-      content: `> ⚠️ 已达到审查次数上限（${reviewsUsed}/${effectiveMaxRounds} 次），审查者 **${reviewerLabel}** 仍未给出 PASS，现输出结果并附问题报告：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${d.content}`,
+      content: `> ⚠️ 审核已停止（${reviewsUsed}/${effectiveMaxRounds} 次），审查者 **${reviewerLabel}** 仍未给出 PASS，现输出结果并附问题报告：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${d.content}`,
     }));
     return {
       runId,

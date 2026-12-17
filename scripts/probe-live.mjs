@@ -21,7 +21,7 @@ esbuild.buildSync({
   outfile: tmpBundle,
 });
 
-const lib = await import(`file://${tmpBundle.replace(/\\/g, '/')}`);
+const lib = await import((await import('node:url')).pathToFileURL(tmpBundle).href);
 const { checkEnvironment, readCodexQuota, readAgyQuota } = lib.default ?? lib;
 
 try {

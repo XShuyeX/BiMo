@@ -301,7 +301,7 @@ function probeMcpServer(serverCjsPath) {
         params: {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'bimo-doctor', version: '1.2.3' },
+          clientInfo: { name: 'bimo-doctor', version: '1.3.0' },
         },
       })}\n`,
     );
@@ -408,7 +408,7 @@ function probeCodexAuth(codexPath) {
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'bimo-doctor', version: '1.2.3' } },
+        params: { clientInfo: { name: 'bimo-doctor', version: '1.3.0' } },
       })}\n`,
     );
   });
@@ -598,7 +598,7 @@ async function fetchLatestRelease(explicitTag) {
   const res = await fetch(url, {
     headers: {
       Accept: 'application/vnd.github+json',
-      'User-Agent': 'bimo-cli/1.2.3',
+      'User-Agent': 'bimo-cli/1.3.0',
     },
   });
   if (!res.ok) {
@@ -619,12 +619,12 @@ async function downloadReleaseSourceCopy(release) {
   }
 
   const downloadText = async (u) => {
-    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.2.3' } });
+    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.3.0' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return r.text();
   };
   const downloadBytes = async (u) => {
-    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.2.3' } });
+    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.3.0' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return Buffer.from(await r.arrayBuffer());
   };
@@ -719,7 +719,7 @@ async function main() {
   const flags = new Set(argv.filter((a) => a.startsWith('-')));
 
   if (cmd === 'help' || flags.has('--help') || flags.has('-h')) {
-    console.log(`BiMo Windows CLI (v1.2.3 Beta)
+    console.log(`BiMo Windows CLI (v1.3.0 Beta)
 Usage:
   bimo install   [--remove-legacy] [--skip-codex] [--skip-agy] [--skip-cli-checks]
   bimo update    [--offline] [--from-release] [--version <tag>] [--remove-legacy] [--skip-codex] [--skip-agy]

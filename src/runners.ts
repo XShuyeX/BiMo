@@ -37,6 +37,8 @@ export interface RunModelRequest {
   model: string;
   effort: string;
   prompt: string;
+  stage?: string;
+  signal?: AbortSignal;
   timeoutMs?: number;
 }
 
@@ -67,12 +69,14 @@ export function spawnBinary(
   options?: {
     cwd?: string;
     stdinText?: string;
+    signal?: AbortSignal;
     timeoutMs?: number;
   },
 ): {
   child: ReturnType<typeof spawn>;
   resultPromise: Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
 } {
+  options?.signal?.throwIfAborted();
   const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binaryPath);
   const child = isWinCmd
     ? spawn(
@@ -100,16 +104,22 @@ export function spawnBinary(
       let stderr = '';
       let settled = false;
 
-      const timer = setTimeout(() => {
+      function terminate(reason: string) {
         if (settled) return;
         settled = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // ignore
+        clearTimeout(timer);
+        if (process.platform === 'win32' && child.pid) {
+          spawnSync(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'),
+            ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, timeout: 2500, stdio: 'ignore' });
         }
-        reject(new Error(`Command timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+        try { child.kill('SIGTERM'); } catch { /* already exited */ }
+        reject(new Error(reason));
+      }
+      const timer = setTimeout(() => terminate('CLI timeout'), timeoutMs);
+      const abort = () => terminate('Cancelled');
+      options?.signal?.addEventListener('abort', abort, { once: true });
+      child.once('close', () => options?.signal?.removeEventListener('abort', abort));
+      child.stdin?.on('error', () => terminate('CLI closed input early'));
 
       child.stdout?.on('data', (chunk: Buffer) => {
         stdout += chunk.toString('utf8');
@@ -484,6 +494,10 @@ export class CliModelRunner implements ModelRunner {
         }
       : config;
 
+    const dir = clampedConfig.permissions.workingDir;
+    if (dir && (!path.isAbsolute(dir) || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory())) {
+      throw new Error('Choose an existing absolute working directory.');
+    }
     if (req.provider === 'gpt') {
       return this.runCodex(req, clampedConfig);
     }
@@ -515,6 +529,7 @@ export class CliModelRunner implements ModelRunner {
     try {
       const { resultPromise } = spawnBinary(codexPath, args, {
         cwd: eff.workingDir && fs.existsSync(eff.workingDir) ? eff.workingDir : undefined,
+        signal: req.signal,
         stdinText: req.prompt,
         timeoutMs: req.timeoutMs ?? 180_000,
       });
@@ -584,6 +599,7 @@ export class CliModelRunner implements ModelRunner {
     try {
       const { resultPromise } = spawnBinary(agyPath, args, {
         cwd: eff.workingDir && fs.existsSync(eff.workingDir) ? eff.workingDir : undefined,
+        signal: req.signal,
         stdinText: req.prompt,
         timeoutMs: req.timeoutMs ?? 180_000,
       });
