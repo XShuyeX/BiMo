@@ -774,7 +774,7 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'app_check_env') {
-        const env = checkEnvironment();
+        const env = checkEnvironment(true);
         return {
           content: [{ type: 'text', text: 'Environment checked.' }],
           structuredContent: { env },

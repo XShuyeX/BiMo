@@ -114,6 +114,16 @@ async function testMcp(store) {
   const rpc = (name,args={}) => client.callTool({name,arguments:args});
   const status = async () => (await rpc('app_controls',{action:'status'})).structuredContent;
   try {
+    const env = B.checkEnvironment();
+    env.codex.version = 'changed';
+    assert.notEqual(B.checkEnvironment().codex.version, 'changed');
+    const previous = (await rpc('get_active_config')).structuredContent;
+    assert.equal(previous.env.checkedAt,env.checkedAt);
+    store.saveConfig({...store.loadConfig(),active:false});
+    assert.equal((await rpc('get_active_config')).structuredContent.config.active,false);
+    store.saveConfig({...store.loadConfig(),active:true});
+    await new Promise(resolve=>setTimeout(resolve,10));
+    assert.ok((await rpc('app_check_env')).structuredContent.env.checkedAt > env.checkedAt);
     store.appendRun = async () => { throw new Error('private diagnostic'); };
     store.getHistoryCount = () => { throw new Error('private diagnostic'); };
     const result = await rpc('run_orchestration',{task:'test'});

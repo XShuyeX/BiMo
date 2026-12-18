@@ -247,7 +247,12 @@ export const AGY_INSTALL_HINT =
 export const CODEX_INSTALL_HINT =
   '运行: npm install -g @openai/codex && codex login (选择 Sign in with ChatGPT)。';
 
-export function checkEnvironment(): EnvStatus {
+// Only cache display information. Execution resolves the CLI afresh every time.
+let environmentSnapshot: EnvStatus | undefined;
+export function checkEnvironment(force = false): EnvStatus {
+  const age = environmentSnapshot ? Date.now() - environmentSnapshot.checkedAt : Infinity;
+  if (!force && environmentSnapshot && age >= 0 && age < 30_000)
+    return structuredClone(environmentSnapshot);
   const codexPath = resolveBinary('codex');
   const agyPath = resolveBinary('agy');
 
@@ -265,11 +270,8 @@ export function checkEnvironment(): EnvStatus {
     installHint: agyPath ? undefined : AGY_INSTALL_HINT,
   };
 
-  return {
-    codex,
-    agy,
-    checkedAt: Date.now(),
-  };
+  environmentSnapshot = { codex, agy, checkedAt: Date.now() };
+  return structuredClone(environmentSnapshot);
 }
 
 export interface WindowsSandboxSupport {

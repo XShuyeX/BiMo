@@ -8314,7 +8314,11 @@ function readBinaryVersion(binaryPath) {
 }
 var AGY_INSTALL_HINT = "PowerShell \u8FD0\u884C: winget install -e --id Google.AntigravityCLI  (\u6216 irm https://antigravity.google/cli/install.ps1 | iex)\uFF0C\u7136\u540E\u8FD0\u884C agy \u5B8C\u6210\u767B\u5F55\u3002";
 var CODEX_INSTALL_HINT = "\u8FD0\u884C: npm install -g @openai/codex && codex login (\u9009\u62E9 Sign in with ChatGPT)\u3002";
-function checkEnvironment() {
+var environmentSnapshot;
+function checkEnvironment(force = false) {
+  const age = environmentSnapshot ? Date.now() - environmentSnapshot.checkedAt : Infinity;
+  if (!force && environmentSnapshot && age >= 0 && age < 3e4)
+    return structuredClone(environmentSnapshot);
   const codexPath = resolveBinary("codex");
   const agyPath = resolveBinary("agy");
   const codex = {
@@ -8329,11 +8333,8 @@ function checkEnvironment() {
     version: agyPath ? readBinaryVersion(agyPath) : null,
     installHint: agyPath ? void 0 : AGY_INSTALL_HINT
   };
-  return {
-    codex,
-    agy,
-    checkedAt: Date.now()
-  };
+  environmentSnapshot = { codex, agy, checkedAt: Date.now() };
+  return structuredClone(environmentSnapshot);
 }
 function resolveConfiguredModel(model, config2) {
   const alias = config2.modelAliases?.[model];
@@ -21127,7 +21128,7 @@ ${userPrompt}` : userPrompt;
         };
       }
       if (name === "app_check_env") {
-        const env = checkEnvironment();
+        const env = checkEnvironment(true);
         return {
           content: [{ type: "text", text: "Environment checked." }],
           structuredContent: { env }
