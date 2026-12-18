@@ -344,6 +344,8 @@ try {
     'geminiRolePrompt',
     'data-control="balanced"',
     'data-control="reset_metrics"',
+    'adv-details',
+    'Fast Q&amp;A',
     'set-orch-topology',
     'set-dual-selection',
     'interject-input',
