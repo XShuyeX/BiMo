@@ -10,6 +10,8 @@ Thumbs.db
 .bimo/
 .dual-orchestrator/
 history*.jsonl
+controls-*.json
+quality-metrics-*.json
 quota-cache.json
 auth.json
 credentials.json

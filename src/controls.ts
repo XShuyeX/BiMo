@@ -1,3 +1,13 @@
+import {
+  BALANCED_PRESET_RUBRIC,
+  DEFAULT_QUALITY_POLICY,
+  QualityPolicy,
+  buildStageDirectives,
+  needsFinalOutputReview,
+  needsUnifiedEditor,
+  normalizeQualityPolicy,
+} from './quality.js';
+export { needsFinalOutputReview, needsUnifiedEditor };
 import { Preview } from './preview.js';
 import { resolveEffectivePermissions } from './types.js';
 import { randomUUID } from 'node:crypto';
@@ -8,42 +18,66 @@ import { OrchestratorConfig, getActiveDecisionSlots, getActiveExecutionSlots, no
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const defaults = {
-  calls: 16, minutes: 15, quotaFloor: 0, repeatLimit: 3, rubric: '', retention: 0,
+export const defaults: {
+  calls: number;
+  minutes: number;
+  quotaFloor: number;
+  repeatLimit: number;
+  rubric: string;
+  retention: number;
+} & QualityPolicy = {
+  calls: 20,
+  minutes: 15,
+  quotaFloor: 0,
+  repeatLimit: 3,
+  retention: 0,
+  ...DEFAULT_QUALITY_POLICY,
 };
 export type Policy = typeof defaults;
 export function policy(raw: Partial<Policy> = {}): Policy {
   const num = (v: unknown, min: number, max: number, fallback: number) =>
     typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.floor(v))) : fallback;
+  const qp = normalizeQualityPolicy(raw);
   return {
+    ...qp,
     calls: num(raw.calls, 1, 60, defaults.calls),
     minutes: num(raw.minutes, 1, 120, defaults.minutes),
     quotaFloor: num(raw.quotaFloor, 0, 99, 0),
     repeatLimit: num(raw.repeatLimit, 0, 10, defaults.repeatLimit),
     retention: num(raw.retention, 0, 365, 0),
-    rubric: typeof raw.rubric === 'string' ? raw.rubric.trim().slice(0, 1200) : '',
   };
 }
 
-export function estimate(c: OrchestratorConfig) {
+export function estimate(c: OrchestratorConfig, pol?: Partial<Policy>) {
   const d = getActiveDecisionSlots(c).length;
   const e = getActiveExecutionSlots(c).length;
-  if (!c.orchestratorEnabled) return 1;
-  if (d === 1) return 1 + e;
-  if (c.decisionMode === 'compare') return 2 + 2 * e;
-  if (c.decisionMode === 'collaborate') return 2 + 3 * c.maxRounds + e;
-  return 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
+  let base: number;
+  if (!c.orchestratorEnabled) base = 1;
+  else if (d === 1) base = 1 + e;
+  else if (c.decisionMode === 'compare') base = 2 + 2 * e;
+  else if (c.decisionMode === 'collaborate') base = 2 + 3 * c.maxRounds + e;
+  else base = 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
+
+  if (!pol || !c.orchestratorEnabled) return base;
+  const q = normalizeQualityPolicy(pol);
+  if (needsFinalOutputReview(c, q)) {
+    base += 2 + e; // Verify output + up to 1 executor rework + re-verify
+  }
+  if (needsUnifiedEditor(c, q)) {
+    base += 1 + (q.factVerification ? 3 : 0); // Unify output (+ Verify consistency / repair / re-verify)
+  }
+  return base;
 }
 
-// Budget for the worst case, including execution and the final review.
-export function planRun(config: OrchestratorConfig, calls: number) {
-  const requested = estimate(config);
+// Budget for the worst case, including execution and the final review / quality gates.
+export function planRun(config: OrchestratorConfig, calls: number, pol?: Partial<Policy>) {
+  const requested = estimate(config, pol);
   if (requested <= calls) return {config, requested};
   if (config.orchestratorEnabled && getActiveDecisionSlots(config).length === 2 &&
       config.decisionMode !== 'compare') {
     for (let maxRounds = config.maxRounds - 1; maxRounds >= 1; maxRounds--) {
       const adjusted = normalizeConfig({...config, maxRounds});
-      if (estimate(adjusted) <= calls) return {config: adjusted, requested,
+      if (estimate(adjusted, pol) <= calls) return {config: adjusted, requested,
         warning: 'Review limit reduced from ' + config.maxRounds + ' to ' + adjusted.maxRounds +
           ' for this run. Allow ' + requested + ' calls for the full plan.'};
     }
@@ -69,14 +103,17 @@ export class Workspace {
     if (fs.existsSync(this.file)) {
       try {
         const data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+        if (!data || typeof data !== 'object' || Array.isArray(data) ||
+            !data.limits || typeof data.limits !== 'object' || Array.isArray(data.limits) ||
+            typeof data.limits.calls !== 'number') throw new Error();
         const limits = policy(data.limits);
-        if (!data.limits || !Object.keys(defaults).every(k =>
-          data.limits[k] === limits[k as keyof Policy]) ||
-          !Array.isArray(data.profiles) ||
-          !data.profiles.every((p: Profile) => typeof p?.name === 'string' && p.route && p.limits))
+        if (!Object.keys(data.limits).every(k =>
+              Object.hasOwn(defaults, k) && data.limits[k] === limits[k as keyof Policy]) ||
+            !Array.isArray(data.profiles) ||
+            !data.profiles.every((p: Profile) => typeof p?.name === 'string' && p.route && p.limits))
           throw new Error();
         this.limits = limits;
-        this.profiles = data.profiles;
+        this.profiles = data.profiles.map((p: Profile) => ({ ...p, limits: policy(p.limits) }));
       } catch {
         throw new Error('Invalid workspace controls. Restore ' + path.basename(this.file) + ' before running.');
       }
@@ -85,7 +122,38 @@ export class Workspace {
   change(action: string, name: string, limits: Partial<Policy>) {
     const config = this.store.loadConfig();
     const existing = this.profiles.find(p => p.name === name);
-    if (action === 'save') {
+    if (action === 'balanced') {
+      this.store.saveConfig(normalizeConfig({
+        ...config,
+        orchestratorEnabled: true,
+        decisionOrder: ['gpt', 'gemini'],
+        decisionModels: {
+          gpt: { enabled: true, model: 'gpt-6.3-astra', effort: 'high' },
+          gemini: { enabled: true, model: 'Gemini 4 Neon', effort: 'high' },
+        },
+        executionModels: {
+          ...config.executionModels,
+          gpt: { ...config.executionModels.gpt, enabled: false },
+          gemini: { ...config.executionModels.gemini, enabled: false },
+        },
+        decisionMode: 'supervise',
+        maxRounds: 2,
+      }));
+      this.limits = policy({
+        ...this.limits,
+        ...limits,
+        repeatLimit: 2,
+        retention: this.limits.retention,
+        rolePromptsEnabled: true,
+        finalOutputReview: true,
+        unifiedEditor: true,
+        factVerification: true,
+        conciseness: 'balanced',
+        severityGate: 'blockers_only',
+        protectCreativity: true,
+        rubric: BALANCED_PRESET_RUBRIC,
+      });
+    } else if (action === 'save') {
       this.limits = policy(limits);
       if (name) {
         if (!existing && this.profiles.length >= 12) throw new Error('Maximum 12 profiles.');
@@ -230,8 +298,7 @@ export class Session implements ModelRunner {
       model: req.model, started: Date.now(), status: 'Running' };
     this.events.push(event);
     try {
-      const extra = this.limits.rubric && /Review|Verify/.test(event.stage)
-        ? '\n\nAdditional review criteria (retain the requested JSON schema):\n' + this.limits.rubric : '';
+      const extra = buildStageDirectives(req.provider, event.stage, this.limits);
       const result = await this.inner.run({ ...req, prompt: req.prompt + extra, signal }, prepared, prepared === config ? ceiling : prepared);
       signal.throwIfAborted();
       event.status = 'Done';

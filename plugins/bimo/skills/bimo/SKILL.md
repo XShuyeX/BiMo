@@ -16,6 +16,7 @@ description: >-
 - 仅当用户消息附带了 `BiMo` 路由上下文（且不是 `BiMo: Off`）或用户明确要求使用 BiMo 协作/对比/监督时：
   1. 先调用 `get_active_config` 确认 `active === true` 以及当前模型、档位与权限配置。若 `active === false`，直接走原生对话，不要调用 `run_orchestration`。
   2. 将当前聊天精简为 **≤300 字的 `context_brief`**（绝不传递冗长整段历史），连同当前 `task` 传给 `run_orchestration`。
+  3. 日常需要兼顾严谨性与易读性时，可在面板 `Run controls → Load Balanced preset` 一键加载 `Supervise`（`#1 GPT 审查 → #2 Gemini 主创`，关闭额外执行器）及反夸大/去套话准则。
 
 ## 降级协同原则
 

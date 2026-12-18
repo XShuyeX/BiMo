@@ -1,4 +1,5 @@
 import type { Activity, Policy } from '../src/controls.js';
+import type { QualityMetricsSummary } from '../src/quality.js';
 
 type Call = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 type Info = {
@@ -6,6 +7,7 @@ type Info = {
   approval?: {token:string;plan:string;source:string};
   patch?: {base:string;diff:string;digest:string;canApply:boolean;canUndo:boolean};
   session?: {id: string; running: boolean; events: Activity[]; status: string; budget: number; hasReport: boolean};
+  qualityMetrics?: QualityMetricsSummary;
 };
 
 export function createControls(call: Call, refresh: () => Promise<void>) {
@@ -36,13 +38,51 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
         <small>Zero days keeps the last 50 runs. A shorter retention deletes older entries on save or access. Windows protects new history for your account.</small>
         <button data-control="encrypt">Encrypt existing workspace history</button>
         <small>Set a floor to stop when quota is low or unavailable. Zero disables the floor or repeat check.</small>
-        <label>Additional review criteria<textarea id="rubric" rows="2" maxlength="1200" placeholder="Check tests, reproducibility and edge cases"></textarea></label>
-        <div class="run-actions"><button data-control="save">Save limits</button><span id="run-estimate"></span></div>
+        <label>Quality &amp; review criteria<textarea id="rubric" rows="2" maxlength="1200" placeholder="Shared acceptance criteria sent to creators and reviewers"></textarea></label>
+      </fieldset>
+      <fieldset><legend>Output quality &amp; complementarity</legend>
+        <div class="limits-grid">
+          <label>Output style<select id="conciseness">
+            <option value="concise">Concise</option>
+            <option value="balanced">Balanced</option>
+            <option value="detailed">Detailed</option>
+          </select></label>
+          <label>Review gate<select id="severityGate">
+            <option value="blockers_only">Blockers only</option>
+            <option value="major_and_blockers">Major &amp; blockers</option>
+            <option value="strict">Strict</option>
+          </select></label>
+          <label>Auto-route<select id="autoRoute">
+            <option value="off">Off</option>
+            <option value="smart">Smart</option>
+          </select></label>
+        </div>
+        <div class="quality-checks">
+          <label class="q-check"><input type="checkbox" id="rolePromptsEnabled"><span>Role prompts</span></label>
+          <label class="q-check"><input type="checkbox" id="finalOutputReview"><span>Final output review</span></label>
+          <label class="q-check"><input type="checkbox" id="unifiedEditor"><span>Unified editor</span></label>
+          <label class="q-check"><input type="checkbox" id="factVerification"><span>Fact verification</span></label>
+          <label class="q-check"><input type="checkbox" id="protectCreativity"><span>Protect creativity</span></label>
+        </div>
+        <details class="role-details">
+          <summary>Custom role prompts (optional)</summary>
+          <label>GPT role prompt<textarea id="gptRolePrompt" rows="2" maxlength="600" placeholder="Leave blank for built-in precision &amp; anti-conservatism guidance"></textarea></label>
+          <label>Gemini role prompt<textarea id="geminiRolePrompt" rows="2" maxlength="600" placeholder="Leave blank for built-in clarity &amp; anti-exaggeration guidance"></textarea></label>
+        </details>
+        <div class="run-actions"><button data-control="save">Save limits</button><button data-control="balanced">Load Balanced preset</button><span id="run-estimate"></span></div>
         <label>Routing presets for this workspace</label>
         <div class="run-actions"><input id="profile-name" placeholder="New preset" maxlength="48"><button data-control="preset">Save preset</button></div>
         <div class="run-actions"><select id="profiles" aria-label="Saved presets"></select><button data-control="load">Load</button><button data-control="delete">Delete</button></div>
-        <small>Presets include limits and routing. Permissions and history settings stay unchanged.</small>
+        <small>Balanced sets Supervise (#1 GPT -&gt; #2 Gemini, no extra executors), 2r gate, and anti-exaggeration criteria while keeping permissions &amp; history unchanged.</small>
       </fieldset>
+      <div id="quality-stats">
+        <div class="q-stats-head">
+          <strong>Quality stats</strong>
+          <button data-control="reset_metrics">Reset stats</button>
+        </div>
+        <div id="q-stats-body" class="q-stats-grid"></div>
+        <small id="q-stats-rec"></small>
+      </div>
     </div>
     <div id="budget-warning" role="alert"></div>
     <div id="run-message" role="alert"></div>`;
@@ -50,6 +90,9 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
   const body = $('#run-body');
   const msg = $('#run-message');
   const numeric = ['calls','minutes','quotaFloor','repeatLimit','retention'] as const;
+  const checks = ['rolePromptsEnabled','finalOutputReview','unifiedEditor','factVerification','protectCreativity'] as const;
+  const selects = ['conciseness','severityGate','autoRoute'] as const;
+  const textareas = ['rubric','gptRolePrompt','geminiRolePrompt'] as const;
   const presets = $<HTMLSelectElement>('#profiles');
   let info: Info | undefined;
   let revision = 0;
@@ -115,11 +158,35 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
       log.append(row);
     }
     $<HTMLButtonElement>('[data-control=report]').disabled = !job?.hasReport;
-    $<HTMLFieldSetElement>('fieldset').disabled = !!job?.running;
+    for (const fs of box.querySelectorAll<HTMLFieldSetElement>('fieldset')) fs.disabled = !!job?.running;
     $('#run-estimate').textContent = 'Estimated maximum ' + data.estimate + ' calls';
+    const qm = data.qualityMetrics;
+    const statsBody = $('#q-stats-body');
+    statsBody.replaceChildren();
+    if (qm) {
+      const rate = qm.firstPassRate === null ? '-' : `${qm.firstPassRate}%`;
+      const items = [
+        `Runs: ${qm.runs}`,
+        `1st-pass: ${rate}`,
+        `Reworks: ${qm.reworkCount}`,
+        `Exagg. caught: ${qm.exaggerationsCaught}`,
+        `Consistency: ${qm.consistencyPasses}/${qm.consistencyChecks}`,
+        `Saved calls: ${qm.autoRouteSavedCalls}`,
+      ];
+      for (const label of items) {
+        const chip = document.createElement('span');
+        chip.textContent = label;
+        statsBody.append(chip);
+      }
+      $('#q-stats-rec').textContent = qm.recommendation;
+    } else {
+      $('#q-stats-rec').textContent = '';
+    }
     if (reload || data.key !== info?.key) {
       for (const key of numeric) $<HTMLInputElement>('#'+key).value = String(data.limits[key]);
-      $<HTMLTextAreaElement>('#rubric').value = data.limits.rubric;
+      for (const key of checks) $<HTMLInputElement>('#'+key).checked = Boolean(data.limits[key]);
+      for (const key of selects) $<HTMLSelectElement>('#'+key).value = String(data.limits[key]);
+      for (const key of textareas) $<HTMLTextAreaElement>('#'+key).value = String(data.limits[key] ?? '');
       $<HTMLInputElement>('#profile-name').value = '';
       presets.replaceChildren(...data.profiles.map(p => new Option(p,p)));
       for (const a of ['load','delete']) $<HTMLButtonElement>('[data-control='+a+']').disabled = !data.profiles.length;
@@ -141,13 +208,16 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
           args.name = $<HTMLInputElement>('#profile-name').value.trim();
           if (!args.name) throw new Error('Enter a preset name.');
         }
-        const limits = {rubric: $<HTMLTextAreaElement>('#rubric').value} as Policy;
+        const limits = {} as Record<string, unknown>;
+        for (const key of textareas) limits[key] = $<HTMLTextAreaElement>('#'+key).value;
+        for (const key of checks) limits[key] = $<HTMLInputElement>('#'+key).checked;
+        for (const key of selects) limits[key] = $<HTMLSelectElement>('#'+key).value;
         for (const key of numeric) {
           const input = $<HTMLInputElement>('#'+key);
           if (!input.reportValidity()) return;
           limits[key] = input.valueAsNumber;
         }
-        args.limits = limits;
+        args.limits = limits as unknown as Policy;
       } else if (action === 'load' || action === 'delete') args.name = presets.value;
       const raw = await call('app_controls', args) as {_meta?: Partial<Info>; structuredContent?: Info; isError?: boolean; content?: {text:string}[]};
       if (seq !== revision) return;
@@ -164,7 +234,7 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
       }
       delete data.report;
       paint(data, reload);
-      if (action === 'load') await refresh();
+      if (action === 'load' || action === 'balanced') await refresh();
       if (action !== 'status') msg.textContent = action === 'stop' ? 'Stopped' : 'Done';
     } catch (e) {
       msg.textContent = e instanceof Error ? e.message : String(e);

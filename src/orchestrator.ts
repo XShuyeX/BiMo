@@ -1,4 +1,17 @@
 import crypto from 'node:crypto';
+import {
+  AutoRouteDecision,
+  QualityPolicy,
+  StructuredReviewVerdict,
+  classifyTaskComplexity,
+  extractJsonObject,
+  isStringArrayStrict,
+  needsFinalOutputReview,
+  needsUnifiedEditor,
+  normalizeQualityPolicy,
+  parseConsistencyCheck,
+  parseStructuredReviewVerdict,
+} from './quality.js';
 import { ModelRunner } from './runners.js';
 import {
   ConsensusStatus,
@@ -23,6 +36,7 @@ export interface OrchestrateInput {
   config: OrchestratorConfig;
   runner: ModelRunner;
   repeatLimit?: number;
+  quality?: Partial<QualityPolicy>;
 }
 
 interface DecisionCard {
@@ -61,22 +75,6 @@ function providerName(provider: ProviderId): string {
 
 function modelLabel(provider: ProviderId, model: string): string {
   return getModelSpec(model, provider).label;
-}
-
-function extractJsonObject<T>(raw: string): T | null {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  const firstBrace = candidate.indexOf('{');
-  const lastBrace = candidate.lastIndexOf('}');
-  if (firstBrace === -1 || lastBrace <= firstBrace) {
-    return null;
-  }
-  try {
-    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as T;
-  } catch {
-    return null;
-  }
 }
 
 function toStringArray(val: unknown): string[] {
@@ -247,73 +245,13 @@ export function parseCollaborateRound2(raw: string): CollaborateRound2 {
   };
 }
 
-function isStringArrayStrict(val: unknown): val is string[] {
-  return Array.isArray(val) && val.every((item) => typeof item === 'string');
-}
-
 export function parseReviewVerdict(raw: string): ReviewVerdict {
-  const obj = extractJsonObject<Record<string, unknown>>(raw);
-  if (!obj) {
-    return {
-      verdict: 'INVALID',
-      issues: ['Reviewer response missing valid JSON object'],
-      fixes: ['Output strict JSON with "verdict": "PASS" | "REVISE" and "issues": string[]'],
-      finalSummary: undefined,
-    };
-  }
-  const verdictRaw = typeof obj.verdict === 'string' ? obj.verdict.trim().toUpperCase() : '';
-  if (!isStringArrayStrict(obj.issues)) {
-    return {
-      verdict: 'INVALID',
-      issues: ['Reviewer JSON missing required string array field "issues"'],
-      fixes: ['Include "issues": [] (array of strings)'],
-      finalSummary: undefined,
-    };
-  }
-  if (obj.fixes !== undefined && !isStringArrayStrict(obj.fixes)) {
-    return {
-      verdict: 'INVALID',
-      issues: ['Reviewer JSON "fixes" field must be an array of strings'],
-      fixes: ['Return "fixes" as an array of strings'],
-      finalSummary: undefined,
-    };
-  }
-  const issues = obj.issues.map((s) => s.trim()).filter((s) => s.length > 0);
-  const fixes = obj.fixes ? obj.fixes.map((s) => s.trim()).filter((s) => s.length > 0) : [];
-  const finalSummary =
-    typeof obj.finalSummary === 'string' ? obj.finalSummary.trim() : undefined;
-
-  if (verdictRaw === 'PASS') {
-    if (issues.length > 0 || fixes.length > 0) {
-      return {
-        verdict: 'REVISE',
-        issues: issues.length ? issues : fixes,
-        fixes: fixes.length > 0 ? fixes : issues,
-        finalSummary,
-      };
-    }
-    return {
-      verdict: 'PASS',
-      issues: [],
-      fixes,
-      finalSummary,
-    };
-  }
-
-  if (verdictRaw === 'REVISE') {
-    return {
-      verdict: 'REVISE',
-      issues: issues.length > 0 ? issues : ['Reviewer requested revision'],
-      fixes,
-      finalSummary,
-    };
-  }
-
+  const parsed = parseStructuredReviewVerdict(raw, { severityGate: 'strict', factVerification: true });
   return {
-    verdict: 'INVALID',
-    issues: [`Unrecognized reviewer verdict: ${verdictRaw || '(empty)'}`],
-    fixes: fixes.length > 0 ? fixes : ['Return strict JSON with "verdict": "PASS" or "REVISE"'],
-    finalSummary,
+    verdict: parsed.verdict,
+    issues: parsed.issues,
+    fixes: parsed.fixes,
+    finalSummary: parsed.finalSummary,
   };
 }
 
@@ -395,7 +333,18 @@ function splitSubtasks(
 
 export async function runOrchestration(input: OrchestrateInput): Promise<OrchestrationResult> {
   const startedAt = Date.now();
-  const { task, contextBrief, config, runner } = input;
+  const { task, contextBrief, runner } = input;
+  const qualityPolicy = input.quality ? normalizeQualityPolicy(input.quality) : null;
+  let config = input.config;
+  let autoRouteDecision: AutoRouteDecision | undefined;
+  if (qualityPolicy?.autoRoute === 'smart' && config.orchestratorEnabled) {
+    const routed = classifyTaskComplexity(task, contextBrief, config);
+    if (routed.tier === 'simple' || routed.tier === 'moderate') {
+      config = routed.appliedConfig;
+      autoRouteDecision = routed.decision;
+    }
+  }
+
   const stage = (name: string): ModelRunner => ({
     run: (req, cfg, cap) => runner.run({ ...req, stage: name }, cfg, cap),
   });
@@ -404,6 +353,42 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
   const runId = makeRunId();
   const steps: ExecutionStepTrace[] = [];
   const compactTask = buildCompactTaskBlock(task, contextBrief);
+  const runWarnings: string[] = [];
+  const advisorySet = new Set<string>();
+  const qualityStats = {
+    blockers: 0,
+    majors: 0,
+    minors: 0,
+    exaggerationsCaught: 0,
+    consistencyPassed: null as boolean | null,
+    consistencyRepaired: false,
+  };
+  const recordVerdictStats = (v: StructuredReviewVerdict) => {
+    qualityStats.blockers += v.blockers.length;
+    qualityStats.majors += v.majors.length;
+    qualityStats.minors += v.minors.length;
+    qualityStats.exaggerationsCaught += v.unverifiedClaims.length;
+    for (const note of v.advisories) advisorySet.add(note);
+  };
+  const reviewJsonSpec = (issuePlaceholder: string, fixPlaceholder: string) =>
+    qualityPolicy
+      ? `{"verdict":"PASS 或 REVISE","blockers":["阻塞事实/逻辑/遗漏问题（无则[]）"],"majors":["重要可优化项（无则[]）"],"minors":["轻微或风格建议（无则[]）"],"unverifiedClaims":["夸大完成度或未经证实断言（无则[]）"],"issues":["${issuePlaceholder}"],"fixes":["${fixPlaceholder}"],"finalSummary":"审查结论"}`
+      : `{"verdict":"PASS 或 REVISE","issues":["${issuePlaceholder}"],"fixes":["${fixPlaceholder}"],"finalSummary":"审查结论"}`;
+  const parseVerdict = (raw: string): StructuredReviewVerdict => {
+    const parsed = parseStructuredReviewVerdict(raw, {
+      severityGate: qualityPolicy?.severityGate ?? 'strict',
+      factVerification: qualityPolicy?.factVerification ?? true,
+    });
+    if (qualityPolicy) recordVerdictStats(parsed);
+    return parsed;
+  };
+  const withQualityMeta = (res: OrchestrationResult): OrchestrationResult => ({
+    ...res,
+    ...(runWarnings.length ? { warnings: [...(res.warnings ?? []), ...runWarnings] } : {}),
+    ...(advisorySet.size ? { advisories: [...advisorySet] } : {}),
+    ...(autoRouteDecision ? { autoRouteDecision } : {}),
+    ...(qualityPolicy ? { qualityStats } : {}),
+  });
 
   // Branch 1: Normal single-model mode
   if (!config.orchestratorEnabled) {
@@ -429,7 +414,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       summary: res.text.slice(0, 120),
     });
 
-    return {
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology: getTopologyTag(config),
@@ -449,7 +434,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       ],
       steps,
       totalDurationMs: Date.now() - startedAt,
-    };
+    });
   }
 
   // Branch 2: Orchestrator mode
@@ -723,6 +708,255 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     return Promise.all(approvedCards.map((item, idx) => runSplitItem(item, idx)));
   };
 
+  const pickProviderSlot = (provider: ProviderId): SlotConfig => {
+    const dec = config.decisionModels[provider];
+    if (dec.enabled) return dec;
+    const exec = config.executionModels[provider];
+    if (exec.enabled) return exec;
+    return dec;
+  };
+
+  const applyPostExecQuality = async (
+    initialDeliverables: DeliverableItem[],
+    approvedCards: Array<{ sourceTitle: string; card: DecisionCard }>,
+    alreadyReviewed: boolean,
+  ): Promise<{
+    deliverables: DeliverableItem[];
+    approved: boolean | null;
+    factCheckPassed: boolean | null;
+    unifiedEdited: boolean;
+    reviewerComment?: string;
+  }> => {
+    if (!qualityPolicy) {
+      return {
+        deliverables: initialDeliverables,
+        approved: alreadyReviewed ? true : null,
+        factCheckPassed: null,
+        unifiedEdited: false,
+      };
+    }
+
+    let deliverables = initialDeliverables;
+    let approved: boolean | null = alreadyReviewed ? true : null;
+    let factCheckPassed: boolean | null = alreadyReviewed ? true : null;
+    let unifiedEdited = false;
+    let reviewerComment: string | undefined;
+
+    if (!alreadyReviewed && needsFinalOutputReview(config, qualityPolicy)) {
+      const reviewerSlot =
+        config.decisionModels.gpt.enabled
+          ? { provider: 'gpt' as const, slot: config.decisionModels.gpt }
+          : activeDecisions[0] ?? { provider: 'gpt' as const, slot: pickProviderSlot('gpt') };
+      const revLabel = modelLabel(reviewerSlot.provider, reviewerSlot.slot.model);
+      const issueLog: string[] = [];
+      let revApproved = false;
+      const planSummary = approvedCards
+        .map((c) => `${c.sourceTitle}: ${formatPlanText(c.card)}`)
+        .join('\n\n');
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const body = deliverables
+          .map((d) => (deliverables.length > 1 ? `## ${d.title}\n\n${d.content}` : d.content))
+          .join('\n\n---\n\n');
+        const verifyPrompt = `${compactTask}
+
+已批准规划摘要：
+${planSummary.slice(0, 1200)}
+
+以下是执行层交付的成品内容，请进行最终质量与事实核验（第 ${attempt}/2 次）：
+---
+${body}
+---
+严格核查：1）是否完整满足用户需求；2）是否存在事实错误、遗漏细节或执行阶段新引入的漏洞；3）是否存在夸大结果（如将未验证或局部测试写成全面完成）。
+只输出严格 JSON：
+${reviewJsonSpec('阻塞或遗漏问题（PASS且无阻塞项则[]）', '需要修复的要点（PASS时[]）')}`;
+
+        const gateRes = await stage('Verify output').run(
+          {
+            provider: reviewerSlot.provider,
+            model: reviewerSlot.slot.model,
+            effort: reviewerSlot.slot.effort,
+            prompt: verifyPrompt,
+          },
+          readOnlyConfig,
+          ceilingConfig,
+        );
+        const verdict = parseVerdict(gateRes.text);
+        steps.push({
+          stage: 'supervise_gate',
+          provider: reviewerSlot.provider,
+          model: reviewerSlot.slot.model,
+          effort: reviewerSlot.slot.effort,
+          role: '最终成品核验',
+          round: attempt,
+          durationMs: gateRes.durationMs,
+          summary: `${verdict.verdict}: ${verdict.issues.join('；') || '核验通过'}`,
+        });
+
+        if (verdict.verdict === 'PASS') {
+          revApproved = true;
+          reviewerComment = verdict.finalSummary || `${revLabel} 最终成品核验通过`;
+          break;
+        }
+
+        const fixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
+        issueLog.push(`第 ${attempt} 次成品核验 (${verdict.verdict})：${fixes.join('；')}`);
+        reviewerComment = `${verdict.verdict === 'INVALID' ? '成品核验输出无效' : '成品待修正'}：${fixes.join('；')}`;
+
+        if (attempt === 1) {
+          deliverables = await runExecutorStage(approvedCards, {
+            reviewerLabel: revLabel,
+            previousOutput: body,
+            fixes,
+            round: 2,
+          });
+        }
+      }
+
+      approved = revApproved;
+      factCheckPassed = revApproved;
+
+      if (!revApproved) {
+        deliverables = deliverables.map((d) => ({
+          ...d,
+          title: `${d.title}（⚠️ 最终成品核验未通过 · 附问题报告）`,
+          content: `> ⚠️ 最终成品核验未通过（审查者 **${revLabel}**），请勿直接采信未解决项：\n>\n${issueLog.map((i) => `> - ${i}`).join('\n')}\n\n---\n\n${d.content}`,
+        }));
+        return { deliverables, approved: false, factCheckPassed: false, unifiedEdited: false, reviewerComment };
+      }
+    }
+
+    if (needsUnifiedEditor(config, qualityPolicy)) {
+      const editorSlot = pickProviderSlot('gemini');
+      const checkerSlot = pickProviderSlot('gpt');
+      const preEditContent = deliverables
+        .map((d) => (deliverables.length > 1 ? `## ${d.title}\n\n${d.content}` : d.content))
+        .join('\n\n---\n\n');
+
+      let repairNote = '';
+      for (let pass = 1; pass <= (qualityPolicy.factVerification ? 2 : 1); pass++) {
+        const unifyPrompt = `${compactTask}
+
+请作为最终统一编辑，把下方多分支/多阶段结果整合为一篇结构清晰、自然易懂、去重后的单一最终答复：
+- 消除「GPT 分支」「Gemini 分支」等机械拼接标题和重复内容
+- 删除套话、空洞免责声明和过度防御性冗余表述
+- 严格保留所有已核实的数据、事实依据、关键约束与现实风险，绝不夸大完成度或确定性
+${repairNote ? `\n⚠️ 上一版编辑存在事实一致性问题，必须精准修复：\n${repairNote}\n` : ''}
+原始已验证内容：
+---
+${preEditContent}
+---
+请直接输出整合后的最终正本。`;
+
+        const editRes = await stage('Unify output').run(
+          {
+            provider: 'gemini',
+            model: editorSlot.model,
+            effort: editorSlot.effort,
+            prompt: unifyPrompt,
+          },
+          readOnlyConfig,
+          ceilingConfig,
+        );
+        steps.push({
+          stage: 'execution',
+          provider: 'gemini',
+          model: editorSlot.model,
+          effort: editorSlot.effort,
+          role: pass === 1 ? '最终统一编辑' : '事实一致性修复编辑',
+          round: pass,
+          durationMs: editRes.durationMs,
+          summary: editRes.text.slice(0, 120),
+        });
+
+        if (!qualityPolicy.factVerification) {
+          deliverables = [
+            {
+              id: 'unified_final',
+              title: `统一整合交付（${modelLabel('gemini', editorSlot.model)} 编辑）`,
+              providerLabel: 'BiMo Unified',
+              model: editorSlot.model,
+              effort: editorSlot.effort,
+              content: editRes.text,
+            },
+          ];
+          unifiedEdited = true;
+          break;
+        }
+
+        const verifyConsPrompt = `请对照“编辑前已验证正文”与“编辑后整合稿”，严格核查是否存在事实丢失、新增夸大或前后矛盾。
+
+=== 编辑前已验证正文 ===
+${preEditContent}
+
+=== 编辑后整合稿 ===
+${editRes.text}
+
+只输出严格 JSON：
+{"consistent":true,"droppedFacts":["编辑后遗漏的关键事实/数字/风险（无则[]）"],"addedExaggerations":["编辑后新增的夸大或未经证实断言（无则[]）"],"contradictions":["前后矛盾点（无则[]）"],"fixes":["需补回或修正的要点（无则[]）"]}`;
+
+        const consRes = await stage('Verify consistency').run(
+          {
+            provider: 'gpt',
+            model: checkerSlot.model,
+            effort: checkerSlot.effort,
+            prompt: verifyConsPrompt,
+          },
+          readOnlyConfig,
+          ceilingConfig,
+        );
+        const check = parseConsistencyCheck(consRes.text);
+        steps.push({
+          stage: 'supervise_gate',
+          provider: 'gpt',
+          model: checkerSlot.model,
+          effort: checkerSlot.effort,
+          role: '编辑前后事实一致性核查',
+          round: pass,
+          durationMs: consRes.durationMs,
+          summary: check.consistent
+            ? 'consistent=true'
+            : `consistent=false: ${[...check.droppedFacts, ...check.addedExaggerations, ...check.contradictions].join('；')}`,
+        });
+
+        if (check.consistent) {
+          qualityStats.consistencyPassed = true;
+          if (pass === 2) qualityStats.consistencyRepaired = true;
+          factCheckPassed = factCheckPassed === false ? false : true;
+          deliverables = [
+            {
+              id: 'unified_final',
+              title: `统一整合交付（${modelLabel('gemini', editorSlot.model)} 编辑 · ${modelLabel('gpt', checkerSlot.model)} 事实核对）`,
+              providerLabel: 'GPT × Gemini',
+              model: `${editorSlot.model} + ${checkerSlot.model}`,
+              effort: `${editorSlot.effort}/${checkerSlot.effort}`,
+              content: editRes.text,
+            },
+          ];
+          unifiedEdited = true;
+          break;
+        }
+
+        if (pass === 1) {
+          const allNotes = [
+            ...check.droppedFacts.map((s) => `遗漏事实：${s}`),
+            ...check.addedExaggerations.map((s) => `新增夸大：${s}`),
+            ...check.contradictions.map((s) => `矛盾：${s}`),
+            ...check.fixes,
+          ];
+          repairNote = allNotes.map((s) => `- ${s}`).join('\n');
+          qualityStats.exaggerationsCaught += check.addedExaggerations.length;
+        } else {
+          qualityStats.consistencyPassed = false;
+          runWarnings.push('Unified edit failed fact-consistency check; returned verified pre-edit deliverable.');
+          unifiedEdited = false;
+        }
+      }
+    }
+
+    return { deliverables, approved, factCheckPassed, unifiedEdited, reviewerComment };
+  };
+
   // Single decision model enabled
   if (activeDecisions.length === 1) {
     const sole = activeDecisions[0];
@@ -749,7 +983,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         durationMs: res.durationMs,
         summary: res.text.slice(0, 120),
       });
-      return {
+      return withQualityMeta({
         runId,
         timestamp: Date.now(),
         topology,
@@ -769,7 +1003,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         ],
         steps,
         totalDurationMs: Date.now() - startedAt,
-      };
+      });
     }
 
     const planPrompt = `${compactTask}
@@ -799,19 +1033,24 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       summary: card.stance || decRes.text.slice(0, 100),
     });
 
-    const deliverables = await runExecutorStage([{ sourceTitle: soleLabel, card }]);
-    return {
+    const singleExecCards = [{ sourceTitle: soleLabel, card }];
+    const rawDeliverables = await runExecutorStage(singleExecCards);
+    const post = await applyPostExecQuality(rawDeliverables, singleExecCards, false);
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
       orchestratorEnabled: true,
       decisionMode: 'single',
       executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-      approved: null,
-      deliverables,
+      approved: post.approved,
+      factCheckPassed: post.factCheckPassed,
+      unifiedEdited: post.unifiedEdited,
+      ...(post.reviewerComment ? { reviewerComment: post.reviewerComment } : {}),
+      deliverables: post.deliverables,
       steps,
       totalDurationMs: Date.now() - startedAt,
-    };
+    });
   }
 
   // 2 decision models enabled
@@ -1115,7 +1354,7 @@ ${candidatePayload}
 
     if (!consensusApproved) {
       consensusStatus = lastRoundInvalid ? 'INVALID' : 'DISAGREEMENT';
-      return {
+      return withQualityMeta({
         runId,
         timestamp: Date.now(),
         topology,
@@ -1148,60 +1387,66 @@ ${candidatePayload}
         ],
         steps,
         totalDurationMs: Date.now() - startedAt,
-      };
+      });
     }
 
+    const collabSource = [{
+      sourceTitle: `${firstLabel} × ${secondLabel} 共识 (${approvedProposalId})`,
+      card: consensusCard,
+    }];
+
     if (!hasExecutors) {
-      return {
+      const baseItem: DeliverableItem = {
+        id: 'collab_consensus',
+        title: `双模型共识成果（${roundsUsed}/${config.maxRounds} 次审核确认 ${approvedProposalId} · ${firstLabel} × ${secondLabel}）`,
+        providerLabel: `${providerName(first.provider)} × ${providerName(second.provider)}`,
+        model: `${first.slot.model} × ${second.slot.model}`,
+        effort: `${first.slot.effort}/${second.slot.effort}`,
+        content: consensusCard.finalAnswer || formatPlanText(consensusCard),
+      };
+      const post = await applyPostExecQuality([baseItem], collabSource, true);
+      return withQualityMeta({
         runId,
         timestamp: Date.now(),
         topology,
         orchestratorEnabled: true,
         decisionMode: 'collaborate',
         executionStrategy: 'none',
-        approved: true,
+        approved: post.approved ?? true,
+        factCheckPassed: post.factCheckPassed,
+        unifiedEdited: post.unifiedEdited,
         consensusStatus: 'CONSENSUS',
         proposalId: approvedProposalId,
         roundsUsed,
         maxRounds: config.maxRounds,
-        deliverables: [
-          {
-            id: 'collab_consensus',
-            title: `双模型共识成果（${roundsUsed}/${config.maxRounds} 次审核确认 ${approvedProposalId} · ${firstLabel} × ${secondLabel}）`,
-            providerLabel: `${providerName(first.provider)} × ${providerName(second.provider)}`,
-            model: `${first.slot.model} × ${second.slot.model}`,
-            effort: `${first.slot.effort}/${second.slot.effort}`,
-            content: consensusCard.finalAnswer || formatPlanText(consensusCard),
-          },
-        ],
+        deliverables: post.deliverables,
         steps,
         totalDurationMs: Date.now() - startedAt,
-      };
+      });
     }
 
-    const deliverables = await runExecutorStage([
-      {
-        sourceTitle: `${firstLabel} × ${secondLabel} 共识 (${approvedProposalId})`,
-        card: consensusCard,
-      },
-    ]);
+    const rawDeliverables = await runExecutorStage(collabSource);
+    const post = await applyPostExecQuality(rawDeliverables, collabSource, false);
 
-    return {
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
       orchestratorEnabled: true,
       decisionMode: 'collaborate',
       executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-      approved: true,
+      approved: post.approved ?? true,
+      factCheckPassed: post.factCheckPassed,
+      unifiedEdited: post.unifiedEdited,
+      ...(post.reviewerComment ? { reviewerComment: post.reviewerComment } : {}),
       consensusStatus: 'CONSENSUS',
       proposalId: approvedProposalId,
       roundsUsed,
       maxRounds: config.maxRounds,
-      deliverables,
+      deliverables: post.deliverables,
       steps,
       totalDurationMs: Date.now() - startedAt,
-    };
+    });
   }
 
   // Mode C: SUPERVISE (effectiveMaxRounds = 审查者总审核次数预算；开启执行模型时强制最低 2 次以确保 pre-exec 与 post-exec 均不超预算)
@@ -1272,7 +1517,7 @@ ${candidatePayload}
 ${currentDraft}
 ---
 请严格检查事实、逻辑漏洞、边界条件和完整性，只输出 JSON（issues 必须为字符串数组）：
-{"verdict":"PASS 或 REVISE","issues":["发现的问题（若PASS必须为空数组 []）"],"fixes":["需要修改的具体要求（PASS 时必须是空数组）"],"finalSummary":"若PASS可附带一句简短确认或补充"}`;
+${reviewJsonSpec('发现的问题（若PASS必须为空数组 []）', '需要修改的具体要求（PASS 时必须是空数组）')}`;
 
     const auditRes = await stage('Review plan').run(
       {
@@ -1285,7 +1530,7 @@ ${currentDraft}
       ceilingConfig,
     );
     reviewsUsed++;
-    const verdict = parseReviewVerdict(auditRes.text);
+    const verdict = parseVerdict(auditRes.text);
     steps.push({
       stage: 'supervise_gate',
       provider: reviewer.provider,
@@ -1314,7 +1559,27 @@ ${currentDraft}
     const finalContent = approved
       ? currentDraft
       : `> ⚠️ 已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查，审查者 **${reviewerLabel}** 仍未满意，现输出结果并附问题清单：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${currentDraft}`;
-    return {
+    let outDeliverables: DeliverableItem[] = [
+      {
+        id: 'supervise_result',
+        title: approved
+          ? `监督审查通过（${reviewsUsed}/${effectiveMaxRounds} 次 · 审查：${reviewerLabel} ｜ 产出：${workerLabel}）`
+          : `监督未满意（已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查 · 附问题报告）`,
+        providerLabel: `${reviewerLabel} 监督 ${workerLabel}`,
+        model: worker.slot.model,
+        effort: worker.slot.effort,
+        content: finalContent,
+      },
+    ];
+    let factCheckPassed: boolean | null = approved;
+    let unifiedEdited = false;
+    if (approved && worker.provider === 'gpt' && qualityPolicy && needsUnifiedEditor(config, qualityPolicy)) {
+      const post = await applyPostExecQuality(outDeliverables, [{ sourceTitle: workerLabel, card: parseDecisionCard(currentDraft) }], true);
+      outDeliverables = post.deliverables;
+      factCheckPassed = post.factCheckPassed ?? true;
+      unifiedEdited = post.unifiedEdited;
+    }
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
@@ -1322,29 +1587,20 @@ ${currentDraft}
       decisionMode: 'supervise',
       executionStrategy: 'none',
       approved,
+      factCheckPassed,
+      unifiedEdited,
       roundsUsed: reviewsUsed,
       maxRounds: effectiveMaxRounds,
       reviewerComment,
-      deliverables: [
-        {
-          id: 'supervise_result',
-          title: approved
-            ? `监督审查通过（${reviewsUsed}/${effectiveMaxRounds} 次 · 审查：${reviewerLabel} ｜ 产出：${workerLabel}）`
-            : `监督未满意（已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查 · 附问题报告）`,
-          providerLabel: `${reviewerLabel} 监督 ${workerLabel}`,
-          model: worker.slot.model,
-          effort: worker.slot.effort,
-          content: finalContent,
-        },
-      ],
+      deliverables: outDeliverables,
       steps,
       totalDurationMs: Date.now() - startedAt,
-    };
+    });
   }
 
   // Always halt before execution if pre-execution supervision did not strictly PASS
   if (!approved) {
-    return {
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
@@ -1352,6 +1608,7 @@ ${currentDraft}
       decisionMode: 'supervise',
       executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
       approved: false,
+      factCheckPassed: false,
       roundsUsed: reviewsUsed,
       maxRounds: effectiveMaxRounds,
       reviewerComment,
@@ -1367,7 +1624,7 @@ ${currentDraft}
       ],
       steps,
       totalDurationMs: Date.now() - startedAt,
-    };
+    });
   }
 
   // Pre-exec approved! Strictly spend only remaining budget (effectiveMaxRounds - reviewsUsed >= 1)
@@ -1394,7 +1651,7 @@ ${currentDraft}
 ${combinedExecBody}
 ---
 只输出严格 JSON（issues 必须为字符串数组）：
-{"verdict":"PASS 或 REVISE","issues":["遗留问题（若PASS必须为空数组 []）"],"fixes":["修改建议（PASS 时必须是空数组）"],"finalSummary":"审查结论"}`;
+${reviewJsonSpec('遗留问题（若PASS必须为空数组 []）', '修改建议（PASS 时必须是空数组）')}`;
 
     const gateRes = await stage('Verify output').run(
       {
@@ -1407,7 +1664,7 @@ ${combinedExecBody}
       ceilingConfig,
     );
     reviewsUsed++;
-    const gateVerdict = parseReviewVerdict(gateRes.text);
+    const gateVerdict = parseVerdict(gateRes.text);
     steps.push({
       stage: 'supervise_gate',
       provider: reviewer.provider,
@@ -1445,7 +1702,7 @@ ${combinedExecBody}
       title: `${d.title}（⚠️ 已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查仍未满意）`,
       content: `> ⚠️ 审核已停止（${reviewsUsed}/${effectiveMaxRounds} 次），审查者 **${reviewerLabel}** 仍未给出 PASS，现输出结果并附问题报告：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${d.content}`,
     }));
-    return {
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
@@ -1453,13 +1710,14 @@ ${combinedExecBody}
       decisionMode: 'supervise',
       executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
       approved: false,
+      factCheckPassed: false,
       roundsUsed: reviewsUsed,
       maxRounds: effectiveMaxRounds,
       reviewerComment,
       deliverables: flagged,
       steps,
       totalDurationMs: Date.now() - startedAt,
-    };
+    });
   }
 
   const gatedDeliverable: DeliverableItem =
@@ -1477,19 +1735,23 @@ ${combinedExecBody}
           content: combinedExecBody,
         };
 
-  return {
+  const post = await applyPostExecQuality([gatedDeliverable], [{ sourceTitle: workerLabel, card: planCard }], true);
+
+  return withQualityMeta({
     runId,
     timestamp: Date.now(),
     topology,
     orchestratorEnabled: true,
     decisionMode: 'supervise',
     executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-    approved: true,
+    approved: post.approved ?? true,
+    factCheckPassed: post.factCheckPassed ?? true,
+    unifiedEdited: post.unifiedEdited,
     roundsUsed: reviewsUsed,
     maxRounds: effectiveMaxRounds,
     reviewerComment,
-    deliverables: [gatedDeliverable],
+    deliverables: post.deliverables,
     steps,
     totalDurationMs: Date.now() - startedAt,
-  };
+  });
 }

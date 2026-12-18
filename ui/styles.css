@@ -771,3 +771,12 @@ body {
 #run-message:not(:empty) { padding:8px; overflow-wrap:anywhere; }
 #review-area:not(:empty) { background:var(--bg-secondary); border-radius:8px; }
 #review-area pre { font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:240px; overflow:auto; }
+.quality-checks { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:6px; }
+.run-controls label.q-check { display:flex; align-items:center; gap:6px; font-size:11px; cursor:pointer; }
+.run-controls label.q-check input { width:auto; margin:0; }
+.role-details { border:1px solid var(--border-subtle); border-radius:6px; padding:6px 8px; }
+.role-details summary { font-size:11px; color:var(--text-secondary); cursor:pointer; font-weight:550; }
+.role-details[open] { display:grid; gap:6px; }
+#quality-stats { display:grid; gap:6px; border:1px solid var(--border-medium); border-radius:8px; padding:8px 10px; background:var(--bg-secondary); }
+.q-stats-head { display:flex; align-items:center; justify-content:space-between; font-size:11px; }
+.q-stats-grid { display:flex; flex-wrap:wrap; gap:6px 12px; font-size:11px; color:var(--text-secondary); font-variant-numeric:tabular-nums; }

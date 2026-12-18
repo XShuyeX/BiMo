@@ -3259,8 +3259,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path7) {
-      let input = path7;
+    function removeDotSegments(path8) {
+      let input = path8;
       const output = [];
       let nextSlash = -1;
       let len = 0;
@@ -3334,11 +3334,11 @@ var require_utils = __commonJS({
       }
       return output.join("");
     }
-    function removeDotSegmentsRelative(path7) {
-      if (path7 === "" || path7[0] === "/") {
-        return removeDotSegments(path7);
+    function removeDotSegmentsRelative(path8) {
+      if (path8 === "" || path8[0] === "/") {
+        return removeDotSegments(path8);
       }
-      const segments = path7.split("/");
+      const segments = path8.split("/");
       const last = segments.length - 1;
       const output = [];
       let trailingDirectory = false;
@@ -3701,8 +3701,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path7 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path7 && path7 !== "/" ? path7 : void 0;
+        const path8 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path8 && path8 !== "/" ? path8 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -7239,12 +7239,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs6, exportName) {
+    function addFormats(ajv, list, fs7, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs6[f]);
+        ajv.addFormat(f, fs7[f]);
     }
     module2.exports = exports2 = formatsPlugin;
     Object.defineProperty(exports2, "__esModule", { value: true });
@@ -7260,160 +7260,10 @@ __export(server_exports, {
 });
 module.exports = __toCommonJS(server_exports);
 
-// src/preview.ts
+// src/quality.ts
+var import_node_crypto = __toESM(require("node:crypto"), 1);
 var import_node_fs = __toESM(require("node:fs"), 1);
-var import_node_os = __toESM(require("node:os"), 1);
 var import_node_path = __toESM(require("node:path"), 1);
-var import_node_child_process = require("node:child_process");
-var import_node_crypto = require("node:crypto");
-function git(cwd, args, input) {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-  for (const key of Object.keys(env)) {
-    if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR)$/i.test(key))
-      delete env[key];
-  }
-  const result = (0, import_node_child_process.spawnSync)("git", [
-    "-c",
-    "core.hooksPath=NUL",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "protocol.file.allow=always",
-    ...args
-  ], {
-    cwd,
-    windowsHide: true,
-    env,
-    input,
-    timeout: 3e4,
-    maxBuffer: 8 * 1024 * 1024
-  });
-  if (result.error || result.status !== 0)
-    throw new Error("Git preview failed at " + args[0] + ". Check Git, repository state and patch size.");
-  return result.stdout;
-}
-var status = (dir) => git(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-var head = (dir) => git(dir, ["rev-parse", "HEAD"]).toString().trim();
-var diff = (dir, base) => git(dir, [
-  "diff",
-  "--no-ext-diff",
-  "--no-textconv",
-  "--no-color",
-  "--binary",
-  "--full-index",
-  "--no-renames",
-  base,
-  "--"
-]);
-var hash = (bytes) => (0, import_node_crypto.createHash)("sha256").update(bytes).digest("hex");
-var Preview = class {
-  constructor(source) {
-    this.source = source;
-    if (!import_node_path.default.isAbsolute(source) || !import_node_fs.default.statSync(source).isDirectory() || git(source, ["rev-parse", "--show-prefix"]).toString().trim() || status(source).length)
-      throw new Error("Preview needs a clean Git root. Commit or stash local changes first.");
-    this.base = head(source);
-    if (git(source, ["ls-files", "--stage"]).toString().match(/^(120000|160000) /m))
-      throw new Error("Preview does not support symbolic links or submodules.");
-  }
-  base;
-  temp;
-  tree = "";
-  changed = [];
-  originals = /* @__PURE__ */ new Map();
-  patch;
-  applied;
-  allowed = false;
-  checkout() {
-    if (this.temp) return this.temp;
-    this.temp = import_node_fs.default.mkdtempSync(import_node_path.default.join(import_node_os.default.tmpdir(), "bimo-review-"));
-    try {
-      git(this.source, ["checkout-index", "--all", "--prefix=" + this.temp.replace(/\\/g, "/") + "/"]);
-      git(this.temp, ["init", "--quiet"]);
-      const endings = git(this.source, ["config", "--default", "false", "--get", "core.autocrlf"]).toString().trim();
-      git(this.temp, ["config", "core.autocrlf", endings]);
-      git(this.temp, ["add", "-f", "--", "."]);
-      this.tree = git(this.temp, ["write-tree"]).toString().trim();
-      if (this.tree !== git(this.source, ["rev-parse", "HEAD^{tree}"]).toString().trim() || head(this.source) !== this.base)
-        throw new Error("Git snapshot differs from the source tree.");
-      return this.temp;
-    } catch (err) {
-      this.cleanup();
-      throw err;
-    }
-  }
-  capture(allowed) {
-    if (!this.temp) return;
-    try {
-      git(this.temp, ["add", "-A", "--", "."]);
-      const patch = diff(this.temp, this.tree);
-      this.changed = git(this.temp, ["diff", "--name-only", "--no-renames", "-z", this.tree, "--"]).toString().split("\0").filter(Boolean);
-      if (!Buffer.from(patch.toString()).equals(patch)) throw new Error("Preview requires UTF-8 files.");
-      if (patch.length > 512 * 1024 || /^(?:GIT binary patch|(?:new|deleted) file mode (?:120000|160000)|(?:new|old) mode (?:120000|160000))/m.test(patch.toString()))
-        throw new Error("Preview accepts text patches up to 512 KiB without symlinks or submodules.");
-      this.patch = patch;
-      this.allowed = allowed;
-    } finally {
-      this.cleanup();
-    }
-  }
-  cleanup() {
-    if (this.temp) import_node_fs.default.rmSync(this.temp, { recursive: true, force: true, maxRetries: 2 });
-    this.temp = void 0;
-  }
-  view() {
-    if (!this.patch) return;
-    return {
-      base: this.base,
-      diff: this.patch.toString(),
-      digest: hash(this.patch),
-      canApply: this.allowed && !this.applied && !!this.patch.length,
-      canUndo: !!this.applied
-    };
-  }
-  fingerprint() {
-    const state = status(this.source);
-    const h = (0, import_node_crypto.createHash)("sha256").update(state).update(diff(this.source, this.base));
-    for (const file of this.changed) {
-      const bytes = this.read(file);
-      h.update(bytes ? hash(bytes) : "absent");
-    }
-    return h.digest("hex");
-  }
-  read(relative) {
-    const file = import_node_path.default.resolve(this.source, relative);
-    if (!file.startsWith(import_node_path.default.resolve(this.source) + import_node_path.default.sep))
-      throw new Error("Unexpected path in patch.");
-    const st = import_node_fs.default.lstatSync(file, { throwIfNoEntry: false });
-    if (!st) return;
-    if (!st.isFile() || st.size > 16 * 1024 * 1024 || import_node_fs.default.realpathSync(file) !== import_node_path.default.join(import_node_fs.default.realpathSync(this.source), relative))
-      throw new Error("Unsupported file in preview.");
-    return import_node_fs.default.readFileSync(file);
-  }
-  change(action, digest) {
-    const undo = action === "undo";
-    if (!this.allowed || !this.patch?.length || hash(this.patch) !== digest || Boolean(this.applied) !== undo || head(this.source) !== this.base || (undo ? this.fingerprint() !== this.applied : status(this.source).length > 0))
-      throw new Error("Patch or workspace changed. No files modified.");
-    const args = ["apply", "--whitespace=nowarn", ...undo ? ["--reverse"] : []];
-    git(this.source, [...args, "--check", "-"], this.patch);
-    if (!undo) {
-      for (const file of this.changed) {
-        const bytes = this.read(file);
-        if (bytes) this.originals.set(file, bytes);
-      }
-    }
-    git(this.source, [...args, "-"], this.patch);
-    if (undo) {
-      for (const [file, bytes] of this.originals) {
-        const restored = this.read(file);
-        if (restored && !bytes.equals(restored) && bytes.toString().replace(/\r\n/g, "\n") === restored.toString().replace(/\r\n/g, "\n"))
-          import_node_fs.default.writeFileSync(import_node_path.default.join(this.source, file), bytes);
-      }
-      this.originals.clear();
-    }
-    this.applied = undo ? void 0 : this.fingerprint();
-    if (undo) this.allowed = false;
-  }
-};
 
 // src/types.ts
 var MODEL_CATALOG = {
@@ -7849,17 +7699,754 @@ function summarizeConfig(config2, opts) {
   return `[${getTopologyTag(config2)}] Decision: ${decisions.join(" -> ")}${modeDesc}${execDesc} | ${permDesc}`;
 }
 
+// src/quality.ts
+var DEFAULT_GPT_ROLE_PROMPT = "Focus on precision, factual accuracy, logic, edge cases, and concrete dependencies or constraints. Do NOT add boilerplate disclaimers, repetitive hedging, defensive filler unrelated to the user decision, or wordy restatements.";
+var DEFAULT_GEMINI_ROLE_PROMPT = "Focus on clarity, creative problem-solving, and natural concise organization. Do NOT exaggerate completion, certainty, or coverage; explicitly separate verified facts from assumptions or estimates and verify concrete constraints before concluding.";
+var BALANCED_PRESET_RUBRIC = [
+  "Goal: accurate, complete, concise, creative, and easy to follow.",
+  "1. Check factual errors, logic gaps, missing key details, and unverified claims.",
+  "2. Never exaggerate outcomes, treat speculation as fact, present partial checks as full validation, or fabricate completed work.",
+  "3. Verify the user request is completely satisfied.",
+  "4. Respect sound creative or unconventional approaches; do not reject merely for non-standard style.",
+  "5. Include caveats or risks only when realistic and relevant to the user decision.",
+  "6. Cut duplicate explanations, boilerplate disclaimers, overly defensive hedging, and filler summaries.",
+  "7. Answer directly using natural, clear, concise language.",
+  "8. Request rework only for substantive blockers, never wording preferences.",
+  "9. Pass immediately once accurate and complete; never omit essential facts, constraints, or real risks just to be brief."
+].join("\n");
+var DEFAULT_QUALITY_POLICY = {
+  rolePromptsEnabled: true,
+  gptRolePrompt: "",
+  geminiRolePrompt: "",
+  finalOutputReview: true,
+  unifiedEditor: true,
+  factVerification: true,
+  conciseness: "balanced",
+  severityGate: "blockers_only",
+  protectCreativity: true,
+  autoRoute: "off",
+  rubric: ""
+};
+var VALID_CONCISENESS = /* @__PURE__ */ new Set(["concise", "balanced", "detailed"]);
+var VALID_SEVERITY = /* @__PURE__ */ new Set(["blockers_only", "major_and_blockers", "strict"]);
+var VALID_AUTO_ROUTE = /* @__PURE__ */ new Set(["off", "smart"]);
+function normalizeQualityPolicy(raw = {}) {
+  const bool = (v, fallback) => typeof v === "boolean" ? v : fallback;
+  const str = (v, maxLen) => typeof v === "string" ? v.trim().slice(0, maxLen) : "";
+  const conciseness = typeof raw.conciseness === "string" && VALID_CONCISENESS.has(raw.conciseness) ? raw.conciseness : DEFAULT_QUALITY_POLICY.conciseness;
+  const severityGate = typeof raw.severityGate === "string" && VALID_SEVERITY.has(raw.severityGate) ? raw.severityGate : DEFAULT_QUALITY_POLICY.severityGate;
+  const autoRoute = typeof raw.autoRoute === "string" && VALID_AUTO_ROUTE.has(raw.autoRoute) ? raw.autoRoute : DEFAULT_QUALITY_POLICY.autoRoute;
+  return {
+    rolePromptsEnabled: bool(raw.rolePromptsEnabled, DEFAULT_QUALITY_POLICY.rolePromptsEnabled),
+    gptRolePrompt: str(raw.gptRolePrompt, 600),
+    geminiRolePrompt: str(raw.geminiRolePrompt, 600),
+    finalOutputReview: bool(raw.finalOutputReview, DEFAULT_QUALITY_POLICY.finalOutputReview),
+    unifiedEditor: bool(raw.unifiedEditor, DEFAULT_QUALITY_POLICY.unifiedEditor),
+    factVerification: bool(raw.factVerification, DEFAULT_QUALITY_POLICY.factVerification),
+    conciseness,
+    severityGate,
+    protectCreativity: bool(raw.protectCreativity, DEFAULT_QUALITY_POLICY.protectCreativity),
+    autoRoute,
+    rubric: str(raw.rubric, 1200)
+  };
+}
+function needsFinalOutputReview(c, pol) {
+  if (!pol.finalOutputReview || !c.orchestratorEnabled) return false;
+  const d = getActiveDecisionSlots(c).length;
+  const e = getActiveExecutionSlots(c).length;
+  if (e === 0) return false;
+  if (d === 2 && c.decisionMode === "supervise") return false;
+  if (d === 2 && c.decisionMode === "compare") return false;
+  if (e >= 2 && c.executionStrategy === "compare") return false;
+  return d === 2 || d === 1;
+}
+function needsUnifiedEditor(c, pol) {
+  if (!pol.unifiedEditor || !c.orchestratorEnabled) return false;
+  const dSlots = getActiveDecisionSlots(c);
+  const eSlots = getActiveExecutionSlots(c);
+  const d = dSlots.length;
+  const e = eSlots.length;
+  if (d === 2 && c.decisionMode === "compare") return false;
+  if (e >= 2) return c.executionStrategy === "split";
+  const hasGeminiAvail = c.decisionModels.gemini.enabled || c.executionModels.gemini.enabled || dSlots.some((s) => s.provider === "gemini");
+  if (e === 1) return eSlots[0].provider === "gpt" && hasGeminiAvail;
+  if (d === 2 && c.decisionMode === "supervise") return dSlots[1].provider === "gpt";
+  if (d === 2 && c.decisionMode === "collaborate") return true;
+  return false;
+}
+function isStringArrayStrict(val) {
+  return Array.isArray(val) && val.every((item) => typeof item === "string");
+}
+function extractJsonObject(raw) {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidates = [fenced ? fenced[1].trim() : "", trimmed];
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+var CREATOR_STAGE_RE = /^(Direct|Draft|Propose|Synthesize|Execute|Split|Compare output|Unify output)$/i;
+var REVIEW_STAGE_RE = /^(Review|Verify|Review proposal|Review plan|Verify output|Verify consistency)$/i;
+function concisenessInstruction(level) {
+  if (level === "concise") {
+    return "Style & length: Be concise and direct. Lead with the answer, omit filler/boilerplate/repetitive restatements, and keep essential facts and key constraints.";
+  }
+  if (level === "detailed") {
+    return "Style & length: Be thorough where depth adds decision value\u2014explain tradeoffs, dependencies, and edge cases clearly without boilerplate disclaimers.";
+  }
+  return "Style & length: Keep the response balanced, natural, and crisp\u2014direct explanation with essential caveats only, no defensive filler.";
+}
+function buildStageDirectives(provider, stage, pol) {
+  const stageName = stage ?? "Direct";
+  const lines = [];
+  if (pol.rolePromptsEnabled) {
+    const custom2 = provider === "gpt" ? pol.gptRolePrompt : pol.geminiRolePrompt;
+    const roleText = custom2.trim() || (provider === "gpt" ? DEFAULT_GPT_ROLE_PROMPT : DEFAULT_GEMINI_ROLE_PROMPT);
+    lines.push(`Role guidance (${provider === "gpt" ? "GPT" : "Gemini"}): ${roleText}`);
+  }
+  if (CREATOR_STAGE_RE.test(stageName) || !REVIEW_STAGE_RE.test(stageName)) {
+    lines.push(concisenessInstruction(pol.conciseness));
+    if (pol.factVerification) {
+      lines.push(
+        "Evidence discipline: Clearly separate verified facts from estimates or assumptions; never claim partial checks prove full verification."
+      );
+    }
+    if (pol.rubric.trim()) {
+      lines.push(`Quality & acceptance criteria:
+${pol.rubric.trim()}`);
+    }
+  } else {
+    if (pol.protectCreativity) {
+      lines.push(
+        'Creativity protection: Do not reject a sound, novel, or unconventional solution merely because it is non-standard. Place optional/style/conservative suggestions in "minors", not "blockers".'
+      );
+    }
+    if (pol.factVerification) {
+      lines.push(
+        'Fact & exaggeration check: Flag any overstated completion, speculative claim presented as fact, or fabricated verification in "unverifiedClaims".'
+      );
+    }
+    if (pol.rubric.trim()) {
+      lines.push(`Additional review criteria:
+${pol.rubric.trim()}`);
+    }
+  }
+  if (lines.length === 0) return "";
+  lines.push("If the prompt above requires a strict JSON schema, return ONLY valid JSON matching that exact schema.");
+  return `
+
+[BiMo Quality Directives]
+${lines.join("\n")}`;
+}
+function cleanStrings(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((s) => typeof s === "string" ? s.trim() : "").filter((s) => s.length > 0);
+}
+function parseStructuredReviewVerdict(raw, opts = {}) {
+  const severityGate = opts.severityGate ?? "blockers_only";
+  const factVerification = opts.factVerification !== false;
+  const invalid = (msg, fix = "Return strict JSON matching the requested schema") => ({
+    verdict: "INVALID",
+    issues: [msg],
+    fixes: [fix],
+    blockers: [msg],
+    majors: [],
+    minors: [],
+    unverifiedClaims: [],
+    advisories: [],
+    finalSummary: void 0
+  });
+  const obj = extractJsonObject(raw);
+  if (!obj) {
+    return invalid(
+      "Reviewer response missing valid JSON object",
+      'Output strict JSON with "verdict": "PASS" | "REVISE" and "issues": string[]'
+    );
+  }
+  const verdictRaw = typeof obj.verdict === "string" ? obj.verdict.trim().toUpperCase() : "";
+  const hasSeverityFields = obj.blockers !== void 0 || obj.majors !== void 0 || obj.minors !== void 0 || obj.unverifiedClaims !== void 0;
+  if (!hasSeverityFields && !isStringArrayStrict(obj.issues)) {
+    return invalid(
+      'Reviewer JSON missing required string array field "issues"',
+      'Include "issues": [] (array of strings)'
+    );
+  }
+  for (const field of ["issues", "fixes", "blockers", "majors", "minors", "unverifiedClaims"]) {
+    if (obj[field] !== void 0 && !isStringArrayStrict(obj[field])) {
+      return invalid(`Reviewer JSON "${field}" field must be an array of strings`, `Return "${field}" as string[]`);
+    }
+  }
+  const finalSummary = typeof obj.finalSummary === "string" ? obj.finalSummary.trim() : void 0;
+  const legacyIssues = cleanStrings(obj.issues);
+  const fixes = cleanStrings(obj.fixes);
+  if (verdictRaw !== "PASS" && verdictRaw !== "REVISE") {
+    return {
+      ...invalid(`Unrecognized reviewer verdict: ${verdictRaw || "(empty)"}`),
+      fixes: fixes.length > 0 ? fixes : ['Return strict JSON with "verdict": "PASS" or "REVISE"'],
+      finalSummary
+    };
+  }
+  if (!hasSeverityFields) {
+    if (verdictRaw === "PASS") {
+      if (legacyIssues.length > 0 || fixes.length > 0) {
+        const merged = legacyIssues.length > 0 ? legacyIssues : fixes;
+        return {
+          verdict: "REVISE",
+          issues: merged,
+          fixes: fixes.length > 0 ? fixes : merged,
+          blockers: merged,
+          majors: [],
+          minors: [],
+          unverifiedClaims: [],
+          advisories: [],
+          finalSummary
+        };
+      }
+      return {
+        verdict: "PASS",
+        issues: [],
+        fixes: [],
+        blockers: [],
+        majors: [],
+        minors: [],
+        unverifiedClaims: [],
+        advisories: [],
+        finalSummary
+      };
+    }
+    const revIssues = legacyIssues.length > 0 ? legacyIssues : ["Reviewer requested revision"];
+    return {
+      verdict: "REVISE",
+      issues: revIssues,
+      fixes,
+      blockers: revIssues,
+      majors: [],
+      minors: [],
+      unverifiedClaims: [],
+      advisories: [],
+      finalSummary
+    };
+  }
+  const blockers = cleanStrings(obj.blockers);
+  const majors = cleanStrings(obj.majors);
+  const minors = cleanStrings(obj.minors);
+  const unverifiedClaims = cleanStrings(obj.unverifiedClaims);
+  const effectiveUnverified = factVerification ? unverifiedClaims : [];
+  let blocking = [];
+  let advisories = [];
+  if (severityGate === "strict") {
+    blocking = Array.from(/* @__PURE__ */ new Set([...blockers, ...majors, ...minors, ...effectiveUnverified, ...legacyIssues]));
+    advisories = [];
+  } else if (severityGate === "major_and_blockers") {
+    blocking = Array.from(/* @__PURE__ */ new Set([...blockers, ...majors, ...effectiveUnverified]));
+    advisories = minors;
+  } else {
+    blocking = Array.from(/* @__PURE__ */ new Set([...blockers, ...effectiveUnverified]));
+    advisories = Array.from(/* @__PURE__ */ new Set([...majors, ...minors]));
+  }
+  if (verdictRaw === "PASS") {
+    if (blocking.length > 0 || severityGate === "strict" && fixes.length > 0) {
+      const merged = blocking.length > 0 ? blocking : fixes;
+      return {
+        verdict: "REVISE",
+        issues: merged,
+        fixes: fixes.length > 0 ? fixes : merged,
+        blockers,
+        majors,
+        minors,
+        unverifiedClaims,
+        advisories,
+        finalSummary
+      };
+    }
+    return {
+      verdict: "PASS",
+      issues: [],
+      fixes: [],
+      blockers,
+      majors,
+      minors,
+      unverifiedClaims,
+      advisories: Array.from(/* @__PURE__ */ new Set([...advisories, ...advisories.length === 0 ? legacyIssues : []])),
+      finalSummary
+    };
+  }
+  if (blocking.length === 0 && severityGate !== "strict") {
+    const promotedAdvisories = Array.from(/* @__PURE__ */ new Set([...advisories, ...legacyIssues]));
+    if (promotedAdvisories.length > 0) {
+      return {
+        verdict: "PASS",
+        issues: [],
+        fixes: [],
+        blockers,
+        majors,
+        minors,
+        unverifiedClaims,
+        advisories: promotedAdvisories,
+        finalSummary,
+        promotedFromMinorOnly: true
+      };
+    }
+  }
+  const finalBlocking = blocking.length > 0 ? blocking : legacyIssues.length > 0 ? legacyIssues : ["Reviewer requested revision"];
+  return {
+    verdict: "REVISE",
+    issues: finalBlocking,
+    fixes: fixes.length > 0 ? fixes : finalBlocking,
+    blockers,
+    majors,
+    minors,
+    unverifiedClaims,
+    advisories,
+    finalSummary
+  };
+}
+function parseConsistencyCheck(raw) {
+  const invalid = (reason) => ({
+    valid: false,
+    consistent: false,
+    droppedFacts: [],
+    addedExaggerations: [],
+    contradictions: [reason],
+    fixes: ["Preserve every verified fact, constraint, and caveat verbatim without exaggerating."]
+  });
+  const obj = extractJsonObject(raw);
+  if (!obj || typeof obj.consistent !== "boolean") {
+    return invalid('Consistency check JSON missing boolean "consistent"');
+  }
+  for (const field of ["droppedFacts", "addedExaggerations", "contradictions", "fixes"]) {
+    if (obj[field] !== void 0 && !isStringArrayStrict(obj[field])) {
+      return invalid(`Consistency check "${field}" must be string[]`);
+    }
+  }
+  const droppedFacts = cleanStrings(obj.droppedFacts);
+  const addedExaggerations = cleanStrings(obj.addedExaggerations);
+  const contradictions = cleanStrings(obj.contradictions);
+  const fixes = cleanStrings(obj.fixes);
+  const anyFailure = droppedFacts.length > 0 || addedExaggerations.length > 0 || contradictions.length > 0;
+  return {
+    valid: true,
+    consistent: obj.consistent && !anyFailure,
+    droppedFacts,
+    addedExaggerations,
+    contradictions,
+    fixes
+  };
+}
+var COMPLEX_INTENT_RE = /(对比|比较|审查|评审|架构|重构|设计方案|安全|漏洞|代码实现|排错|compare|review|audit|architect|refactor|security|trade-?off|step-by-step|debug|implement)/i;
+function estimateBaseCalls(c) {
+  const d = getActiveDecisionSlots(c).length;
+  const e = getActiveExecutionSlots(c).length;
+  if (!c.orchestratorEnabled) return 1;
+  if (d === 1) return 1 + e;
+  if (c.decisionMode === "compare") return 2 + 2 * e;
+  if (c.decisionMode === "collaborate") return 2 + 3 * c.maxRounds + e;
+  return 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
+}
+function classifyTaskComplexity(task, contextBrief, config2) {
+  const trimmed = task.trim();
+  const baseCalls = estimateBaseCalls(config2);
+  if (!config2.orchestratorEnabled) {
+    return {
+      tier: "complex",
+      appliedConfig: config2,
+      decision: {
+        tier: "complex",
+        appliedMode: getTopologyTag(config2),
+        reason: "Already in Normal single-model mode.",
+        savedCalls: 0
+      }
+    };
+  }
+  if (isWritablePermission(config2.permissions) || COMPLEX_INTENT_RE.test(trimmed) || trimmed.includes("```") || trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0).length >= 3) {
+    return {
+      tier: "complex",
+      appliedConfig: config2,
+      decision: {
+        tier: "complex",
+        appliedMode: getTopologyTag(config2),
+        reason: isWritablePermission(config2.permissions) ? "Writable workspace permissions require full configured checks." : "Task involves analysis, architecture, comparison, review, or multi-part detail.",
+        savedCalls: 0
+      }
+    };
+  }
+  if (trimmed.length <= 140 && !contextBrief?.trim() && !trimmed.includes("\n")) {
+    const useGemini = config2.decisionModels.gemini.enabled || config2.normal.provider === "gemini";
+    const simpleModel = useGemini ? config2.decisionModels.gemini.model : config2.normal.model;
+    const simpleEffort = useGemini ? config2.decisionModels.gemini.effort : config2.normal.effort;
+    const appliedConfig = normalizeConfig({
+      ...config2,
+      orchestratorEnabled: false,
+      normal: {
+        provider: useGemini ? "gemini" : config2.normal.provider,
+        model: simpleModel,
+        effort: simpleEffort
+      }
+    });
+    return {
+      tier: "simple",
+      appliedConfig,
+      decision: {
+        tier: "simple",
+        appliedMode: `Direct (${simpleModel})`,
+        reason: "Short read-only Q&A routed directly to 1 model call.",
+        savedCalls: Math.max(0, baseCalls - 1)
+      }
+    };
+  }
+  if (trimmed.length <= 600 && config2.maxRounds > 2) {
+    const appliedConfig = normalizeConfig({ ...config2, maxRounds: 2 });
+    const modCalls = estimateBaseCalls(appliedConfig);
+    return {
+      tier: "moderate",
+      appliedConfig,
+      decision: {
+        tier: "moderate",
+        appliedMode: `${getTopologyTag(appliedConfig)} (<=2r)`,
+        reason: "Moderate task capped at 2 review rounds while preserving dual-model checks.",
+        savedCalls: Math.max(0, baseCalls - modCalls)
+      }
+    };
+  }
+  return {
+    tier: "complex",
+    appliedConfig: config2,
+    decision: {
+      tier: "complex",
+      appliedMode: getTopologyTag(config2),
+      reason: "Using full configured orchestration.",
+      savedCalls: 0
+    }
+  };
+}
+var EMPTY_METRICS = () => ({
+  runs: 0,
+  firstPassApprovals: 0,
+  reworkCount: 0,
+  blockerCount: 0,
+  majorCount: 0,
+  minorCount: 0,
+  exaggerationsCaught: 0,
+  consistencyChecks: 0,
+  consistencyPasses: 0,
+  consistencyRepairs: 0,
+  consistencyFallbacks: 0,
+  autoRouteSimpleRuns: 0,
+  autoRouteSavedCalls: 0,
+  providerCalls: { gpt: 0, gemini: 0 },
+  providerDurationMs: { gpt: 0, gemini: 0 },
+  modeRuns: {}
+});
+var QualityMetricsStore = class {
+  file;
+  constructor(dataDir, scopeHash) {
+    const safeHash = /^[a-f0-9]{12}$/i.test(scopeHash) ? scopeHash : import_node_crypto.default.createHash("sha256").update(scopeHash).digest("hex").slice(0, 12);
+    this.file = import_node_path.default.join(dataDir, `quality-metrics-${safeHash}.json`);
+  }
+  load() {
+    try {
+      if (!import_node_fs.default.existsSync(this.file)) return EMPTY_METRICS();
+      const raw = JSON.parse(import_node_fs.default.readFileSync(this.file, "utf8"));
+      const empty = EMPTY_METRICS();
+      const num = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+      const modes = {};
+      if (raw.modeRuns && typeof raw.modeRuns === "object" && !Array.isArray(raw.modeRuns)) {
+        for (const [k, v] of Object.entries(raw.modeRuns)) {
+          if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+            modes[String(k).slice(0, 32)] = Math.floor(v);
+          }
+        }
+      }
+      return {
+        runs: num(raw.runs),
+        firstPassApprovals: num(raw.firstPassApprovals),
+        reworkCount: num(raw.reworkCount),
+        blockerCount: num(raw.blockerCount),
+        majorCount: num(raw.majorCount),
+        minorCount: num(raw.minorCount),
+        exaggerationsCaught: num(raw.exaggerationsCaught),
+        consistencyChecks: num(raw.consistencyChecks),
+        consistencyPasses: num(raw.consistencyPasses),
+        consistencyRepairs: num(raw.consistencyRepairs),
+        consistencyFallbacks: num(raw.consistencyFallbacks),
+        autoRouteSimpleRuns: num(raw.autoRouteSimpleRuns),
+        autoRouteSavedCalls: num(raw.autoRouteSavedCalls),
+        providerCalls: {
+          gpt: num(raw.providerCalls?.gpt),
+          gemini: num(raw.providerCalls?.gemini)
+        },
+        providerDurationMs: {
+          gpt: num(raw.providerDurationMs?.gpt),
+          gemini: num(raw.providerDurationMs?.gemini)
+        },
+        modeRuns: modes
+      };
+    } catch {
+      return EMPTY_METRICS();
+    }
+  }
+  save(data) {
+    import_node_fs.default.mkdirSync(import_node_path.default.dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.${process.pid}.${Date.now()}.tmp`;
+    import_node_fs.default.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 384, encoding: "utf8" });
+    import_node_fs.default.renameSync(tmp, this.file);
+  }
+  recordRun(result, events) {
+    const data = this.load();
+    data.runs += 1;
+    const modeKey = String(result.decisionMode || "unknown");
+    data.modeRuns[modeKey] = (data.modeRuns[modeKey] ?? 0) + 1;
+    if (result.approved === true && (result.roundsUsed ?? 1) <= 1) {
+      data.firstPassApprovals += 1;
+    }
+    if ((result.roundsUsed ?? 0) > 1) {
+      data.reworkCount += 1;
+    }
+    if (result.qualityStats) {
+      data.blockerCount += result.qualityStats.blockers;
+      data.majorCount += result.qualityStats.majors;
+      data.minorCount += result.qualityStats.minors;
+      data.exaggerationsCaught += result.qualityStats.exaggerationsCaught;
+      if (result.qualityStats.consistencyPassed !== null) {
+        data.consistencyChecks += 1;
+        if (result.qualityStats.consistencyPassed) data.consistencyPasses += 1;
+        else data.consistencyFallbacks += 1;
+      }
+      if (result.qualityStats.consistencyRepaired) {
+        data.consistencyRepairs += 1;
+      }
+    }
+    if (result.autoRouteDecision) {
+      if (result.autoRouteDecision.tier === "simple") data.autoRouteSimpleRuns += 1;
+      data.autoRouteSavedCalls += result.autoRouteDecision.savedCalls;
+    }
+    for (const ev of events) {
+      if (ev.provider === "gpt" || ev.provider === "gemini") {
+        data.providerCalls[ev.provider] += 1;
+        data.providerDurationMs[ev.provider] += Math.max(0, Math.floor(ev.elapsed ?? 0));
+      }
+    }
+    try {
+      this.save(data);
+    } catch {
+    }
+    return data;
+  }
+  reset() {
+    const empty = EMPTY_METRICS();
+    try {
+      if (import_node_fs.default.existsSync(this.file)) import_node_fs.default.unlinkSync(this.file);
+    } catch {
+    }
+    return empty;
+  }
+  summarize() {
+    const d = this.load();
+    const firstPassRate = d.runs > 0 ? Math.round(d.firstPassApprovals / d.runs * 100) : null;
+    const avgMs = {
+      gpt: d.providerCalls.gpt > 0 ? Math.round(d.providerDurationMs.gpt / d.providerCalls.gpt) : null,
+      gemini: d.providerCalls.gemini > 0 ? Math.round(d.providerDurationMs.gemini / d.providerCalls.gemini) : null
+    };
+    let recommendation = "Run tasks to collect workspace quality signals.";
+    if (d.runs >= 3) {
+      if (d.exaggerationsCaught > 0) {
+        recommendation = `Caught ${d.exaggerationsCaught} unverified/exaggerated claim(s); keep Fact verification enabled.`;
+      } else if (d.reworkCount > d.firstPassApprovals && d.minorCount > d.blockerCount) {
+        recommendation = "High rework driven by minor notes; keep Review gate on Blockers only.";
+      } else if (d.autoRouteSavedCalls > 0) {
+        recommendation = `Auto-route saved ${d.autoRouteSavedCalls} call(s) on simpler prompts.`;
+      } else {
+        recommendation = "Balanced complementarity active; review metrics stay healthy.";
+      }
+    }
+    return {
+      ...d,
+      firstPassRate,
+      avgMs,
+      recommendation
+    };
+  }
+};
+
+// src/preview.ts
+var import_node_fs2 = __toESM(require("node:fs"), 1);
+var import_node_os = __toESM(require("node:os"), 1);
+var import_node_path2 = __toESM(require("node:path"), 1);
+var import_node_child_process = require("node:child_process");
+var import_node_crypto2 = require("node:crypto");
+function git(cwd, args, input) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR)$/i.test(key))
+      delete env[key];
+  }
+  const result = (0, import_node_child_process.spawnSync)("git", [
+    "-c",
+    "core.hooksPath=NUL",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "protocol.file.allow=always",
+    ...args
+  ], {
+    cwd,
+    windowsHide: true,
+    env,
+    input,
+    timeout: 3e4,
+    maxBuffer: 8 * 1024 * 1024
+  });
+  if (result.error || result.status !== 0)
+    throw new Error("Git preview failed at " + args[0] + ". Check Git, repository state and patch size.");
+  return result.stdout;
+}
+var status = (dir) => git(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+var head = (dir) => git(dir, ["rev-parse", "HEAD"]).toString().trim();
+var diff = (dir, base) => git(dir, [
+  "diff",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--binary",
+  "--full-index",
+  "--no-renames",
+  base,
+  "--"
+]);
+var hash = (bytes) => (0, import_node_crypto2.createHash)("sha256").update(bytes).digest("hex");
+var Preview = class {
+  constructor(source) {
+    this.source = source;
+    if (!import_node_path2.default.isAbsolute(source) || !import_node_fs2.default.statSync(source).isDirectory() || git(source, ["rev-parse", "--show-prefix"]).toString().trim() || status(source).length)
+      throw new Error("Preview needs a clean Git root. Commit or stash local changes first.");
+    this.base = head(source);
+    if (git(source, ["ls-files", "--stage"]).toString().match(/^(120000|160000) /m))
+      throw new Error("Preview does not support symbolic links or submodules.");
+  }
+  base;
+  temp;
+  tree = "";
+  changed = [];
+  originals = /* @__PURE__ */ new Map();
+  patch;
+  applied;
+  allowed = false;
+  checkout() {
+    if (this.temp) return this.temp;
+    this.temp = import_node_fs2.default.mkdtempSync(import_node_path2.default.join(import_node_os.default.tmpdir(), "bimo-review-"));
+    try {
+      git(this.source, ["checkout-index", "--all", "--prefix=" + this.temp.replace(/\\/g, "/") + "/"]);
+      git(this.temp, ["init", "--quiet"]);
+      const endings = git(this.source, ["config", "--default", "false", "--get", "core.autocrlf"]).toString().trim();
+      git(this.temp, ["config", "core.autocrlf", endings]);
+      git(this.temp, ["add", "-f", "--", "."]);
+      this.tree = git(this.temp, ["write-tree"]).toString().trim();
+      if (this.tree !== git(this.source, ["rev-parse", "HEAD^{tree}"]).toString().trim() || head(this.source) !== this.base)
+        throw new Error("Git snapshot differs from the source tree.");
+      return this.temp;
+    } catch (err) {
+      this.cleanup();
+      throw err;
+    }
+  }
+  capture(allowed) {
+    if (!this.temp) return;
+    try {
+      git(this.temp, ["add", "-A", "--", "."]);
+      const patch = diff(this.temp, this.tree);
+      this.changed = git(this.temp, ["diff", "--name-only", "--no-renames", "-z", this.tree, "--"]).toString().split("\0").filter(Boolean);
+      if (!Buffer.from(patch.toString()).equals(patch)) throw new Error("Preview requires UTF-8 files.");
+      if (patch.length > 512 * 1024 || /^(?:GIT binary patch|(?:new|deleted) file mode (?:120000|160000)|(?:new|old) mode (?:120000|160000))/m.test(patch.toString()))
+        throw new Error("Preview accepts text patches up to 512 KiB without symlinks or submodules.");
+      this.patch = patch;
+      this.allowed = allowed;
+    } finally {
+      this.cleanup();
+    }
+  }
+  cleanup() {
+    if (this.temp) import_node_fs2.default.rmSync(this.temp, { recursive: true, force: true, maxRetries: 2 });
+    this.temp = void 0;
+  }
+  view() {
+    if (!this.patch) return;
+    return {
+      base: this.base,
+      diff: this.patch.toString(),
+      digest: hash(this.patch),
+      canApply: this.allowed && !this.applied && !!this.patch.length,
+      canUndo: !!this.applied
+    };
+  }
+  fingerprint() {
+    const state = status(this.source);
+    const h = (0, import_node_crypto2.createHash)("sha256").update(state).update(diff(this.source, this.base));
+    for (const file of this.changed) {
+      const bytes = this.read(file);
+      h.update(bytes ? hash(bytes) : "absent");
+    }
+    return h.digest("hex");
+  }
+  read(relative) {
+    const file = import_node_path2.default.resolve(this.source, relative);
+    if (!file.startsWith(import_node_path2.default.resolve(this.source) + import_node_path2.default.sep))
+      throw new Error("Unexpected path in patch.");
+    const st = import_node_fs2.default.lstatSync(file, { throwIfNoEntry: false });
+    if (!st) return;
+    if (!st.isFile() || st.size > 16 * 1024 * 1024 || import_node_fs2.default.realpathSync(file) !== import_node_path2.default.join(import_node_fs2.default.realpathSync(this.source), relative))
+      throw new Error("Unsupported file in preview.");
+    return import_node_fs2.default.readFileSync(file);
+  }
+  change(action, digest) {
+    const undo = action === "undo";
+    if (!this.allowed || !this.patch?.length || hash(this.patch) !== digest || Boolean(this.applied) !== undo || head(this.source) !== this.base || (undo ? this.fingerprint() !== this.applied : status(this.source).length > 0))
+      throw new Error("Patch or workspace changed. No files modified.");
+    const args = ["apply", "--whitespace=nowarn", ...undo ? ["--reverse"] : []];
+    git(this.source, [...args, "--check", "-"], this.patch);
+    if (!undo) {
+      for (const file of this.changed) {
+        const bytes = this.read(file);
+        if (bytes) this.originals.set(file, bytes);
+      }
+    }
+    git(this.source, [...args, "-"], this.patch);
+    if (undo) {
+      for (const [file, bytes] of this.originals) {
+        const restored = this.read(file);
+        if (restored && !bytes.equals(restored) && bytes.toString().replace(/\r\n/g, "\n") === restored.toString().replace(/\r\n/g, "\n"))
+          import_node_fs2.default.writeFileSync(import_node_path2.default.join(this.source, file), bytes);
+      }
+      this.originals.clear();
+    }
+    this.applied = undo ? void 0 : this.fingerprint();
+    if (undo) this.allowed = false;
+  }
+};
+
 // src/controls.ts
-var import_node_crypto3 = require("node:crypto");
+var import_node_crypto4 = require("node:crypto");
 
 // src/privacy.ts
 var import_node_child_process2 = require("node:child_process");
-var import_node_path2 = __toESM(require("node:path"), 1);
+var import_node_path3 = __toESM(require("node:path"), 1);
 var prefix = "BIMO-DPAPI-1:";
 var DPAPI_TIMEOUT_MS = 3e4;
 function crypt(operation, data) {
   if (process.platform !== "win32") throw new Error("History encryption requires Windows.");
-  const ps = import_node_path2.default.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const ps = import_node_path3.default.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = [
     "$ErrorActionPreference='Stop'",
     "Add-Type -AssemblyName System.Security",
@@ -7888,36 +8475,36 @@ function unseal(text) {
 }
 
 // src/config-store.ts
-var import_node_crypto2 = __toESM(require("node:crypto"), 1);
-var import_node_fs2 = __toESM(require("node:fs"), 1);
+var import_node_crypto3 = __toESM(require("node:crypto"), 1);
+var import_node_fs3 = __toESM(require("node:fs"), 1);
 var import_node_os2 = __toESM(require("node:os"), 1);
-var import_node_path3 = __toESM(require("node:path"), 1);
+var import_node_path4 = __toESM(require("node:path"), 1);
 var MAX_HISTORY_RECORDS = 50;
 function resolveDataDir(cliArg) {
   if (cliArg && cliArg.trim().length > 0) {
-    return import_node_path3.default.resolve(cliArg.trim());
+    return import_node_path4.default.resolve(cliArg.trim());
   }
   const envDir = process.env.BIMO_DATA_DIR || process.env.DUAL_ORCHESTRATOR_DATA_DIR;
   if (envDir && envDir.trim().length > 0) {
-    return import_node_path3.default.resolve(envDir.trim());
+    return import_node_path4.default.resolve(envDir.trim());
   }
-  return import_node_path3.default.join(import_node_os2.default.homedir(), ".bimo");
+  return import_node_path4.default.join(import_node_os2.default.homedir(), ".bimo");
 }
 async function withFileLock(file, fn) {
-  import_node_fs2.default.mkdirSync(import_node_path3.default.dirname(file), { recursive: true });
+  import_node_fs3.default.mkdirSync(import_node_path4.default.dirname(file), { recursive: true });
   const staleMs = 2 * DPAPI_TIMEOUT_MS + 3e4;
   const deadline = Date.now() + staleMs + 5e3;
-  const owner = process.pid + ":" + import_node_crypto2.default.randomUUID();
+  const owner = process.pid + ":" + import_node_crypto3.default.randomUUID();
   for (let delay = 10; ; delay = Math.min(250, delay * 2)) {
     try {
-      import_node_fs2.default.writeFileSync(file, owner, { flag: "wx", mode: 384 });
+      import_node_fs3.default.writeFileSync(file, owner, { flag: "wx", mode: 384 });
       break;
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
       if (Date.now() >= deadline) throw new Error("History is busy. Try again later.");
       try {
-        const prev = import_node_fs2.default.readFileSync(file, "utf8");
-        if (Date.now() - import_node_fs2.default.statSync(file).mtimeMs > staleMs) {
+        const prev = import_node_fs3.default.readFileSync(file, "utf8");
+        if (Date.now() - import_node_fs3.default.statSync(file).mtimeMs > staleMs) {
           const pid = Number(prev.split(":")[0]);
           let alive = Number.isSafeInteger(pid) && pid > 0;
           if (alive) {
@@ -7927,7 +8514,7 @@ async function withFileLock(file, fn) {
               alive = e.code !== "ESRCH";
             }
           }
-          if (!alive && import_node_fs2.default.readFileSync(file, "utf8") === prev) import_node_fs2.default.unlinkSync(file);
+          if (!alive && import_node_fs3.default.readFileSync(file, "utf8") === prev) import_node_fs3.default.unlinkSync(file);
         }
       } catch {
       }
@@ -7938,7 +8525,7 @@ async function withFileLock(file, fn) {
     return fn();
   } finally {
     try {
-      if (import_node_fs2.default.readFileSync(file, "utf8") === owner) import_node_fs2.default.unlinkSync(file);
+      if (import_node_fs3.default.readFileSync(file, "utf8") === owner) import_node_fs3.default.unlinkSync(file);
     } catch {
       console.error("[bimo] Could not release history lock.");
     }
@@ -7965,16 +8552,16 @@ function checkedConfig(value) {
   return config2;
 }
 function atomicWriteJson(filePath, payload) {
-  const dir = import_node_path3.default.dirname(filePath);
-  import_node_fs2.default.mkdirSync(dir, { recursive: true });
+  const dir = import_node_path4.default.dirname(filePath);
+  import_node_fs3.default.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  import_node_fs2.default.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
-  import_node_fs2.default.renameSync(tmpPath, filePath);
+  import_node_fs3.default.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+  import_node_fs3.default.renameSync(tmpPath, filePath);
 }
 function resolveWorkspaceHash(workingDir) {
-  const base = workingDir && workingDir.trim().length > 0 ? import_node_path3.default.resolve(workingDir.trim()) : process.cwd();
+  const base = workingDir && workingDir.trim().length > 0 ? import_node_path4.default.resolve(workingDir.trim()) : process.cwd();
   const normalized = process.platform === "win32" ? base.toLowerCase() : base;
-  return import_node_crypto2.default.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+  return import_node_crypto3.default.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
 }
 var ConfigStore = class {
   dataDir;
@@ -7984,29 +8571,29 @@ var ConfigStore = class {
   legacyHistoryPath;
   constructor(dataDir) {
     this.dataDir = resolveDataDir(dataDir);
-    this.configPath = import_node_path3.default.join(this.dataDir, "config.json");
-    this.quotaCachePath = import_node_path3.default.join(this.dataDir, "quota-cache.json");
+    this.configPath = import_node_path4.default.join(this.dataDir, "config.json");
+    this.quotaCachePath = import_node_path4.default.join(this.dataDir, "quota-cache.json");
     this.historyPath = this.getHistoryPath();
-    this.legacyHistoryPath = import_node_path3.default.join(this.dataDir, "history.jsonl");
+    this.legacyHistoryPath = import_node_path4.default.join(this.dataDir, "history.jsonl");
   }
   getHistoryPath(workingDir) {
-    return import_node_path3.default.join(this.dataDir, `history-${resolveWorkspaceHash(workingDir)}.jsonl`);
+    return import_node_path4.default.join(this.dataDir, `history-${resolveWorkspaceHash(workingDir)}.jsonl`);
   }
   ensureDir() {
-    import_node_fs2.default.mkdirSync(this.dataDir, { recursive: true });
+    import_node_fs3.default.mkdirSync(this.dataDir, { recursive: true });
   }
   loadConfig() {
     try {
-      if (!import_node_fs2.default.existsSync(this.configPath)) {
-        const legacyPath = import_node_path3.default.join(import_node_os2.default.homedir(), ".dual-orchestrator", "config.json");
-        if (this.dataDir === import_node_path3.default.join(import_node_os2.default.homedir(), ".bimo") && import_node_fs2.default.existsSync(legacyPath)) {
-          return this.saveConfig(checkedConfig(JSON.parse(import_node_fs2.default.readFileSync(legacyPath, "utf8"))));
+      if (!import_node_fs3.default.existsSync(this.configPath)) {
+        const legacyPath = import_node_path4.default.join(import_node_os2.default.homedir(), ".dual-orchestrator", "config.json");
+        if (this.dataDir === import_node_path4.default.join(import_node_os2.default.homedir(), ".bimo") && import_node_fs3.default.existsSync(legacyPath)) {
+          return this.saveConfig(checkedConfig(JSON.parse(import_node_fs3.default.readFileSync(legacyPath, "utf8"))));
         }
         const normalized = normalizeConfig(DEFAULT_CONFIG);
         this.saveConfig(normalized);
         return normalized;
       }
-      const raw = import_node_fs2.default.readFileSync(this.configPath, "utf8");
+      const raw = import_node_fs3.default.readFileSync(this.configPath, "utf8");
       return checkedConfig(JSON.parse(raw));
     } catch (err) {
       console.error("[bimo] Invalid configuration. Routing disabled.");
@@ -8017,12 +8604,12 @@ var ConfigStore = class {
     if (!input || typeof input !== "object" || Array.isArray(input) || !Object.keys(input).length)
       throw new Error("Missing configuration.");
     const normalized = checkedConfig(Object.hasOwn(input, "active") ? input : { ...this.loadConfig(), ...input });
-    if (import_node_fs2.default.existsSync(this.configPath)) {
-      const raw = import_node_fs2.default.readFileSync(this.configPath, "utf8");
+    if (import_node_fs3.default.existsSync(this.configPath)) {
+      const raw = import_node_fs3.default.readFileSync(this.configPath, "utf8");
       try {
         checkedConfig(JSON.parse(raw));
       } catch {
-        import_node_fs2.default.writeFileSync(this.configPath + ".invalid-" + import_node_crypto2.default.randomUUID(), raw, { flag: "wx", mode: 384 });
+        import_node_fs3.default.writeFileSync(this.configPath + ".invalid-" + import_node_crypto3.default.randomUUID(), raw, { flag: "wx", mode: 384 });
       }
     }
     atomicWriteJson(this.configPath, normalized);
@@ -8030,10 +8617,10 @@ var ConfigStore = class {
   }
   loadQuotaCache() {
     try {
-      if (!import_node_fs2.default.existsSync(this.quotaCachePath)) {
+      if (!import_node_fs3.default.existsSync(this.quotaCachePath)) {
         return null;
       }
-      const raw = import_node_fs2.default.readFileSync(this.quotaCachePath, "utf8");
+      const raw = import_node_fs3.default.readFileSync(this.quotaCachePath, "utf8");
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.fetchedAt === "number" && parsed.gpt && parsed.gemini) {
         return parsed;
@@ -8052,8 +8639,8 @@ var ConfigStore = class {
   }
   historyCache;
   readRecords(file, strict = false) {
-    if (!import_node_fs2.default.existsSync(file)) return [];
-    const body = import_node_fs2.default.readFileSync(file, "utf8");
+    if (!import_node_fs3.default.existsSync(file)) return [];
+    const body = import_node_fs3.default.readFileSync(file, "utf8");
     const cached2 = this.historyCache;
     const plain = cached2?.path === file && cached2.body === body ? cached2.plain : unseal(body);
     this.historyCache = { path: file, body, plain };
@@ -8072,17 +8659,17 @@ var ConfigStore = class {
   writeRecords(file, records) {
     const plain = records.map((item) => JSON.stringify(item)).join("\n") + "\n";
     const body = seal(plain);
-    const tmp = file + "." + import_node_crypto2.default.randomUUID() + ".tmp";
-    import_node_fs2.default.writeFileSync(tmp, body, { mode: 384, flag: "wx" });
-    import_node_fs2.default.renameSync(tmp, file);
+    const tmp = file + "." + import_node_crypto3.default.randomUUID() + ".tmp";
+    import_node_fs3.default.writeFileSync(tmp, body, { mode: 384, flag: "wx" });
+    import_node_fs3.default.renameSync(tmp, file);
     this.historyCache = { path: file, body, plain };
   }
   async maintainHistory(scope, days, encryptExisting = false) {
     const file = this.getHistoryPath(scope);
-    if (!import_node_fs2.default.existsSync(file) || !days && !encryptExisting) return;
+    if (!import_node_fs3.default.existsSync(file) || !days && !encryptExisting) return;
     if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error("Invalid retention.");
     await withFileLock(file + ".lock", () => {
-      if (!import_node_fs2.default.existsSync(file)) return;
+      if (!import_node_fs3.default.existsSync(file)) return;
       const all = this.readRecords(file, true);
       const keep = all.filter((r) => !days || !Number.isFinite(r.timestamp) || r.timestamp >= Date.now() - days * 864e5);
       if (keep.length !== all.length || encryptExisting) this.writeRecords(file, keep);
@@ -8113,11 +8700,11 @@ var ConfigStore = class {
     try {
       const targetPath = this.getHistoryPath(workingDir);
       return await withFileLock(`${targetPath}.lock`, () => {
-        if (import_node_fs2.default.existsSync(targetPath)) {
-          import_node_fs2.default.unlinkSync(targetPath);
+        if (import_node_fs3.default.existsSync(targetPath)) {
+          import_node_fs3.default.unlinkSync(targetPath);
         }
         this.historyCache = void 0;
-        return !import_node_fs2.default.existsSync(targetPath);
+        return !import_node_fs3.default.existsSync(targetPath);
       });
     } catch (err) {
       console.error("[bimo] Failed to clear run history:", err);
@@ -8125,15 +8712,15 @@ var ConfigStore = class {
     }
   }
   hasLegacyHistory() {
-    return import_node_fs2.default.existsSync(this.legacyHistoryPath);
+    return import_node_fs3.default.existsSync(this.legacyHistoryPath);
   }
   async clearLegacyHistory() {
     try {
       return await withFileLock(`${this.legacyHistoryPath}.lock`, () => {
-        if (import_node_fs2.default.existsSync(this.legacyHistoryPath)) {
-          import_node_fs2.default.unlinkSync(this.legacyHistoryPath);
+        if (import_node_fs3.default.existsSync(this.legacyHistoryPath)) {
+          import_node_fs3.default.unlinkSync(this.legacyHistoryPath);
         }
-        return !import_node_fs2.default.existsSync(this.legacyHistoryPath);
+        return !import_node_fs3.default.existsSync(this.legacyHistoryPath);
       });
     } catch (err) {
       console.error("[bimo] Failed to clear legacy run history:", err);
@@ -8147,9 +8734,9 @@ var ConfigStore = class {
 
 // src/runners.ts
 var import_node_child_process3 = require("node:child_process");
-var import_node_fs3 = __toESM(require("node:fs"), 1);
+var import_node_fs4 = __toESM(require("node:fs"), 1);
 var import_node_os3 = __toESM(require("node:os"), 1);
-var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_path5 = __toESM(require("node:path"), 1);
 var RunnerError = class extends Error {
   code;
   provider;
@@ -8196,7 +8783,7 @@ function spawnBinary(binaryPath, args, options) {
         clearTimeout(timer);
         if (process.platform === "win32" && child.pid) {
           (0, import_node_child_process3.spawnSync)(
-            import_node_path4.default.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"),
+            import_node_path5.default.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"),
             ["/pid", String(child.pid), "/t", "/f"],
             { windowsHide: true, timeout: 2500, stdio: "ignore" }
           );
@@ -8262,28 +8849,28 @@ function resolveBinary(name) {
   } catch {
   }
   if (process.platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA || import_node_path4.default.join(import_node_os3.default.homedir(), "AppData", "Local");
-    const appData = process.env.APPDATA || import_node_path4.default.join(import_node_os3.default.homedir(), "AppData", "Roaming");
+    const localAppData = process.env.LOCALAPPDATA || import_node_path5.default.join(import_node_os3.default.homedir(), "AppData", "Local");
+    const appData = process.env.APPDATA || import_node_path5.default.join(import_node_os3.default.homedir(), "AppData", "Roaming");
     const userProfile = import_node_os3.default.homedir();
     if (name === "codex") {
       candidates.push(
-        import_node_path4.default.join(appData, "npm", "codex.exe"),
-        import_node_path4.default.join(appData, "npm", "codex.cmd")
+        import_node_path5.default.join(appData, "npm", "codex.exe"),
+        import_node_path5.default.join(appData, "npm", "codex.cmd")
       );
     } else if (name === "agy") {
       candidates.push(
-        import_node_path4.default.join(localAppData, "agy", "bin", "agy.exe"),
-        import_node_path4.default.join(localAppData, "Programs", "antigravity-cli", "agy.exe"),
-        import_node_path4.default.join(localAppData, "Google", "AntigravityCLI", "agy.exe"),
-        import_node_path4.default.join(localAppData, "Microsoft", "WinGet", "Links", "agy.exe"),
-        import_node_path4.default.join(userProfile, ".local", "bin", "agy.exe"),
-        import_node_path4.default.join(userProfile, ".antigravity", "bin", "agy.exe")
+        import_node_path5.default.join(localAppData, "agy", "bin", "agy.exe"),
+        import_node_path5.default.join(localAppData, "Programs", "antigravity-cli", "agy.exe"),
+        import_node_path5.default.join(localAppData, "Google", "AntigravityCLI", "agy.exe"),
+        import_node_path5.default.join(localAppData, "Microsoft", "WinGet", "Links", "agy.exe"),
+        import_node_path5.default.join(userProfile, ".local", "bin", "agy.exe"),
+        import_node_path5.default.join(userProfile, ".antigravity", "bin", "agy.exe")
       );
     }
   }
   const existing = candidates.filter((p) => {
     try {
-      return import_node_fs3.default.existsSync(p);
+      return import_node_fs4.default.existsSync(p);
     } catch {
       return false;
     }
@@ -8426,7 +9013,7 @@ var CliModelRunner = class {
       permissions: enforcePermissionCeiling(config2.permissions, ceilingConfig.permissions)
     } : config2;
     const dir = clampedConfig.permissions.workingDir;
-    if (dir && (!import_node_path4.default.isAbsolute(dir) || !import_node_fs3.default.statSync(dir, { throwIfNoEntry: false })?.isDirectory())) {
+    if (dir && (!import_node_path5.default.isAbsolute(dir) || !import_node_fs4.default.statSync(dir, { throwIfNoEntry: false })?.isDirectory())) {
       throw new Error("Choose an existing absolute working directory.");
     }
     if (req.provider === "gpt") {
@@ -8444,7 +9031,7 @@ var CliModelRunner = class {
       );
     }
     const resolvedModel = resolveConfiguredModel(req.model, config2);
-    const tmpOutFile = import_node_path4.default.join(
+    const tmpOutFile = import_node_path5.default.join(
       import_node_os3.default.tmpdir(),
       `bimo-codex-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.txt`
     );
@@ -8455,7 +9042,7 @@ var CliModelRunner = class {
     const started = Date.now();
     try {
       const { resultPromise } = spawnBinary(codexPath, args, {
-        cwd: eff.workingDir && import_node_fs3.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
+        cwd: eff.workingDir && import_node_fs4.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
         signal: req.signal,
         stdinText: req.prompt,
         timeoutMs: req.timeoutMs ?? 18e4
@@ -8463,8 +9050,8 @@ var CliModelRunner = class {
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;
       let outputText = "";
-      if (import_node_fs3.default.existsSync(tmpOutFile)) {
-        outputText = import_node_fs3.default.readFileSync(tmpOutFile, "utf8").trim();
+      if (import_node_fs4.default.existsSync(tmpOutFile)) {
+        outputText = import_node_fs4.default.readFileSync(tmpOutFile, "utf8").trim();
       }
       if (!outputText) {
         outputText = stdout.trim();
@@ -8492,8 +9079,8 @@ var CliModelRunner = class {
       throw new RunnerError(code, "gpt", `Codex execution error (${resolvedModel}): ${msg}`);
     } finally {
       try {
-        if (import_node_fs3.default.existsSync(tmpOutFile)) {
-          import_node_fs3.default.unlinkSync(tmpOutFile);
+        if (import_node_fs4.default.existsSync(tmpOutFile)) {
+          import_node_fs4.default.unlinkSync(tmpOutFile);
         }
       } catch {
       }
@@ -8516,7 +9103,7 @@ var CliModelRunner = class {
     const started = Date.now();
     try {
       const { resultPromise } = spawnBinary(agyPath, args, {
-        cwd: eff.workingDir && import_node_fs3.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
+        cwd: eff.workingDir && import_node_fs4.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
         signal: req.signal,
         stdinText: encodeAgyTurn(req.prompt),
         timeoutMs: req.timeoutMs ?? 18e4
@@ -9048,43 +9635,54 @@ async function getDualQuotas(store, forceRefresh = false) {
 }
 
 // src/controls.ts
-var import_node_fs4 = __toESM(require("node:fs"), 1);
-var import_node_path5 = __toESM(require("node:path"), 1);
+var import_node_fs5 = __toESM(require("node:fs"), 1);
+var import_node_path6 = __toESM(require("node:path"), 1);
 var defaults = {
-  calls: 16,
+  calls: 20,
   minutes: 15,
   quotaFloor: 0,
   repeatLimit: 3,
-  rubric: "",
-  retention: 0
+  retention: 0,
+  ...DEFAULT_QUALITY_POLICY
 };
 function policy(raw = {}) {
   const num = (v, min, max, fallback) => typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.floor(v))) : fallback;
+  const qp = normalizeQualityPolicy(raw);
   return {
+    ...qp,
     calls: num(raw.calls, 1, 60, defaults.calls),
     minutes: num(raw.minutes, 1, 120, defaults.minutes),
     quotaFloor: num(raw.quotaFloor, 0, 99, 0),
     repeatLimit: num(raw.repeatLimit, 0, 10, defaults.repeatLimit),
-    retention: num(raw.retention, 0, 365, 0),
-    rubric: typeof raw.rubric === "string" ? raw.rubric.trim().slice(0, 1200) : ""
+    retention: num(raw.retention, 0, 365, 0)
   };
 }
-function estimate(c) {
+function estimate(c, pol) {
   const d = getActiveDecisionSlots(c).length;
   const e = getActiveExecutionSlots(c).length;
-  if (!c.orchestratorEnabled) return 1;
-  if (d === 1) return 1 + e;
-  if (c.decisionMode === "compare") return 2 + 2 * e;
-  if (c.decisionMode === "collaborate") return 2 + 3 * c.maxRounds + e;
-  return 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
+  let base;
+  if (!c.orchestratorEnabled) base = 1;
+  else if (d === 1) base = 1 + e;
+  else if (c.decisionMode === "compare") base = 2 + 2 * e;
+  else if (c.decisionMode === "collaborate") base = 2 + 3 * c.maxRounds + e;
+  else base = 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
+  if (!pol || !c.orchestratorEnabled) return base;
+  const q = normalizeQualityPolicy(pol);
+  if (needsFinalOutputReview(c, q)) {
+    base += 2 + e;
+  }
+  if (needsUnifiedEditor(c, q)) {
+    base += 1 + (q.factVerification ? 3 : 0);
+  }
+  return base;
 }
-function planRun(config2, calls) {
-  const requested = estimate(config2);
+function planRun(config2, calls, pol) {
+  const requested = estimate(config2, pol);
   if (requested <= calls) return { config: config2, requested };
   if (config2.orchestratorEnabled && getActiveDecisionSlots(config2).length === 2 && config2.decisionMode !== "compare") {
     for (let maxRounds = config2.maxRounds - 1; maxRounds >= 1; maxRounds--) {
       const adjusted = normalizeConfig({ ...config2, maxRounds });
-      if (estimate(adjusted) <= calls) return {
+      if (estimate(adjusted, pol) <= calls) return {
         config: adjusted,
         requested,
         warning: "Review limit reduced from " + config2.maxRounds + " to " + adjusted.maxRounds + " for this run. Allow " + requested + " calls for the full plan."
@@ -9123,17 +9721,18 @@ function routing(c) {
 var Workspace = class {
   constructor(store, scope) {
     this.store = store;
-    this.file = import_node_path5.default.join(store.dataDir, "controls-" + resolveWorkspaceHash(scope) + ".json");
-    if (import_node_fs4.default.existsSync(this.file)) {
+    this.file = import_node_path6.default.join(store.dataDir, "controls-" + resolveWorkspaceHash(scope) + ".json");
+    if (import_node_fs5.default.existsSync(this.file)) {
       try {
-        const data = JSON.parse(import_node_fs4.default.readFileSync(this.file, "utf8"));
+        const data = JSON.parse(import_node_fs5.default.readFileSync(this.file, "utf8"));
+        if (!data || typeof data !== "object" || Array.isArray(data) || !data.limits || typeof data.limits !== "object" || Array.isArray(data.limits) || typeof data.limits.calls !== "number") throw new Error();
         const limits = policy(data.limits);
-        if (!data.limits || !Object.keys(defaults).every((k) => data.limits[k] === limits[k]) || !Array.isArray(data.profiles) || !data.profiles.every((p) => typeof p?.name === "string" && p.route && p.limits))
+        if (!Object.keys(data.limits).every((k) => Object.hasOwn(defaults, k) && data.limits[k] === limits[k]) || !Array.isArray(data.profiles) || !data.profiles.every((p) => typeof p?.name === "string" && p.route && p.limits))
           throw new Error();
         this.limits = limits;
-        this.profiles = data.profiles;
+        this.profiles = data.profiles.map((p) => ({ ...p, limits: policy(p.limits) }));
       } catch {
-        throw new Error("Invalid workspace controls. Restore " + import_node_path5.default.basename(this.file) + " before running.");
+        throw new Error("Invalid workspace controls. Restore " + import_node_path6.default.basename(this.file) + " before running.");
       }
     }
   }
@@ -9143,7 +9742,38 @@ var Workspace = class {
   change(action, name, limits) {
     const config2 = this.store.loadConfig();
     const existing = this.profiles.find((p) => p.name === name);
-    if (action === "save") {
+    if (action === "balanced") {
+      this.store.saveConfig(normalizeConfig({
+        ...config2,
+        orchestratorEnabled: true,
+        decisionOrder: ["gpt", "gemini"],
+        decisionModels: {
+          gpt: { enabled: true, model: "gpt-6.3-astra", effort: "high" },
+          gemini: { enabled: true, model: "Gemini 4 Neon", effort: "high" }
+        },
+        executionModels: {
+          ...config2.executionModels,
+          gpt: { ...config2.executionModels.gpt, enabled: false },
+          gemini: { ...config2.executionModels.gemini, enabled: false }
+        },
+        decisionMode: "supervise",
+        maxRounds: 2
+      }));
+      this.limits = policy({
+        ...this.limits,
+        ...limits,
+        repeatLimit: 2,
+        retention: this.limits.retention,
+        rolePromptsEnabled: true,
+        finalOutputReview: true,
+        unifiedEditor: true,
+        factVerification: true,
+        conciseness: "balanced",
+        severityGate: "blockers_only",
+        protectCreativity: true,
+        rubric: BALANCED_PRESET_RUBRIC
+      });
+    } else if (action === "save") {
       this.limits = policy(limits);
       if (name) {
         if (!existing && this.profiles.length >= 12) throw new Error("Maximum 12 profiles.");
@@ -9159,9 +9789,9 @@ var Workspace = class {
       else throw new Error("Unknown profile action.");
     }
     this.store.ensureDir();
-    const tmp = this.file + "." + (0, import_node_crypto3.randomUUID)() + ".tmp";
-    import_node_fs4.default.writeFileSync(tmp, JSON.stringify({ limits: this.limits, profiles: this.profiles }), { mode: 384 });
-    import_node_fs4.default.renameSync(tmp, this.file);
+    const tmp = this.file + "." + (0, import_node_crypto4.randomUUID)() + ".tmp";
+    import_node_fs5.default.writeFileSync(tmp, JSON.stringify({ limits: this.limits, profiles: this.profiles }), { mode: 384 });
+    import_node_fs5.default.renameSync(tmp, this.file);
   }
 };
 var Session = class {
@@ -9180,7 +9810,7 @@ var Session = class {
       this.detach = () => signal.removeEventListener("abort", cancel);
     }
   }
-  id = (0, import_node_crypto3.randomUUID)();
+  id = (0, import_node_crypto4.randomUUID)();
   started = Date.now();
   status = "Running";
   events = [];
@@ -9192,7 +9822,7 @@ var Session = class {
   waiting;
   accept;
   plan;
-  token = (0, import_node_crypto3.randomUUID)();
+  token = (0, import_node_crypto4.randomUUID)();
   panel() {
     return {
       approval: this.accept ? { token: this.token, plan: this.plan, source: this.source } : void 0,
@@ -9309,7 +9939,7 @@ var Session = class {
     };
     this.events.push(event);
     try {
-      const extra = this.limits.rubric && /Review|Verify/.test(event.stage) ? "\n\nAdditional review criteria (retain the requested JSON schema):\n" + this.limits.rubric : "";
+      const extra = buildStageDirectives(req.provider, event.stage, this.limits);
       const result = await this.inner.run({ ...req, prompt: req.prompt + extra, signal }, prepared, prepared === config2 ? ceiling : prepared);
       signal.throwIfAborted();
       event.status = "Done";
@@ -9325,8 +9955,8 @@ var Session = class {
 };
 
 // src/server.ts
-var import_node_fs5 = __toESM(require("node:fs"), 1);
-var import_node_path6 = __toESM(require("node:path"), 1);
+var import_node_fs6 = __toESM(require("node:fs"), 1);
+var import_node_path7 = __toESM(require("node:path"), 1);
 var import_node_url = require("node:url");
 
 // node_modules/zod/v4/core/util.js
@@ -9566,10 +10196,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path7) {
-  if (!path7)
+function getElementAtPath(obj, path8) {
+  if (!path8)
     return obj;
-  return path7.reduce((acc, key) => acc?.[key], obj);
+  return path8.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -9909,11 +10539,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path7, issues) {
+function prefixIssues(path8, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path7);
+    iss.path.unshift(path8);
     return iss;
   });
 }
@@ -10371,16 +11001,16 @@ function flattenError(error2, mapper = (issue2) => issue2.message) {
 }
 function formatError(error2, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error3, path7 = []) => {
+  const processError = (error3, path8 = []) => {
     for (const issue2 of error3.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path8, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else {
-        const fullpath = [...path7, ...issue2.path];
+        const fullpath = [...path8, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -19117,7 +19747,7 @@ var StdioServerTransport = class {
 };
 
 // src/orchestrator.ts
-var import_node_crypto4 = __toESM(require("node:crypto"), 1);
+var import_node_crypto5 = __toESM(require("node:crypto"), 1);
 function makeRunId() {
   return `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -19126,21 +19756,6 @@ function providerName(provider) {
 }
 function modelLabel(provider, model) {
   return getModelSpec(model, provider).label;
-}
-function extractJsonObject(raw) {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  const firstBrace = candidate.indexOf("{");
-  const lastBrace = candidate.lastIndexOf("}");
-  if (firstBrace === -1 || lastBrace <= firstBrace) {
-    return null;
-  }
-  try {
-    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
-  } catch {
-    return null;
-  }
 }
 function toStringArray(val) {
   if (!Array.isArray(val)) return [];
@@ -19177,7 +19792,7 @@ function computeProposalId(card) {
     geminiSubtasks: card.geminiSubtasks,
     finalAnswer: card.finalAnswer?.trim() ?? ""
   });
-  return `prop_${import_node_crypto4.default.createHash("sha256").update(canonical).digest("hex").slice(0, 10)}`;
+  return `prop_${import_node_crypto5.default.createHash("sha256").update(canonical).digest("hex").slice(0, 10)}`;
 }
 function hasSubstantiveProposal(card) {
   return card.plan.some((step) => step.trim().length > 0) || Boolean(card.finalAnswer && card.finalAnswer.trim().length > 0);
@@ -19240,70 +19855,6 @@ function parseCollaborateReview(raw, expectedProposalId, expectedPlan = []) {
     proposalId,
     edits,
     requiredChanges
-  };
-}
-function isStringArrayStrict(val) {
-  return Array.isArray(val) && val.every((item) => typeof item === "string");
-}
-function parseReviewVerdict(raw) {
-  const obj = extractJsonObject(raw);
-  if (!obj) {
-    return {
-      verdict: "INVALID",
-      issues: ["Reviewer response missing valid JSON object"],
-      fixes: ['Output strict JSON with "verdict": "PASS" | "REVISE" and "issues": string[]'],
-      finalSummary: void 0
-    };
-  }
-  const verdictRaw = typeof obj.verdict === "string" ? obj.verdict.trim().toUpperCase() : "";
-  if (!isStringArrayStrict(obj.issues)) {
-    return {
-      verdict: "INVALID",
-      issues: ['Reviewer JSON missing required string array field "issues"'],
-      fixes: ['Include "issues": [] (array of strings)'],
-      finalSummary: void 0
-    };
-  }
-  if (obj.fixes !== void 0 && !isStringArrayStrict(obj.fixes)) {
-    return {
-      verdict: "INVALID",
-      issues: ['Reviewer JSON "fixes" field must be an array of strings'],
-      fixes: ['Return "fixes" as an array of strings'],
-      finalSummary: void 0
-    };
-  }
-  const issues = obj.issues.map((s) => s.trim()).filter((s) => s.length > 0);
-  const fixes = obj.fixes ? obj.fixes.map((s) => s.trim()).filter((s) => s.length > 0) : [];
-  const finalSummary = typeof obj.finalSummary === "string" ? obj.finalSummary.trim() : void 0;
-  if (verdictRaw === "PASS") {
-    if (issues.length > 0 || fixes.length > 0) {
-      return {
-        verdict: "REVISE",
-        issues: issues.length ? issues : fixes,
-        fixes: fixes.length > 0 ? fixes : issues,
-        finalSummary
-      };
-    }
-    return {
-      verdict: "PASS",
-      issues: [],
-      fixes,
-      finalSummary
-    };
-  }
-  if (verdictRaw === "REVISE") {
-    return {
-      verdict: "REVISE",
-      issues: issues.length > 0 ? issues : ["Reviewer requested revision"],
-      fixes,
-      finalSummary
-    };
-  }
-  return {
-    verdict: "INVALID",
-    issues: [`Unrecognized reviewer verdict: ${verdictRaw || "(empty)"}`],
-    fixes: fixes.length > 0 ? fixes : ['Return strict JSON with "verdict": "PASS" or "REVISE"'],
-    finalSummary
   };
 }
 function buildCompactTaskBlock(task, contextBrief) {
@@ -19385,7 +19936,17 @@ function splitSubtasks(card, taskContext) {
 }
 async function runOrchestration(input) {
   const startedAt = Date.now();
-  const { task, contextBrief, config: config2, runner } = input;
+  const { task, contextBrief, runner } = input;
+  const qualityPolicy = input.quality ? normalizeQualityPolicy(input.quality) : null;
+  let config2 = input.config;
+  let autoRouteDecision;
+  if (qualityPolicy?.autoRoute === "smart" && config2.orchestratorEnabled) {
+    const routed = classifyTaskComplexity(task, contextBrief, config2);
+    if (routed.tier === "simple" || routed.tier === "moderate") {
+      config2 = routed.appliedConfig;
+      autoRouteDecision = routed.decision;
+    }
+  }
   const stage = (name) => ({
     run: (req, cfg, cap) => runner.run({ ...req, stage: name }, cfg, cap)
   });
@@ -19394,6 +19955,39 @@ async function runOrchestration(input) {
   const runId = makeRunId();
   const steps = [];
   const compactTask = buildCompactTaskBlock(task, contextBrief);
+  const runWarnings = [];
+  const advisorySet = /* @__PURE__ */ new Set();
+  const qualityStats = {
+    blockers: 0,
+    majors: 0,
+    minors: 0,
+    exaggerationsCaught: 0,
+    consistencyPassed: null,
+    consistencyRepaired: false
+  };
+  const recordVerdictStats = (v) => {
+    qualityStats.blockers += v.blockers.length;
+    qualityStats.majors += v.majors.length;
+    qualityStats.minors += v.minors.length;
+    qualityStats.exaggerationsCaught += v.unverifiedClaims.length;
+    for (const note of v.advisories) advisorySet.add(note);
+  };
+  const reviewJsonSpec = (issuePlaceholder, fixPlaceholder) => qualityPolicy ? `{"verdict":"PASS \u6216 REVISE","blockers":["\u963B\u585E\u4E8B\u5B9E/\u903B\u8F91/\u9057\u6F0F\u95EE\u9898\uFF08\u65E0\u5219[]\uFF09"],"majors":["\u91CD\u8981\u53EF\u4F18\u5316\u9879\uFF08\u65E0\u5219[]\uFF09"],"minors":["\u8F7B\u5FAE\u6216\u98CE\u683C\u5EFA\u8BAE\uFF08\u65E0\u5219[]\uFF09"],"unverifiedClaims":["\u5938\u5927\u5B8C\u6210\u5EA6\u6216\u672A\u7ECF\u8BC1\u5B9E\u65AD\u8A00\uFF08\u65E0\u5219[]\uFF09"],"issues":["${issuePlaceholder}"],"fixes":["${fixPlaceholder}"],"finalSummary":"\u5BA1\u67E5\u7ED3\u8BBA"}` : `{"verdict":"PASS \u6216 REVISE","issues":["${issuePlaceholder}"],"fixes":["${fixPlaceholder}"],"finalSummary":"\u5BA1\u67E5\u7ED3\u8BBA"}`;
+  const parseVerdict = (raw) => {
+    const parsed = parseStructuredReviewVerdict(raw, {
+      severityGate: qualityPolicy?.severityGate ?? "strict",
+      factVerification: qualityPolicy?.factVerification ?? true
+    });
+    if (qualityPolicy) recordVerdictStats(parsed);
+    return parsed;
+  };
+  const withQualityMeta = (res) => ({
+    ...res,
+    ...runWarnings.length ? { warnings: [...res.warnings ?? [], ...runWarnings] } : {},
+    ...advisorySet.size ? { advisories: [...advisorySet] } : {},
+    ...autoRouteDecision ? { autoRouteDecision } : {},
+    ...qualityPolicy ? { qualityStats } : {}
+  });
   if (!config2.orchestratorEnabled) {
     const { provider, model, effort } = config2.normal;
     const res = await stage("Direct").run(
@@ -19416,7 +20010,7 @@ async function runOrchestration(input) {
       durationMs: res.durationMs,
       summary: res.text.slice(0, 120)
     });
-    return {
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology: getTopologyTag(config2),
@@ -19436,7 +20030,7 @@ async function runOrchestration(input) {
       ],
       steps,
       totalDurationMs: Date.now() - startedAt
-    };
+    });
   }
   const activeDecisions = getActiveDecisionSlots(config2);
   const activeExecutors = getActiveExecutionSlots(config2);
@@ -19685,6 +20279,227 @@ ${geminiRes.text}`
     }
     return Promise.all(approvedCards.map((item, idx) => runSplitItem(item, idx)));
   };
+  const pickProviderSlot = (provider) => {
+    const dec = config2.decisionModels[provider];
+    if (dec.enabled) return dec;
+    const exec = config2.executionModels[provider];
+    if (exec.enabled) return exec;
+    return dec;
+  };
+  const applyPostExecQuality = async (initialDeliverables, approvedCards, alreadyReviewed) => {
+    if (!qualityPolicy) {
+      return {
+        deliverables: initialDeliverables,
+        approved: alreadyReviewed ? true : null,
+        factCheckPassed: null,
+        unifiedEdited: false
+      };
+    }
+    let deliverables = initialDeliverables;
+    let approved2 = alreadyReviewed ? true : null;
+    let factCheckPassed = alreadyReviewed ? true : null;
+    let unifiedEdited = false;
+    let reviewerComment2;
+    if (!alreadyReviewed && needsFinalOutputReview(config2, qualityPolicy)) {
+      const reviewerSlot = config2.decisionModels.gpt.enabled ? { provider: "gpt", slot: config2.decisionModels.gpt } : activeDecisions[0] ?? { provider: "gpt", slot: pickProviderSlot("gpt") };
+      const revLabel = modelLabel(reviewerSlot.provider, reviewerSlot.slot.model);
+      const issueLog2 = [];
+      let revApproved = false;
+      const planSummary = approvedCards.map((c) => `${c.sourceTitle}: ${formatPlanText(c.card)}`).join("\n\n");
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const body = deliverables.map((d) => deliverables.length > 1 ? `## ${d.title}
+
+${d.content}` : d.content).join("\n\n---\n\n");
+        const verifyPrompt = `${compactTask}
+
+\u5DF2\u6279\u51C6\u89C4\u5212\u6458\u8981\uFF1A
+${planSummary.slice(0, 1200)}
+
+\u4EE5\u4E0B\u662F\u6267\u884C\u5C42\u4EA4\u4ED8\u7684\u6210\u54C1\u5185\u5BB9\uFF0C\u8BF7\u8FDB\u884C\u6700\u7EC8\u8D28\u91CF\u4E0E\u4E8B\u5B9E\u6838\u9A8C\uFF08\u7B2C ${attempt}/2 \u6B21\uFF09\uFF1A
+---
+${body}
+---
+\u4E25\u683C\u6838\u67E5\uFF1A1\uFF09\u662F\u5426\u5B8C\u6574\u6EE1\u8DB3\u7528\u6237\u9700\u6C42\uFF1B2\uFF09\u662F\u5426\u5B58\u5728\u4E8B\u5B9E\u9519\u8BEF\u3001\u9057\u6F0F\u7EC6\u8282\u6216\u6267\u884C\u9636\u6BB5\u65B0\u5F15\u5165\u7684\u6F0F\u6D1E\uFF1B3\uFF09\u662F\u5426\u5B58\u5728\u5938\u5927\u7ED3\u679C\uFF08\u5982\u5C06\u672A\u9A8C\u8BC1\u6216\u5C40\u90E8\u6D4B\u8BD5\u5199\u6210\u5168\u9762\u5B8C\u6210\uFF09\u3002
+\u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF1A
+${reviewJsonSpec("\u963B\u585E\u6216\u9057\u6F0F\u95EE\u9898\uFF08PASS\u4E14\u65E0\u963B\u585E\u9879\u5219[]\uFF09", "\u9700\u8981\u4FEE\u590D\u7684\u8981\u70B9\uFF08PASS\u65F6[]\uFF09")}`;
+        const gateRes = await stage("Verify output").run(
+          {
+            provider: reviewerSlot.provider,
+            model: reviewerSlot.slot.model,
+            effort: reviewerSlot.slot.effort,
+            prompt: verifyPrompt
+          },
+          readOnlyConfig,
+          ceilingConfig
+        );
+        const verdict = parseVerdict(gateRes.text);
+        steps.push({
+          stage: "supervise_gate",
+          provider: reviewerSlot.provider,
+          model: reviewerSlot.slot.model,
+          effort: reviewerSlot.slot.effort,
+          role: "\u6700\u7EC8\u6210\u54C1\u6838\u9A8C",
+          round: attempt,
+          durationMs: gateRes.durationMs,
+          summary: `${verdict.verdict}: ${verdict.issues.join("\uFF1B") || "\u6838\u9A8C\u901A\u8FC7"}`
+        });
+        if (verdict.verdict === "PASS") {
+          revApproved = true;
+          reviewerComment2 = verdict.finalSummary || `${revLabel} \u6700\u7EC8\u6210\u54C1\u6838\u9A8C\u901A\u8FC7`;
+          break;
+        }
+        const fixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
+        issueLog2.push(`\u7B2C ${attempt} \u6B21\u6210\u54C1\u6838\u9A8C (${verdict.verdict})\uFF1A${fixes.join("\uFF1B")}`);
+        reviewerComment2 = `${verdict.verdict === "INVALID" ? "\u6210\u54C1\u6838\u9A8C\u8F93\u51FA\u65E0\u6548" : "\u6210\u54C1\u5F85\u4FEE\u6B63"}\uFF1A${fixes.join("\uFF1B")}`;
+        if (attempt === 1) {
+          deliverables = await runExecutorStage(approvedCards, {
+            reviewerLabel: revLabel,
+            previousOutput: body,
+            fixes,
+            round: 2
+          });
+        }
+      }
+      approved2 = revApproved;
+      factCheckPassed = revApproved;
+      if (!revApproved) {
+        deliverables = deliverables.map((d) => ({
+          ...d,
+          title: `${d.title}\uFF08\u26A0\uFE0F \u6700\u7EC8\u6210\u54C1\u6838\u9A8C\u672A\u901A\u8FC7 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
+          content: `> \u26A0\uFE0F \u6700\u7EC8\u6210\u54C1\u6838\u9A8C\u672A\u901A\u8FC7\uFF08\u5BA1\u67E5\u8005 **${revLabel}**\uFF09\uFF0C\u8BF7\u52FF\u76F4\u63A5\u91C7\u4FE1\u672A\u89E3\u51B3\u9879\uFF1A
+>
+${issueLog2.map((i) => `> - ${i}`).join("\n")}
+
+---
+
+${d.content}`
+        }));
+        return { deliverables, approved: false, factCheckPassed: false, unifiedEdited: false, reviewerComment: reviewerComment2 };
+      }
+    }
+    if (needsUnifiedEditor(config2, qualityPolicy)) {
+      const editorSlot = pickProviderSlot("gemini");
+      const checkerSlot = pickProviderSlot("gpt");
+      const preEditContent = deliverables.map((d) => deliverables.length > 1 ? `## ${d.title}
+
+${d.content}` : d.content).join("\n\n---\n\n");
+      let repairNote = "";
+      for (let pass = 1; pass <= (qualityPolicy.factVerification ? 2 : 1); pass++) {
+        const unifyPrompt = `${compactTask}
+
+\u8BF7\u4F5C\u4E3A\u6700\u7EC8\u7EDF\u4E00\u7F16\u8F91\uFF0C\u628A\u4E0B\u65B9\u591A\u5206\u652F/\u591A\u9636\u6BB5\u7ED3\u679C\u6574\u5408\u4E3A\u4E00\u7BC7\u7ED3\u6784\u6E05\u6670\u3001\u81EA\u7136\u6613\u61C2\u3001\u53BB\u91CD\u540E\u7684\u5355\u4E00\u6700\u7EC8\u7B54\u590D\uFF1A
+- \u6D88\u9664\u300CGPT \u5206\u652F\u300D\u300CGemini \u5206\u652F\u300D\u7B49\u673A\u68B0\u62FC\u63A5\u6807\u9898\u548C\u91CD\u590D\u5185\u5BB9
+- \u5220\u9664\u5957\u8BDD\u3001\u7A7A\u6D1E\u514D\u8D23\u58F0\u660E\u548C\u8FC7\u5EA6\u9632\u5FA1\u6027\u5197\u4F59\u8868\u8FF0
+- \u4E25\u683C\u4FDD\u7559\u6240\u6709\u5DF2\u6838\u5B9E\u7684\u6570\u636E\u3001\u4E8B\u5B9E\u4F9D\u636E\u3001\u5173\u952E\u7EA6\u675F\u4E0E\u73B0\u5B9E\u98CE\u9669\uFF0C\u7EDD\u4E0D\u5938\u5927\u5B8C\u6210\u5EA6\u6216\u786E\u5B9A\u6027
+${repairNote ? `
+\u26A0\uFE0F \u4E0A\u4E00\u7248\u7F16\u8F91\u5B58\u5728\u4E8B\u5B9E\u4E00\u81F4\u6027\u95EE\u9898\uFF0C\u5FC5\u987B\u7CBE\u51C6\u4FEE\u590D\uFF1A
+${repairNote}
+` : ""}
+\u539F\u59CB\u5DF2\u9A8C\u8BC1\u5185\u5BB9\uFF1A
+---
+${preEditContent}
+---
+\u8BF7\u76F4\u63A5\u8F93\u51FA\u6574\u5408\u540E\u7684\u6700\u7EC8\u6B63\u672C\u3002`;
+        const editRes = await stage("Unify output").run(
+          {
+            provider: "gemini",
+            model: editorSlot.model,
+            effort: editorSlot.effort,
+            prompt: unifyPrompt
+          },
+          readOnlyConfig,
+          ceilingConfig
+        );
+        steps.push({
+          stage: "execution",
+          provider: "gemini",
+          model: editorSlot.model,
+          effort: editorSlot.effort,
+          role: pass === 1 ? "\u6700\u7EC8\u7EDF\u4E00\u7F16\u8F91" : "\u4E8B\u5B9E\u4E00\u81F4\u6027\u4FEE\u590D\u7F16\u8F91",
+          round: pass,
+          durationMs: editRes.durationMs,
+          summary: editRes.text.slice(0, 120)
+        });
+        if (!qualityPolicy.factVerification) {
+          deliverables = [
+            {
+              id: "unified_final",
+              title: `\u7EDF\u4E00\u6574\u5408\u4EA4\u4ED8\uFF08${modelLabel("gemini", editorSlot.model)} \u7F16\u8F91\uFF09`,
+              providerLabel: "BiMo Unified",
+              model: editorSlot.model,
+              effort: editorSlot.effort,
+              content: editRes.text
+            }
+          ];
+          unifiedEdited = true;
+          break;
+        }
+        const verifyConsPrompt = `\u8BF7\u5BF9\u7167\u201C\u7F16\u8F91\u524D\u5DF2\u9A8C\u8BC1\u6B63\u6587\u201D\u4E0E\u201C\u7F16\u8F91\u540E\u6574\u5408\u7A3F\u201D\uFF0C\u4E25\u683C\u6838\u67E5\u662F\u5426\u5B58\u5728\u4E8B\u5B9E\u4E22\u5931\u3001\u65B0\u589E\u5938\u5927\u6216\u524D\u540E\u77DB\u76FE\u3002
+
+=== \u7F16\u8F91\u524D\u5DF2\u9A8C\u8BC1\u6B63\u6587 ===
+${preEditContent}
+
+=== \u7F16\u8F91\u540E\u6574\u5408\u7A3F ===
+${editRes.text}
+
+\u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF1A
+{"consistent":true,"droppedFacts":["\u7F16\u8F91\u540E\u9057\u6F0F\u7684\u5173\u952E\u4E8B\u5B9E/\u6570\u5B57/\u98CE\u9669\uFF08\u65E0\u5219[]\uFF09"],"addedExaggerations":["\u7F16\u8F91\u540E\u65B0\u589E\u7684\u5938\u5927\u6216\u672A\u7ECF\u8BC1\u5B9E\u65AD\u8A00\uFF08\u65E0\u5219[]\uFF09"],"contradictions":["\u524D\u540E\u77DB\u76FE\u70B9\uFF08\u65E0\u5219[]\uFF09"],"fixes":["\u9700\u8865\u56DE\u6216\u4FEE\u6B63\u7684\u8981\u70B9\uFF08\u65E0\u5219[]\uFF09"]}`;
+        const consRes = await stage("Verify consistency").run(
+          {
+            provider: "gpt",
+            model: checkerSlot.model,
+            effort: checkerSlot.effort,
+            prompt: verifyConsPrompt
+          },
+          readOnlyConfig,
+          ceilingConfig
+        );
+        const check = parseConsistencyCheck(consRes.text);
+        steps.push({
+          stage: "supervise_gate",
+          provider: "gpt",
+          model: checkerSlot.model,
+          effort: checkerSlot.effort,
+          role: "\u7F16\u8F91\u524D\u540E\u4E8B\u5B9E\u4E00\u81F4\u6027\u6838\u67E5",
+          round: pass,
+          durationMs: consRes.durationMs,
+          summary: check.consistent ? "consistent=true" : `consistent=false: ${[...check.droppedFacts, ...check.addedExaggerations, ...check.contradictions].join("\uFF1B")}`
+        });
+        if (check.consistent) {
+          qualityStats.consistencyPassed = true;
+          if (pass === 2) qualityStats.consistencyRepaired = true;
+          factCheckPassed = factCheckPassed === false ? false : true;
+          deliverables = [
+            {
+              id: "unified_final",
+              title: `\u7EDF\u4E00\u6574\u5408\u4EA4\u4ED8\uFF08${modelLabel("gemini", editorSlot.model)} \u7F16\u8F91 \xB7 ${modelLabel("gpt", checkerSlot.model)} \u4E8B\u5B9E\u6838\u5BF9\uFF09`,
+              providerLabel: "GPT \xD7 Gemini",
+              model: `${editorSlot.model} + ${checkerSlot.model}`,
+              effort: `${editorSlot.effort}/${checkerSlot.effort}`,
+              content: editRes.text
+            }
+          ];
+          unifiedEdited = true;
+          break;
+        }
+        if (pass === 1) {
+          const allNotes = [
+            ...check.droppedFacts.map((s) => `\u9057\u6F0F\u4E8B\u5B9E\uFF1A${s}`),
+            ...check.addedExaggerations.map((s) => `\u65B0\u589E\u5938\u5927\uFF1A${s}`),
+            ...check.contradictions.map((s) => `\u77DB\u76FE\uFF1A${s}`),
+            ...check.fixes
+          ];
+          repairNote = allNotes.map((s) => `- ${s}`).join("\n");
+          qualityStats.exaggerationsCaught += check.addedExaggerations.length;
+        } else {
+          qualityStats.consistencyPassed = false;
+          runWarnings.push("Unified edit failed fact-consistency check; returned verified pre-edit deliverable.");
+          unifiedEdited = false;
+        }
+      }
+    }
+    return { deliverables, approved: approved2, factCheckPassed, unifiedEdited, reviewerComment: reviewerComment2 };
+  };
   if (activeDecisions.length === 1) {
     const sole = activeDecisions[0];
     const soleLabel = modelLabel(sole.provider, sole.slot.model);
@@ -19709,7 +20524,7 @@ ${geminiRes.text}`
         durationMs: res.durationMs,
         summary: res.text.slice(0, 120)
       });
-      return {
+      return withQualityMeta({
         runId,
         timestamp: Date.now(),
         topology,
@@ -19729,7 +20544,7 @@ ${geminiRes.text}`
         ],
         steps,
         totalDurationMs: Date.now() - startedAt
-      };
+      });
     }
     const planPrompt = `${compactTask}
 
@@ -19756,19 +20571,24 @@ ${geminiRes.text}`
       durationMs: decRes.durationMs,
       summary: card.stance || decRes.text.slice(0, 100)
     });
-    const deliverables = await runExecutorStage([{ sourceTitle: soleLabel, card }]);
-    return {
+    const singleExecCards = [{ sourceTitle: soleLabel, card }];
+    const rawDeliverables = await runExecutorStage(singleExecCards);
+    const post2 = await applyPostExecQuality(rawDeliverables, singleExecCards, false);
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
       orchestratorEnabled: true,
       decisionMode: "single",
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-      approved: null,
-      deliverables,
+      approved: post2.approved,
+      factCheckPassed: post2.factCheckPassed,
+      unifiedEdited: post2.unifiedEdited,
+      ...post2.reviewerComment ? { reviewerComment: post2.reviewerComment } : {},
+      deliverables: post2.deliverables,
       steps,
       totalDurationMs: Date.now() - startedAt
-    };
+    });
   }
   const first = activeDecisions[0];
   const second = activeDecisions[1];
@@ -20049,7 +20869,7 @@ ${candidatePayload}
     }
     if (!consensusApproved) {
       consensusStatus = lastRoundInvalid ? "INVALID" : "DISAGREEMENT";
-      return {
+      return withQualityMeta({
         runId,
         timestamp: Date.now(),
         topology,
@@ -20084,57 +20904,62 @@ ${cardB.finalAnswer || formatPlanText(cardB)}`
         ],
         steps,
         totalDurationMs: Date.now() - startedAt
-      };
+      });
     }
+    const collabSource = [{
+      sourceTitle: `${firstLabel} \xD7 ${secondLabel} \u5171\u8BC6 (${approvedProposalId})`,
+      card: consensusCard
+    }];
     if (!hasExecutors) {
-      return {
+      const baseItem = {
+        id: "collab_consensus",
+        title: `\u53CC\u6A21\u578B\u5171\u8BC6\u6210\u679C\uFF08${roundsUsed}/${config2.maxRounds} \u6B21\u5BA1\u6838\u786E\u8BA4 ${approvedProposalId} \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09`,
+        providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
+        model: `${first.slot.model} \xD7 ${second.slot.model}`,
+        effort: `${first.slot.effort}/${second.slot.effort}`,
+        content: consensusCard.finalAnswer || formatPlanText(consensusCard)
+      };
+      const post3 = await applyPostExecQuality([baseItem], collabSource, true);
+      return withQualityMeta({
         runId,
         timestamp: Date.now(),
         topology,
         orchestratorEnabled: true,
         decisionMode: "collaborate",
         executionStrategy: "none",
-        approved: true,
+        approved: post3.approved ?? true,
+        factCheckPassed: post3.factCheckPassed,
+        unifiedEdited: post3.unifiedEdited,
         consensusStatus: "CONSENSUS",
         proposalId: approvedProposalId,
         roundsUsed,
         maxRounds: config2.maxRounds,
-        deliverables: [
-          {
-            id: "collab_consensus",
-            title: `\u53CC\u6A21\u578B\u5171\u8BC6\u6210\u679C\uFF08${roundsUsed}/${config2.maxRounds} \u6B21\u5BA1\u6838\u786E\u8BA4 ${approvedProposalId} \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09`,
-            providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
-            model: `${first.slot.model} \xD7 ${second.slot.model}`,
-            effort: `${first.slot.effort}/${second.slot.effort}`,
-            content: consensusCard.finalAnswer || formatPlanText(consensusCard)
-          }
-        ],
+        deliverables: post3.deliverables,
         steps,
         totalDurationMs: Date.now() - startedAt
-      };
+      });
     }
-    const deliverables = await runExecutorStage([
-      {
-        sourceTitle: `${firstLabel} \xD7 ${secondLabel} \u5171\u8BC6 (${approvedProposalId})`,
-        card: consensusCard
-      }
-    ]);
-    return {
+    const rawDeliverables = await runExecutorStage(collabSource);
+    const post2 = await applyPostExecQuality(rawDeliverables, collabSource, false);
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
       orchestratorEnabled: true,
       decisionMode: "collaborate",
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-      approved: true,
+      approved: post2.approved ?? true,
+      factCheckPassed: post2.factCheckPassed,
+      unifiedEdited: post2.unifiedEdited,
+      ...post2.reviewerComment ? { reviewerComment: post2.reviewerComment } : {},
       consensusStatus: "CONSENSUS",
       proposalId: approvedProposalId,
       roundsUsed,
       maxRounds: config2.maxRounds,
-      deliverables,
+      deliverables: post2.deliverables,
       steps,
       totalDurationMs: Date.now() - startedAt
-    };
+    });
   }
   const reviewer = first;
   const worker = second;
@@ -20202,7 +21027,7 @@ ${currentDraft}
 ${currentDraft}
 ---
 \u8BF7\u4E25\u683C\u68C0\u67E5\u4E8B\u5B9E\u3001\u903B\u8F91\u6F0F\u6D1E\u3001\u8FB9\u754C\u6761\u4EF6\u548C\u5B8C\u6574\u6027\uFF0C\u53EA\u8F93\u51FA JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
-{"verdict":"PASS \u6216 REVISE","issues":["\u53D1\u73B0\u7684\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u9700\u8981\u4FEE\u6539\u7684\u5177\u4F53\u8981\u6C42\uFF08PASS \u65F6\u5FC5\u987B\u662F\u7A7A\u6570\u7EC4\uFF09"],"finalSummary":"\u82E5PASS\u53EF\u9644\u5E26\u4E00\u53E5\u7B80\u77ED\u786E\u8BA4\u6216\u8865\u5145"}`;
+${reviewJsonSpec("\u53D1\u73B0\u7684\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09", "\u9700\u8981\u4FEE\u6539\u7684\u5177\u4F53\u8981\u6C42\uFF08PASS \u65F6\u5FC5\u987B\u662F\u7A7A\u6570\u7EC4\uFF09")}`;
     const auditRes = await stage("Review plan").run(
       {
         provider: reviewer.provider,
@@ -20214,7 +21039,7 @@ ${currentDraft}
       ceilingConfig
     );
     reviewsUsed++;
-    const verdict = parseReviewVerdict(auditRes.text);
+    const verdict = parseVerdict(auditRes.text);
     steps.push({
       stage: "supervise_gate",
       provider: reviewer.provider,
@@ -20245,7 +21070,25 @@ ${issueLog.map((item) => `> - ${item}`).join("\n")}
 ---
 
 ${currentDraft}`;
-    return {
+    let outDeliverables = [
+      {
+        id: "supervise_result",
+        title: approved ? `\u76D1\u7763\u5BA1\u67E5\u901A\u8FC7\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel} \uFF5C \u4EA7\u51FA\uFF1A${workerLabel}\uFF09` : `\u76D1\u7763\u672A\u6EE1\u610F\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
+        providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
+        model: worker.slot.model,
+        effort: worker.slot.effort,
+        content: finalContent
+      }
+    ];
+    let factCheckPassed = approved;
+    let unifiedEdited = false;
+    if (approved && worker.provider === "gpt" && qualityPolicy && needsUnifiedEditor(config2, qualityPolicy)) {
+      const post2 = await applyPostExecQuality(outDeliverables, [{ sourceTitle: workerLabel, card: parseDecisionCard(currentDraft) }], true);
+      outDeliverables = post2.deliverables;
+      factCheckPassed = post2.factCheckPassed ?? true;
+      unifiedEdited = post2.unifiedEdited;
+    }
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
@@ -20253,25 +21096,18 @@ ${currentDraft}`;
       decisionMode: "supervise",
       executionStrategy: "none",
       approved,
+      factCheckPassed,
+      unifiedEdited,
       roundsUsed: reviewsUsed,
       maxRounds: effectiveMaxRounds,
       reviewerComment,
-      deliverables: [
-        {
-          id: "supervise_result",
-          title: approved ? `\u76D1\u7763\u5BA1\u67E5\u901A\u8FC7\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel} \uFF5C \u4EA7\u51FA\uFF1A${workerLabel}\uFF09` : `\u76D1\u7763\u672A\u6EE1\u610F\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
-          providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
-          model: worker.slot.model,
-          effort: worker.slot.effort,
-          content: finalContent
-        }
-      ],
+      deliverables: outDeliverables,
       steps,
       totalDurationMs: Date.now() - startedAt
-    };
+    });
   }
   if (!approved) {
-    return {
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
@@ -20279,6 +21115,7 @@ ${currentDraft}`;
       decisionMode: "supervise",
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
       approved: false,
+      factCheckPassed: false,
       roundsUsed: reviewsUsed,
       maxRounds: effectiveMaxRounds,
       reviewerComment,
@@ -20300,7 +21137,7 @@ ${currentDraft}`
       ],
       steps,
       totalDurationMs: Date.now() - startedAt
-    };
+    });
   }
   const planCard = parseDecisionCard(currentDraft);
   const postExecMaxRounds = Math.max(1, effectiveMaxRounds - reviewsUsed);
@@ -20323,7 +21160,7 @@ ${d.content}` : d.content).join("\n\n---\n\n");
 ${combinedExecBody}
 ---
 \u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
-{"verdict":"PASS \u6216 REVISE","issues":["\u9057\u7559\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u4FEE\u6539\u5EFA\u8BAE\uFF08PASS \u65F6\u5FC5\u987B\u662F\u7A7A\u6570\u7EC4\uFF09"],"finalSummary":"\u5BA1\u67E5\u7ED3\u8BBA"}`;
+${reviewJsonSpec("\u9057\u7559\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09", "\u4FEE\u6539\u5EFA\u8BAE\uFF08PASS \u65F6\u5FC5\u987B\u662F\u7A7A\u6570\u7EC4\uFF09")}`;
     const gateRes = await stage("Verify output").run(
       {
         provider: reviewer.provider,
@@ -20335,7 +21172,7 @@ ${combinedExecBody}
       ceilingConfig
     );
     reviewsUsed++;
-    const gateVerdict = parseReviewVerdict(gateRes.text);
+    const gateVerdict = parseVerdict(gateRes.text);
     steps.push({
       stage: "supervise_gate",
       provider: reviewer.provider,
@@ -20376,7 +21213,7 @@ ${issueLog.map((item) => `> - ${item}`).join("\n")}
 
 ${d.content}`
     }));
-    return {
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
       topology,
@@ -20384,13 +21221,14 @@ ${d.content}`
       decisionMode: "supervise",
       executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
       approved: false,
+      factCheckPassed: false,
       roundsUsed: reviewsUsed,
       maxRounds: effectiveMaxRounds,
       reviewerComment,
       deliverables: flagged,
       steps,
       totalDurationMs: Date.now() - startedAt
-    };
+    });
   }
   const gatedDeliverable = execDeliverables.length === 1 ? {
     ...execDeliverables[0],
@@ -20403,21 +21241,24 @@ ${d.content}`
     effort: execDeliverables.map((d) => d.effort).join("/"),
     content: combinedExecBody
   };
-  return {
+  const post = await applyPostExecQuality([gatedDeliverable], [{ sourceTitle: workerLabel, card: planCard }], true);
+  return withQualityMeta({
     runId,
     timestamp: Date.now(),
     topology,
     orchestratorEnabled: true,
     decisionMode: "supervise",
     executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-    approved: true,
+    approved: post.approved ?? true,
+    factCheckPassed: post.factCheckPassed ?? true,
+    unifiedEdited: post.unifiedEdited,
     roundsUsed: reviewsUsed,
     maxRounds: effectiveMaxRounds,
     reviewerComment,
-    deliverables: [gatedDeliverable],
+    deliverables: post.deliverables,
     steps,
     totalDurationMs: Date.now() - startedAt
-  };
+  });
 }
 
 // src/server.ts
@@ -20439,13 +21280,13 @@ function loadAppHtml() {
   const override = process.env.BIMO_APP_HTML || process.env.DUAL_ORCHESTRATOR_APP_HTML;
   const candidates = [
     override,
-    import_node_path6.default.join(__dirname, "app.html"),
-    import_node_path6.default.resolve(__dirname, "../dist/app.html")
+    import_node_path7.default.join(__dirname, "app.html"),
+    import_node_path7.default.resolve(__dirname, "../dist/app.html")
   ].filter((p) => Boolean(p && p.trim().length > 0));
   for (const candidate of candidates) {
     try {
-      if (import_node_fs5.default.existsSync(candidate)) {
-        return import_node_fs5.default.readFileSync(candidate, "utf8");
+      if (import_node_fs6.default.existsSync(candidate)) {
+        return import_node_fs6.default.readFileSync(candidate, "utf8");
       }
     } catch {
     }
@@ -20464,6 +21305,32 @@ function formatResultMarkdown(res) {
   } else if (res.decisionMode === "collaborate" && res.consensusStatus) {
     const badge = res.consensusStatus === "CONSENSUS" ? "\u2705 CONSENSUS" : `\u26A0\uFE0F ${res.consensusStatus}`;
     headerLines.push(`> \u534F\u4F5C\u72B6\u6001\uFF1A${badge}${roundInfo}`);
+  }
+  if (res.autoRouteDecision) {
+    headerLines.push(
+      `> \u667A\u80FD\u5206\u6D41\uFF1A\`${res.autoRouteDecision.tier}\` \u2192 ${res.autoRouteDecision.appliedMode}\uFF08\u8282\u7701\u7EA6 ${res.autoRouteDecision.savedCalls} \u6B21\u8C03\u7528 \xB7 ${res.autoRouteDecision.reason}\uFF09`
+    );
+  }
+  const qBadges = [];
+  if (res.factCheckPassed === true) qBadges.push("\u4E8B\u5B9E\u6838\u9A8C \u2705");
+  else if (res.factCheckPassed === false) qBadges.push("\u4E8B\u5B9E\u6838\u9A8C \u26A0\uFE0F");
+  if (res.unifiedEdited) qBadges.push("\u6700\u7EC8\u7EDF\u4E00\u7F16\u8F91 \u2705");
+  if (res.qualityStats) {
+    const qs = res.qualityStats;
+    qBadges.push(`\u5206\u7EA7\u95EE\u9898 B:${qs.blockers}/M:${qs.majors}/m:${qs.minors}`);
+    if (qs.exaggerationsCaught > 0) qBadges.push(`\u62E6\u622A\u5938\u5927:${qs.exaggerationsCaught}`);
+    if (qs.consistencyPassed === true) {
+      qBadges.push(qs.consistencyRepaired ? "\u7F16\u8F91\u4E00\u81F4\u6027:\u4FEE\u590D\u901A\u8FC7" : "\u7F16\u8F91\u4E00\u81F4\u6027 \u2705");
+    } else if (qs.consistencyPassed === false) {
+      qBadges.push("\u7F16\u8F91\u4E00\u81F4\u6027:\u5DF2\u56DE\u9000\u5DF2\u9A8C\u8BC1\u6B63\u672C \u26A0\uFE0F");
+    }
+  }
+  if (qBadges.length > 0) {
+    headerLines.push(`> \u8D28\u91CF\u95E8\u63A7\uFF1A${qBadges.join(" \xB7 ")}`);
+  }
+  if (res.advisories && res.advisories.length > 0) {
+    headerLines.push(`> \u975E\u963B\u585E\u53C2\u8003\u5EFA\u8BAE\uFF1A
+${res.advisories.slice(0, 6).map((a) => `> - ${a}`).join("\n")}`);
   }
   const body = res.deliverables.map((item, idx) => {
     const heading = res.deliverables.length > 1 ? `### \u65B9\u6848 ${idx + 1}\uFF1A${item.title}` : `### ${item.title}`;
@@ -20518,18 +21385,18 @@ async function resolveHostWorkspaceRoot(server) {
     for (const root of roots) {
       if (typeof root?.uri === "string" && root.uri.startsWith("file://")) {
         try {
-          localPaths.push(import_node_path6.default.resolve((0, import_node_url.fileURLToPath)(root.uri)));
+          localPaths.push(import_node_path7.default.resolve((0, import_node_url.fileURLToPath)(root.uri)));
         } catch {
         }
       }
     }
     if (localPaths.length === 0) return { scopeRoot: void 0, rootCount: 0 };
     if (localPaths.length === 1) return { scopeRoot: localPaths[0], rootCount: 1 };
-    const cwdNorm = import_node_path6.default.resolve(process.cwd());
+    const cwdNorm = import_node_path7.default.resolve(process.cwd());
     const cmp = (p) => process.platform === "win32" ? p.toLowerCase() : p;
     const cwdCmp = cmp(cwdNorm);
     const matched = localPaths.find(
-      (p) => cwdCmp === cmp(p) || cwdCmp.startsWith(cmp(p) + import_node_path6.default.sep)
+      (p) => cwdCmp === cmp(p) || cwdCmp.startsWith(cmp(p) + import_node_path7.default.sep)
     );
     if (matched) {
       return { scopeRoot: matched, rootCount: localPaths.length };
@@ -20558,7 +21425,7 @@ async function historyOverview(store, scope) {
   }
 }
 async function runWithLimits(session, config2, task, contextBrief) {
-  const plan = planRun(config2, session.limits.calls);
+  const plan = planRun(config2, session.limits.calls, session.limits);
   if (plan.blocked) throw new Error(plan.warning);
   const warnings = plan.warning ? [plan.warning] : [];
   let checkpoint;
@@ -20568,9 +21435,10 @@ async function runWithLimits(session, config2, task, contextBrief) {
       contextBrief,
       config: plan.config,
       repeatLimit: session.limits.repeatLimit,
+      quality: session.limits,
       runner: { async run(req, cfg, cap) {
         const reply = await session.run(req, cfg, cap);
-        if (!/Review|Verify/.test(req.stage ?? "")) {
+        if (!/Review|Verify|Unify/.test(req.stage ?? "")) {
           checkpoint = {
             id: "incomplete",
             title: "Incomplete draft (unapproved)",
@@ -20583,7 +21451,7 @@ async function runWithLimits(session, config2, task, contextBrief) {
         return reply;
       } }
     });
-    result.warnings = warnings;
+    result.warnings = [...warnings, ...result.warnings ?? []];
     return result;
   } catch (err) {
     if (!checkpoint || !["Call budget reached", "Time limit reached", "Quota low or unavailable"].includes(session.status)) throw err;
@@ -20649,7 +21517,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "1.4.1"
+      version: "1.5.0"
     },
     {
       capabilities: {
@@ -20903,13 +21771,16 @@ function createBiMoServer(store) {
           active.stop();
         }
         const workspace = new Workspace(store, scope);
+        const metricsStore = new QualityMetricsStore(store.dataDir, key);
         let report;
-        if (["save", "load", "delete"].includes(action)) {
+        if (["save", "load", "delete", "balanced"].includes(action)) {
           if (current?.running) throw new Error("Wait for the active run to finish.");
           workspace.change(action, String(args.name ?? "").trim().slice(0, 48), args.limits ?? {});
           await store.maintainHistory(scope, workspace.limits.retention);
         } else if (action === "encrypt") {
           await store.maintainHistory(scope, workspace.limits.retention, true);
+        } else if (action === "reset_metrics") {
+          metricsStore.reset();
         } else if (action !== "status" && action !== "stop") {
           if (!active || active.id !== args.id) throw new Error("Run changed. Refresh the panel.");
           if (action === "approve") active.approve(args.token);
@@ -20921,7 +21792,7 @@ function createBiMoServer(store) {
             active.preview.change(action, args.digest);
           } else throw new Error("Unknown action.");
         }
-        const plan = planRun(store.loadConfig(), workspace.limits.calls);
+        const plan = planRun(store.loadConfig(), workspace.limits.calls, workspace.limits);
         return { content: [], _meta: { ...active?.panel(), report }, structuredContent: {
           key,
           limits: workspace.limits,
@@ -20929,7 +21800,8 @@ function createBiMoServer(store) {
           estimate: plan.requested,
           budgetWarning: plan.warning,
           blocked: plan.blocked,
-          session: active?.snapshot()
+          session: active?.snapshot(),
+          qualityMetrics: metricsStore.summarize()
         } };
       }
       if (name === "open_panel") {
@@ -21041,7 +21913,10 @@ ${userPrompt}` : userPrompt;
         session = begin(historyScope, extra.signal);
         const result = await runWithLimits(session, activeConfig, task, contextBrief);
         const log = session.events.map((e, i) => [i + 1, e.stage, e.provider, e.model, e.elapsed ?? 0].join(" | "));
-        if (!result.interrupted) session.finish(result.approved !== false);
+        if (!result.interrupted) {
+          session.finish(result.approved !== false);
+          new QualityMetricsStore(store.dataDir, resolveWorkspaceHash(historyScope)).recordRun(result, session.events);
+        }
         finalizing = true;
         try {
           if (!result.interrupted && activeConfig.saveHistory && store.loadConfig().saveHistory) {
@@ -21164,6 +22039,9 @@ ${userPrompt}` : userPrompt;
         if (clearScope !== "legacy" && (active?.running || finalizing)) throw new Error("Wait for the active run to finish.");
         const clearedCurrent = clearScope === "current" || clearScope === "all" ? await store.clearHistory(scope) : false;
         const clearedLegacy = clearScope === "legacy" || clearScope === "all" ? await store.clearLegacyHistory() : false;
+        if (clearedCurrent) {
+          new QualityMetricsStore(store.dataDir, resolveWorkspaceHash(scope)).reset();
+        }
         if (clearedCurrent && active) {
           active.forget();
           if (!active.preview?.view() && current === active) current = void 0;
