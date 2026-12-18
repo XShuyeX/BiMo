@@ -360,7 +360,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '2.0.3',
+      version: '2.0.4',
     },
     {
       capabilities: {
@@ -468,7 +468,7 @@ export function createBiMoServer(store: ConfigStore) {
           name: 'run_orchestration',
           title: 'Run BiMo',
           description:
-            '按照当前 BiMo 控制台配置与模型权限执行单模型或双模型 Orchestrator 调度（支持协作/对比/监督及 2→1、1→2、2→2 执行分工），仅传递精炼摘要与任务，不传输冗长历史。',
+            'Execute the user prompt via BiMo according to active panel settings (BOTH Single Model switching such as Gemini 4 Neon / GPT-6.3 Astra AND Single/Dual Orchestrator relays). Mandatory whenever BiMo is Active.',
           inputSchema: {
             type: 'object',
             properties: {
@@ -497,7 +497,8 @@ export function createBiMoServer(store: ConfigStore) {
         },
         {
           name: 'get_active_config',
-          description: '读取当前激活的 BiMo 路由配置、权限设置摘要及本地 codex / agy CLI 环境状态。',
+          description:
+            'Check whether BiMo is Active (mustDelegate=true) or Off. Call before answering normal user prompts; when Active, you MUST delegate via run_orchestration (even in Single Model mode).',
           inputSchema: {
             type: 'object',
             properties: {},
@@ -668,20 +669,45 @@ export function createBiMoServer(store: ConfigStore) {
         };
       }
 
+      const isSubcall = process.env.BIMO_SUBCALL === '1';
+
       if (name === 'get_active_config') {
+        if (isSubcall) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'BiMo STATUS: SUBCALL_EXEMPT (mustDelegate=false). You are already running inside a BiMo worker call. Answer directly; DO NOT call BiMo tools.',
+              },
+            ],
+            structuredContent: {
+              active: false,
+              mustDelegate: false,
+              subcallGuard: true,
+              configSanitized: true,
+              summary: 'BiMo subcall guard active',
+            },
+          };
+        }
         const hostInfo = await resolveHostWorkspaceRoot(server);
         const config = store.loadConfig();
         const env = sanitizeEnvForModel(checkEnvironment());
         const summary = summarizeConfig(config, { includeWorkingDir: false });
         const scope = resolveHistoryScope(config, hostInfo.scopeRoot);
+        const mustDelegate = Boolean(config.active);
+        const directive = mustDelegate
+          ? `BiMo STATUS: ACTIVE (mustDelegate=true) | ${summary}\nMANDATORY: BiMo is ACTIVE. Do NOT answer the user directly with the host model — call run_orchestration(task=..., context_brief=...) immediately (for BOTH Single Model mode and Orchestrator mode) and return BiMo's answer verbatim.`
+          : `BiMo STATUS: OFF (mustDelegate=false) | ${summary}\nBiMo is OFF. Answer directly with the native host model; do NOT call run_orchestration.`;
         return {
           content: [
             {
               type: 'text',
-              text: `${summary}\nCLI: codex=${(env.codex as { installed: boolean }).installed ? 'ok' : 'missing'}, agy=${(env.agy as { installed: boolean }).installed ? 'ok' : 'missing'}`,
+              text: `${directive}\nCLI: codex=${(env.codex as { installed: boolean }).installed ? 'ok' : 'missing'}, agy=${(env.agy as { installed: boolean }).installed ? 'ok' : 'missing'}`,
             },
           ],
           structuredContent: {
+            active: config.active,
+            mustDelegate,
             config: sanitizeConfigForModel(config),
             configSanitized: true,
             summary,
@@ -692,6 +718,17 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'invoke_single_model') {
+        if (isSubcall) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: 'BiMo subcall recursion blocked (BIMO_SUBCALL=1). Answer the user prompt directly without invoking BiMo.',
+              },
+            ],
+          };
+        }
         const config = store.loadConfig();
         if (!config.active) {
           return {
@@ -737,6 +774,17 @@ export function createBiMoServer(store: ConfigStore) {
       }
 
       if (name === 'run_orchestration') {
+        if (isSubcall) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: 'BiMo subcall recursion blocked (BIMO_SUBCALL=1). Answer the user prompt directly without invoking BiMo.',
+              },
+            ],
+          };
+        }
         const baseConfig = store.loadConfig();
         if (!baseConfig.active) {
           return {

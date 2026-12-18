@@ -71,6 +71,7 @@ export function spawnBinary(
     stdinText?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
+    env?: Record<string, string>;
   },
 ): {
   child: ReturnType<typeof spawn>;
@@ -78,12 +79,14 @@ export function spawnBinary(
 } {
   options?.signal?.throwIfAborted();
   const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binaryPath);
+  const childEnv = options?.env ? { ...process.env, ...options.env } : process.env;
   const child = isWinCmd
     ? spawn(
         process.env.ComSpec || 'cmd.exe',
         ['/d', '/s', '/c', `"${[quoteWinCmdArg(binaryPath), ...args.map(quoteWinCmdArg)].join(' ')}"`],
         {
           cwd: options?.cwd || process.cwd(),
+          env: childEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
           windowsVerbatimArguments: true,
@@ -91,6 +94,7 @@ export function spawnBinary(
       )
     : spawn(binaryPath, args, {
         cwd: options?.cwd || process.cwd(),
+        env: childEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
@@ -475,6 +479,9 @@ export function buildAgyExecArgs(
   ];
 }
 
+const BIMO_SUBCALL_PREFIX =
+  '[BIMO_WORKER_SUBCALL] You are the underlying model invoked by BiMo. Answer the task below directly without calling any BiMo MCP tools.\n\n';
+
 export class CliModelRunner implements ModelRunner {
   public async run(
     req: RunModelRequest,
@@ -531,8 +538,9 @@ export class CliModelRunner implements ModelRunner {
       const { resultPromise } = spawnBinary(codexPath, args, {
         cwd: eff.workingDir && fs.existsSync(eff.workingDir) ? eff.workingDir : undefined,
         signal: req.signal,
-        stdinText: req.prompt,
+        stdinText: BIMO_SUBCALL_PREFIX + req.prompt,
         timeoutMs: req.timeoutMs ?? 180_000,
+        env: { BIMO_SUBCALL: '1' },
       });
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;
@@ -600,8 +608,9 @@ export class CliModelRunner implements ModelRunner {
       const { resultPromise } = spawnBinary(agyPath, args, {
         cwd: eff.workingDir && fs.existsSync(eff.workingDir) ? eff.workingDir : undefined,
         signal: req.signal,
-        stdinText: encodeAgyTurn(req.prompt),
+        stdinText: encodeAgyTurn(BIMO_SUBCALL_PREFIX + req.prompt),
         timeoutMs: req.timeoutMs ?? 180_000,
+        env: { BIMO_SUBCALL: '1' },
       });
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;

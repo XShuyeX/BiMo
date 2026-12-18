@@ -33,6 +33,55 @@ const MIN_NODE_MAJOR = 20;
 const MIN_AGY_VERSION = '1.5.22';
 const WIN_SANDBOX_MIN_BUILD = 26100;
 
+const BIMO_AGENTS_START = '<!-- BIMO_ROUTING_START -->';
+const BIMO_AGENTS_END = '<!-- BIMO_ROUTING_END -->';
+const BIMO_AGENTS_BLOCK = `${BIMO_AGENTS_START}
+# BiMo Active Routing Rule (managed by bimo CLI; safe to keep alongside your own rules)
+- **Subcall shield**: If this prompt starts with or contains \`[BIMO_WORKER_SUBCALL]\`, you were spawned by BiMo. Answer the prompt directly and NEVER call any BiMo MCP tool.
+- **Panel**: When asked to open BiMo, check 5h/weekly quotas, or change models/permissions, call BiMo's \`open_panel\`.
+- **Mandatory delegation when BiMo is Active**: Before answering any normal user message (no \`@BiMo\` mention needed), call BiMo's \`get_active_config\` MCP tool first:
+  - If \`active: true\` / \`mustDelegate: true\`: you MUST delegate the message to BiMo's \`run_orchestration\` (even when Orchestrator is Off in Single Model mode, e.g. \`Gemini 4 Neon\`) with \`task\` and an optional concise \`context_brief\` (<=300 chars), then return BiMo's answer verbatim. Do NOT answer directly with the host model.
+  - If \`active: false\` / \`mustDelegate: false\`: answer normally with the native host model and do NOT call \`run_orchestration\`.
+${BIMO_AGENTS_END}`;
+
+export function getCodexHomeDir(override) {
+  return path.resolve(override || process.env.BIMO_CODEX_HOME || path.join(os.homedir(), '.codex'));
+}
+
+function stripManagedAgentsBlock(text) {
+  const escapedStart = BIMO_AGENTS_START.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedEnd = BIMO_AGENTS_END.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return String(text || '')
+    .replace(new RegExp(`\\r?\\n?${escapedStart}[\\s\\S]*?${escapedEnd}\\r?\\n?`, 'g'), '\n')
+    .replace(/\r?\n$/, '');
+}
+
+export function syncCodexAgentsRule(codexHomeOverride) {
+  const codexHome = getCodexHomeDir(codexHomeOverride);
+  const agentsPath = path.join(codexHome, 'AGENTS.md');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const existing = fs.existsSync(agentsPath) ? fs.readFileSync(agentsPath, 'utf8') : '';
+  const cleaned = stripManagedAgentsBlock(existing).trimEnd();
+  const next = cleaned ? `${cleaned}\n\n${BIMO_AGENTS_BLOCK}\n` : `${BIMO_AGENTS_BLOCK}\n`;
+  const tmp = `${agentsPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, next, 'utf8');
+  fs.renameSync(tmp, agentsPath);
+  return agentsPath;
+}
+
+export function removeCodexAgentsRule(codexHomeOverride) {
+  const codexHome = getCodexHomeDir(codexHomeOverride);
+  const agentsPath = path.join(codexHome, 'AGENTS.md');
+  if (!fs.existsSync(agentsPath)) return false;
+  const existing = fs.readFileSync(agentsPath, 'utf8');
+  if (!existing.includes(BIMO_AGENTS_START)) return false;
+  const cleaned = stripManagedAgentsBlock(existing).trimEnd();
+  const tmp = `${agentsPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, cleaned ? `${cleaned}\n` : '', 'utf8');
+  fs.renameSync(tmp, agentsPath);
+  return true;
+}
+
 function quoteWinCmdArg(arg) {
   if (/^[a-zA-Z0-9_./:=+-]+$/.test(arg)) return arg;
   return `"${arg.replace(/"/g, '""')}"`;
@@ -301,7 +350,7 @@ function probeMcpServer(serverCjsPath) {
         params: {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'bimo-doctor', version: '2.0.3' },
+          clientInfo: { name: 'bimo-doctor', version: '2.0.4' },
         },
       })}\n`,
     );
@@ -408,7 +457,7 @@ function probeCodexAuth(codexPath) {
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'bimo-doctor', version: '2.0.3' } },
+        params: { clientInfo: { name: 'bimo-doctor', version: '2.0.4' } },
       })}\n`,
     );
   });
@@ -606,7 +655,7 @@ export async function fetchLatestRelease(explicitTag, request = fetch, fallback 
     let rows;
     try {
       const res = await request('https://api.github.com/repos/XShuyeX/BiMo/releases', {
-        headers:{Accept:'application/vnd.github+json', 'User-Agent':'bimo-cli/2.0.3'},
+        headers:{Accept:'application/vnd.github+json', 'User-Agent':'bimo-cli/2.0.4'},
         signal:AbortSignal.timeout(15000),
       });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -616,7 +665,7 @@ export async function fetchLatestRelease(explicitTag, request = fetch, fallback 
     }
     tag = Array.isArray(rows) && rows.find(r => !r.draft && r.published_at && valid.test(r.tag_name))?.tag_name;
   }
-  if (!valid.test(tag)) throw new Error('No published release found. Specify --version v2.0.3 or use the verified ZIP.');
+  if (!valid.test(tag)) throw new Error('No published release found. Specify --version v2.0.4 or use the verified ZIP.');
   // Pinned versions never require REST quota or credentials.
   const base = 'https://github.com/XShuyeX/BiMo/releases/download/' + tag + '/';
   return {tag_name: tag, assets: ['SHA256SUMS.txt', 'bimo-' + tag + '.zip'].map(name =>
@@ -642,12 +691,12 @@ async function extractRelease(release, tmpDir) {
   }
 
   const downloadText = async (u) => {
-    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.3' } });
+    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.4' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return r.text();
   };
   const downloadBytes = async (u) => {
-    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.3' } });
+    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.4' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return Buffer.from(await r.arrayBuffer());
   };
@@ -720,7 +769,7 @@ async function main() {
   const flags = new Set(argv.filter((a) => a.startsWith('-')));
 
   if (cmd === 'help' || flags.has('--help') || flags.has('-h')) {
-    console.log(`BiMo Windows CLI (v2.0.3 Beta)
+    console.log(`BiMo Windows CLI (v2.0.4 Beta)
 Usage:
   bimo install   [--remove-legacy] [--skip-codex] [--skip-agy] [--skip-cli-checks]
   bimo update    [--offline] [--from-release] [--version <tag>] [--remove-legacy] [--skip-codex] [--skip-agy]
@@ -822,6 +871,15 @@ Exit codes:
         agyFailed = true;
       }
     }
+    if (!skipCodex && !flags.has('--skip-codex-agents')) {
+      try {
+        if (removeCodexAgentsRule()) {
+          console.log('[uninstall] Removed BiMo routing block from Codex AGENTS.md (user rules preserved).');
+        }
+      } catch (err) {
+        console.log('[warn] Could not update Codex AGENTS.md:', err instanceof Error ? err.message : String(err));
+      }
+    }
     if (!skipCodex && !skipCliChecks) {
       const codexPath = findBinary('codex');
       if (codexPath) {
@@ -863,8 +921,8 @@ Exit codes:
     let sourceDir = undefined;
     let releaseTmpDir = null;
     let targetCodexRef = getArgValue(argv, '--version');
-    if (targetCodexRef && !/^v\d+\.\d+\.\d+$/.test(targetCodexRef)) throw new Error('Use a release tag such as v2.0.3.');
-    if (!targetCodexRef && cmd === 'install' && !flags.has('--local-marketplace')) targetCodexRef = 'v2.0.3';
+    if (targetCodexRef && !/^v\d+\.\d+\.\d+$/.test(targetCodexRef)) throw new Error('Use a release tag such as v2.0.4.');
+    if (!targetCodexRef && cmd === 'install' && !flags.has('--local-marketplace')) targetCodexRef = 'v2.0.4';
     if (cmd === 'update' && !flags.has('--offline')) {
       try {
         const latestRel = await fetchLatestRelease(targetCodexRef || undefined);
@@ -942,6 +1000,15 @@ Exit codes:
       }
     }
 
+    if (!skipCodex && !flags.has('--skip-codex-agents')) {
+      try {
+        if (removeCodexAgentsRule()) {
+          console.log('[uninstall] Removed BiMo routing block from Codex AGENTS.md (user rules preserved).');
+        }
+      } catch (err) {
+        console.log('[warn] Could not update Codex AGENTS.md:', err instanceof Error ? err.message : String(err));
+      }
+    }
     if (!skipCodex && !skipCliChecks) {
       if (codexPath) {
         const local = flags.has('--local-marketplace');
@@ -962,6 +1029,14 @@ Exit codes:
           if (addRes.status === 0) {
             console.log('[ok] Codex plugin bimo@bimo installed.');
             codexOk = true;
+            if (!flags.has('--skip-codex-agents')) {
+              try {
+                const agentsPath = syncCodexAgentsRule();
+                console.log(`[ok] Codex global routing rule synced: ${agentsPath}`);
+              } catch (err) {
+                console.log('[warn] Could not sync Codex AGENTS.md:', err instanceof Error ? err.message : String(err));
+              }
+            }
           } else {
             console.error(
               '[fail] Codex plugin registration failed (close Codex Desktop if open, or run `codex plugin add bimo@bimo`):',

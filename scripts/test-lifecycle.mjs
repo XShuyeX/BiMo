@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { removeCodexAgentsRule, syncCodexAgentsRule } from '../bin/bimo.mjs';
 import {
   MANAGED_MARKER_FILE,
   UnsafePathError,
@@ -150,6 +151,23 @@ try {
   const recoverRes = runCli(['rollback', '--skip-codex'], isoEnv);
   assert.equal(recoverRes.status, 0);
   verifyInstalledFiles(installDir);
+
+  // 10. Codex AGENTS.md managed routing block sync/remove preserves existing user rules
+  const mockCodexHome = path.join(tmpRoot, 'codex-home-agents');
+  fs.mkdirSync(mockCodexHome, { recursive: true });
+  const userRules = '# User Custom Codex Rules\n1. Never flatter the user.\n2. Check logic flaws.\n';
+  const agentsFile = path.join(mockCodexHome, 'AGENTS.md');
+  fs.writeFileSync(agentsFile, userRules, 'utf8');
+  syncCodexAgentsRule(mockCodexHome);
+  syncCodexAgentsRule(mockCodexHome); // idempotent repeat sync
+  const afterSync = fs.readFileSync(agentsFile, 'utf8');
+  assert.ok(afterSync.includes('Never flatter the user.'), 'User AGENTS.md rules must remain intact');
+  assert.equal(afterSync.match(/BIMO_ROUTING_START/g)?.length, 1, 'Managed block must not duplicate on re-sync');
+  assert.ok(afterSync.includes('mustDelegate: true'), 'Managed block must include active routing directive');
+  assert.equal(removeCodexAgentsRule(mockCodexHome), true);
+  const afterRemove = fs.readFileSync(agentsFile, 'utf8');
+  assert.ok(afterRemove.includes('Never flatter the user.'), 'User AGENTS.md rules must remain after removal');
+  assert.ok(!afterRemove.includes('BIMO_ROUTING_START'), 'Managed block must be cleanly removed');
 
   console.log('[PASS] Isolated Windows CLI install, SHA-256 verify, backup, rollback, and uninstall lifecycle tests');
 } finally {

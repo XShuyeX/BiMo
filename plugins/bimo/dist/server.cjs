@@ -9056,17 +9056,20 @@ function quoteWinCmdArg(arg) {
 function spawnBinary(binaryPath, args, options) {
   options?.signal?.throwIfAborted();
   const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
+  const childEnv = options?.env ? { ...process.env, ...options.env } : process.env;
   const child = isWinCmd ? (0, import_node_child_process3.spawn)(
     process.env.ComSpec || "cmd.exe",
     ["/d", "/s", "/c", `"${[quoteWinCmdArg(binaryPath), ...args.map(quoteWinCmdArg)].join(" ")}"`],
     {
       cwd: options?.cwd || process.cwd(),
+      env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       windowsVerbatimArguments: true
     }
   ) : (0, import_node_child_process3.spawn)(binaryPath, args, {
     cwd: options?.cwd || process.cwd(),
+    env: childEnv,
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
     shell: false
@@ -9299,6 +9302,7 @@ function buildAgyExecArgs(resolvedModel, effort, config2) {
     "stream-json"
   ];
 }
+var BIMO_SUBCALL_PREFIX = "[BIMO_WORKER_SUBCALL] You are the underlying model invoked by BiMo. Answer the task below directly without calling any BiMo MCP tools.\n\n";
 var CliModelRunner = class {
   async run(req, config2, ceilingConfig) {
     if (!config2.active || ceilingConfig && !ceilingConfig.active) {
@@ -9344,8 +9348,9 @@ var CliModelRunner = class {
       const { resultPromise } = spawnBinary(codexPath, args, {
         cwd: eff.workingDir && import_node_fs4.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
         signal: req.signal,
-        stdinText: req.prompt,
-        timeoutMs: req.timeoutMs ?? 18e4
+        stdinText: BIMO_SUBCALL_PREFIX + req.prompt,
+        timeoutMs: req.timeoutMs ?? 18e4,
+        env: { BIMO_SUBCALL: "1" }
       });
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;
@@ -9405,8 +9410,9 @@ var CliModelRunner = class {
       const { resultPromise } = spawnBinary(agyPath, args, {
         cwd: eff.workingDir && import_node_fs4.default.existsSync(eff.workingDir) ? eff.workingDir : void 0,
         signal: req.signal,
-        stdinText: encodeAgyTurn(req.prompt),
-        timeoutMs: req.timeoutMs ?? 18e4
+        stdinText: encodeAgyTurn(BIMO_SUBCALL_PREFIX + req.prompt),
+        timeoutMs: req.timeoutMs ?? 18e4,
+        env: { BIMO_SUBCALL: "1" }
       });
       const { stdout, stderr, exitCode } = await resultPromise;
       const durationMs = Date.now() - started;
@@ -21613,7 +21619,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "2.0.3"
+      version: "2.0.4"
     },
     {
       capabilities: {
@@ -21721,7 +21727,7 @@ function createBiMoServer(store) {
         {
           name: "run_orchestration",
           title: "Run BiMo",
-          description: "\u6309\u7167\u5F53\u524D BiMo \u63A7\u5236\u53F0\u914D\u7F6E\u4E0E\u6A21\u578B\u6743\u9650\u6267\u884C\u5355\u6A21\u578B\u6216\u53CC\u6A21\u578B Orchestrator \u8C03\u5EA6\uFF08\u652F\u6301\u534F\u4F5C/\u5BF9\u6BD4/\u76D1\u7763\u53CA 2\u21921\u30011\u21922\u30012\u21922 \u6267\u884C\u5206\u5DE5\uFF09\uFF0C\u4EC5\u4F20\u9012\u7CBE\u70BC\u6458\u8981\u4E0E\u4EFB\u52A1\uFF0C\u4E0D\u4F20\u8F93\u5197\u957F\u5386\u53F2\u3002",
+          description: "Execute the user prompt via BiMo according to active panel settings (BOTH Single Model switching such as Gemini 4 Neon / GPT-6.3 Astra AND Single/Dual Orchestrator relays). Mandatory whenever BiMo is Active.",
           inputSchema: {
             type: "object",
             properties: {
@@ -21750,7 +21756,7 @@ function createBiMoServer(store) {
         },
         {
           name: "get_active_config",
-          description: "\u8BFB\u53D6\u5F53\u524D\u6FC0\u6D3B\u7684 BiMo \u8DEF\u7531\u914D\u7F6E\u3001\u6743\u9650\u8BBE\u7F6E\u6458\u8981\u53CA\u672C\u5730 codex / agy CLI \u73AF\u5883\u72B6\u6001\u3002",
+          description: "Check whether BiMo is Active (mustDelegate=true) or Off. Call before answering normal user prompts; when Active, you MUST delegate via run_orchestration (even in Single Model mode).",
           inputSchema: {
             type: "object",
             properties: {}
@@ -21918,21 +21924,45 @@ function createBiMoServer(store) {
           structuredContent: safeState
         };
       }
+      const isSubcall = process.env.BIMO_SUBCALL === "1";
       if (name === "get_active_config") {
+        if (isSubcall) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "BiMo STATUS: SUBCALL_EXEMPT (mustDelegate=false). You are already running inside a BiMo worker call. Answer directly; DO NOT call BiMo tools."
+              }
+            ],
+            structuredContent: {
+              active: false,
+              mustDelegate: false,
+              subcallGuard: true,
+              configSanitized: true,
+              summary: "BiMo subcall guard active"
+            }
+          };
+        }
         const hostInfo = await resolveHostWorkspaceRoot(server);
         const config2 = store.loadConfig();
         const env = sanitizeEnvForModel(checkEnvironment());
         const summary = summarizeConfig(config2, { includeWorkingDir: false });
         const scope = resolveHistoryScope(config2, hostInfo.scopeRoot);
+        const mustDelegate = Boolean(config2.active);
+        const directive = mustDelegate ? `BiMo STATUS: ACTIVE (mustDelegate=true) | ${summary}
+MANDATORY: BiMo is ACTIVE. Do NOT answer the user directly with the host model \u2014 call run_orchestration(task=..., context_brief=...) immediately (for BOTH Single Model mode and Orchestrator mode) and return BiMo's answer verbatim.` : `BiMo STATUS: OFF (mustDelegate=false) | ${summary}
+BiMo is OFF. Answer directly with the native host model; do NOT call run_orchestration.`;
         return {
           content: [
             {
               type: "text",
-              text: `${summary}
+              text: `${directive}
 CLI: codex=${env.codex.installed ? "ok" : "missing"}, agy=${env.agy.installed ? "ok" : "missing"}`
             }
           ],
           structuredContent: {
+            active: config2.active,
+            mustDelegate,
             config: sanitizeConfigForModel(config2),
             configSanitized: true,
             summary,
@@ -21942,6 +21972,17 @@ CLI: codex=${env.codex.installed ? "ok" : "missing"}, agy=${env.agy.installed ? 
         };
       }
       if (name === "invoke_single_model") {
+        if (isSubcall) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "BiMo subcall recursion blocked (BIMO_SUBCALL=1). Answer the user prompt directly without invoking BiMo."
+              }
+            ]
+          };
+        }
         const config2 = store.loadConfig();
         if (!config2.active) {
           return {
@@ -21985,6 +22026,17 @@ ${userPrompt}` : userPrompt;
         };
       }
       if (name === "run_orchestration") {
+        if (isSubcall) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "BiMo subcall recursion blocked (BIMO_SUBCALL=1). Answer the user prompt directly without invoking BiMo."
+              }
+            ]
+          };
+        }
         const baseConfig = store.loadConfig();
         if (!baseConfig.active) {
           return {

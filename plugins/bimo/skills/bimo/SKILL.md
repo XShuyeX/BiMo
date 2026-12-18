@@ -8,18 +8,18 @@ description: >-
   quotas for both subscriptions.
 ---
 
-# BiMo 双模型协作指南
+# BiMo 双模型路由与协作指南
 
 ## 何时调用
 
-- 用户要求**打开 BiMo 控制台**、查看两份订阅的 **5 小时 / 周额度**、调整模型/档位或**模型权限设置**时：调用 MCP 工具 `bimo_bimo` 的 `open_panel`。
-- 仅当用户消息附带了 `BiMo` 路由上下文（且不是 `BiMo: Off`）或用户明确要求使用 BiMo 协作/对比/监督/接力时：
-  1. 先调用 `get_active_config` 确认 `active === true` 以及当前模型、档位与权限配置。若 `active === false`，直接走原生对话，不要调用 `run_orchestration`。
-  2. 将当前聊天精简为 **≤300 字的 `context_brief`**（绝不传递冗长整段历史），连同当前 `task` 传给 `run_orchestration`。
-  3. BiMo 2.0.0 支持 **Single (`1→1` 任意模型互调动态接力)** 与 **Dual (`Auto` 根据提示词自动路由 `Collaborate A+B↔C` / `Compare A↔a vs B↔b` / `Supervise A 👁 B↔b`)**，全部不设固定轮次上限并支持运行中 `Interject` 中途插话。
+1. **防递归例外**：若当前提示词包含 `[BIMO_WORKER_SUBCALL]`，你是 BiMo 调起的底层执行模型，**不要调用任何 BiMo MCP 工具**，直接回答任务。
+2. **面板操作**：用户要求**打开 BiMo 控制台**、查看两份订阅的 **5 小时 / 周额度**、切换模型/档位或**模型权限设置**时，调用 MCP 工具 `open_panel`。
+3. **Active 自动全量委派（无需 `@BiMo` 或口令）**：收到正常用户问题时先调用 `get_active_config`：
+   - 当 `active === true`（`mustDelegate === true`）：**无论是 Orchestrator 关闭（常态单模型，如 `Gemini 4 Neon`）还是 Orchestrator 开启（Single `1→1` / Dual）**，都必须将 `task`（及最多 300 字符的 `context_brief`）交给 `run_orchestration` 执行，并将 BiMo 的交付结果忠实转达给用户，绝不绕过 BiMo 直接作答。
+   - 当 `active === false`（`mustDelegate === false`）：直接按宿主原生对话回答，不要调用 `run_orchestration`。
 
 ## 降级协同原则
 
-若某侧 CLI 暂时不可用而用户在 Antigravity 内需要完成双模型协作：
-- GPT 侧通过 `invoke_single_model(provider="gpt", ...)` 调用本地 `codex`（遵循当前权限设置）。
-- Gemini 侧由当前 Antigravity 宿主按约定模式对等完成（协作卡片融合 / 对比双份独立输出 / 监督按 `#1` 审查 `#2` 产出）。
+若某侧 CLI 暂时不可用且用户明确需要降级协作：
+- GPT 侧可通过 `invoke_single_model(provider="gpt", ...)` 调用本地 `codex`（受面板权限与 `Lock routing` 约束）。
+- Gemini 侧由当前 Antigravity 宿主按约定模式对等完成。

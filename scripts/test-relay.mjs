@@ -847,6 +847,51 @@ try {
     await autoSrv.close();
   }
   console.log('[PASS] v2.0.3 final reliability regressions (empty Collaborate DONE, 32k Single/Compare warn, late interject warn, Dual Auto preflight)');
+
+  // 11. v2.0.4 Active auto-routing directive & BIMO_SUBCALL recursion shield
+  const routeStore = new B.ConfigStore(path.join(tmpRoot, 'active-routing'));
+  routeStore.saveConfig(B.normalizeConfig({
+    active: true,
+    orchestratorEnabled: false,
+    normal: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'low' },
+  }));
+  const routeSrv = B.createBiMoServer(routeStore);
+  const [rcT, rsT] = InMemoryTransport.createLinkedPair();
+  await routeSrv.connect(rsT);
+  const routeCli = new Client({ name: 'active-route-test', version: '2.0.4' });
+  await routeCli.connect(rcT);
+  const prevSubcall = process.env.BIMO_SUBCALL;
+  try {
+    const activeInfo = await routeCli.callTool({ name: 'get_active_config', arguments: {} });
+    assert.equal(activeInfo.structuredContent.active, true);
+    assert.equal(activeInfo.structuredContent.mustDelegate, true);
+    assert.ok(activeInfo.content[0].text.includes('MANDATORY'), 'Active get_active_config must instruct mandatory delegation');
+
+    routeStore.saveConfig(B.normalizeConfig({ active: false, orchestratorEnabled: false }));
+    const offInfo = await routeCli.callTool({ name: 'get_active_config', arguments: {} });
+    assert.equal(offInfo.structuredContent.active, false);
+    assert.equal(offInfo.structuredContent.mustDelegate, false);
+
+    routeStore.saveConfig(B.normalizeConfig({ active: true, orchestratorEnabled: false }));
+    process.env.BIMO_SUBCALL = '1';
+    const subCfg = await routeCli.callTool({ name: 'get_active_config', arguments: {} });
+    assert.equal(subCfg.structuredContent.mustDelegate, false);
+    assert.equal(subCfg.structuredContent.subcallGuard, true);
+
+    const subRun = await routeCli.callTool({ name: 'run_orchestration', arguments: { task: 'recurse' } });
+    assert.equal(subRun.isError, true, 'BIMO_SUBCALL=1 must block recursive run_orchestration');
+    const subSingle = await routeCli.callTool({
+      name: 'invoke_single_model',
+      arguments: { provider: 'gpt', model: 'gpt-6.3-astra', prompt: 'recurse' },
+    });
+    assert.equal(subSingle.isError, true, 'BIMO_SUBCALL=1 must block recursive invoke_single_model');
+  } finally {
+    if (prevSubcall === undefined) delete process.env.BIMO_SUBCALL;
+    else process.env.BIMO_SUBCALL = prevSubcall;
+    await routeCli.close();
+    await routeSrv.close();
+  }
+  console.log('[PASS] v2.0.4 active auto-routing directive & BIMO_SUBCALL recursion shield');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

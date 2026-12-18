@@ -2,7 +2,7 @@
   <img src="plugins/bimo/assets/logo.svg" width="88" height="88" alt="BiMo Logo" />
 </p>
 
-<h1 align="center">BiMo (Windows Beta · v2.0.3)</h1>
+<h1 align="center">BiMo (Windows Beta · v2.0.4)</h1>
 
 <p align="center">
   <strong>Local-first SEP-1865 MCP App orchestrating ChatGPT Plus (Codex) &amp; Gemini Pro (Antigravity) on Windows using your existing CLI logins.</strong>
@@ -12,13 +12,13 @@
   <em>跨端双模型控制台（Windows Beta）：基于本机已登录的 Codex 与 Antigravity CLI 实现单模型切换、双模型协作/对比/监督、硬性权限上限控制与双订阅近实时额度监控。</em>
 </p>
 
-[Download v2.0.3 / 下载](https://github.com/XShuyeX/BiMo/releases/tag/v2.0.3) · [Windows setup / 安装与升级](chatgpt-desktop/SETUP.md) · [Security / 安全说明](SECURITY.md)
+[Download v2.0.4 / 下载](https://github.com/XShuyeX/BiMo/releases/tag/v2.0.4) · [Windows setup / 安装与升级](chatgpt-desktop/SETUP.md) · [Security / 安全说明](SECURITY.md)
 
 ## Quick start / 快速开始
 
-**Windows Beta · v2.0.3** requires Node.js 20+ and the CLI for each model you plan to use. Sign in to Codex and Antigravity for dual-model tasks. Git is required for change previews. This release is unsigned.
+**Windows Beta · v2.0.4** requires Node.js 20+ and the CLI for each model you plan to use. Sign in to Codex and Antigravity for dual-model tasks. Git is required for change previews. This release is unsigned.
 
-1. 下载 [Windows 安装程序](https://github.com/XShuyeX/BiMo/releases/download/v2.0.3/BiMo-Setup-2.0.3.exe) 或 [完整 ZIP](https://github.com/XShuyeX/BiMo/releases/download/v2.0.3/bimo-v2.0.3.zip)，按[指南](chatgpt-desktop/SETUP.md)核对 SHA-256。安装包不包含 Node.js、Codex 或 Antigravity。
+1. 下载 [Windows 安装程序](https://github.com/XShuyeX/BiMo/releases/download/v2.0.4/BiMo-Setup-2.0.4.exe) 或 [完整 ZIP](https://github.com/XShuyeX/BiMo/releases/download/v2.0.4/bimo-v2.0.4.zip)，按[指南](chatgpt-desktop/SETUP.md)核对 SHA-256。安装包不包含 Node.js、Codex 或 Antigravity。
 2. 双击 EXE，或将 ZIP 解压到固定目录，在该目录打开 PowerShell 并运行 `node bin/bimo.mjs install --local-marketplace`。请保留本地插件市场所在目录。
 3. 重启宿主并新建会话，输入“打开 BiMo 控制台”。先用只读模式测试，可切换 **Single (1→1)** 做同系/跨系动态接力，或切换 **Dual** 让 BiMo 根据提示词自动路由 **Collaborate / Compare / Supervise**。
 
@@ -115,10 +115,10 @@ From the extracted ZIP, install the bundled build with one command:
 node bin/bimo.mjs install --local-marketplace
 ```
 
-For a GitHub-backed Codex marketplace pinned to the v2.0.3 tag, use the verified release script:
+For a GitHub-backed Codex marketplace pinned to the v2.0.4 tag, use the verified release script:
 
 ```powershell
-powershell.exe -NoProfile -File .\scripts\install-windows.ps1 -Version v2.0.3
+powershell.exe -NoProfile -File .\scripts\install-windows.ps1 -Version v2.0.4
 ```
 
 ### 4. CLI Maintenance & Exit Codes
@@ -126,7 +126,7 @@ powershell.exe -NoProfile -File .\scripts\install-windows.ps1 -Version v2.0.3
 ```powershell
 node bin/bimo.mjs doctor                 # Independent Antigravity + Codex checks, Windows sandbox status, stdio MCP probe
 node bin/bimo.mjs doctor --skip-agy      # Verify Codex-only installations cleanly
-node bin/bimo.mjs update --from-release --version v2.0.3  # Download & SHA-256 verify full bimo-vX.Y.Z.zip package, backup + update both hosts
+node bin/bimo.mjs update --from-release --version v2.0.4  # Download & SHA-256 verify full bimo-vX.Y.Z.zip package, backup + update both hosts
 node bin/bimo.mjs rollback               # Restore latest Antigravity + Codex cache backup & pin marketplace ref
 node bin/bimo.mjs uninstall              # Ownership-guarded (.bimo-managed.json) removal of BiMo-managed files
 ```
