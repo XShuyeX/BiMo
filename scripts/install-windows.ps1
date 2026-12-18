@@ -1,14 +1,15 @@
 <#
 .SYNOPSIS
-  Safe Windows installer / updater for BiMo (v2.0.1 Windows Beta).
-  Defaults to pinned release v2.0.1 with SHA-256 verification before execution,
+  Safe Windows installer / updater for BiMo (v2.0.2 Windows Beta).
+  Defaults to pinned release v2.0.2 with SHA-256 verification before execution,
   uses a unique GUID temporary directory, checks every exit code, and forwards
   bimo CLI exit codes (0..5).
 #>
 param(
   [ValidateSet('install', 'update', 'rollback', 'uninstall', 'doctor')]
   [string]$Action = 'install',
-  [string]$Version = 'v2.0.1',
+  [Alias('Tag')]
+  [string]$Version = 'v2.0.2',
   [string]$Branch = '',
   [switch]$RemoveLegacy,
   [switch]$SkipCodex,
@@ -34,7 +35,7 @@ function Resolve-TargetTag([string]$Requested) {
   if ($Requested -ne 'latest') {
     return $Requested
   }
-  $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'bimo-installer/2.0.1' }
+  $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'bimo-installer/2.0.2' }
   $rels = @()
   try {
     $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/XShuyeX/BiMo/releases' -Headers $headers -UseBasicParsing -TimeoutSec 15
@@ -49,7 +50,7 @@ function Resolve-TargetTag([string]$Requested) {
       return [string]$release.tag_name
     }
   }
-  throw 'Release lookup unavailable. Specify -Version v2.0.1 or use the verified ZIP.'
+  throw 'Release lookup unavailable. Specify -Version v2.0.2 or use the verified ZIP.'
 }
 
 function Verify-ReleaseChecksums([string]$RepoDir, [string]$Tag, [string]$TempDir) {

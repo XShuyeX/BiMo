@@ -388,8 +388,11 @@ export function parseStructuredReviewVerdict(
   }
 
   // verdictRaw === 'REVISE'
-  if (blocking.length === 0 && severityGate !== 'strict') {
-    const promotedAdvisories = Array.from(new Set([...advisories, ...legacyIssues]));
+  const classifiedSet = new Set([...blockers, ...majors, ...minors, ...unverifiedClaims].map((s) => s.toLowerCase()));
+  const unclassifiedIssues = legacyIssues.filter((s) => !classifiedSet.has(s.toLowerCase()));
+
+  if (blocking.length === 0 && severityGate !== 'strict' && unclassifiedIssues.length === 0) {
+    const promotedAdvisories = Array.from(new Set(advisories));
     if (promotedAdvisories.length > 0) {
       return {
         verdict: 'PASS',
@@ -406,12 +409,15 @@ export function parseStructuredReviewVerdict(
     }
   }
 
-  const finalBlocking =
-    blocking.length > 0
-      ? blocking
-      : legacyIssues.length > 0
-        ? legacyIssues
-        : ['Reviewer requested revision'];
+  const finalBlocking = Array.from(
+    new Set(
+      unclassifiedIssues.length > 0 || blocking.length > 0
+        ? [...blocking, ...unclassifiedIssues]
+        : legacyIssues.length > 0
+          ? legacyIssues
+          : ['Reviewer requested revision'],
+    ),
+  );
 
   return {
     verdict: 'REVISE',

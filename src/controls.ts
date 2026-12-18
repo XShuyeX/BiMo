@@ -50,18 +50,18 @@ export function policy(raw: Partial<Policy> = {}): Policy {
 
 export function estimate(c: OrchestratorConfig, pol?: Partial<Policy>) {
   if (!c.orchestratorEnabled) return 1;
+  const q = pol ? normalizeQualityPolicy(pol) : undefined;
   let minCalls: number;
   if (c.orchestratorTopology === 'single') {
-    minCalls = 2; // Minimum 1 Planner + 1 Executor turn (relay continues until DONE / Max calls)
+    minCalls = 3; // Planner EXECUTE + Executor DONE + Planner DONE
   } else if (c.dualSelectionMode === 'compare') {
-    minCalls = 4; // Branch A (A->a) + Branch B (B->b)
+    minCalls = 6; // 3 x 2 isolated branches
   } else if (c.dualSelectionMode === 'supervise') {
-    minCalls = 3; // B->b + Supervisor A
+    minCalls = 4; // B->b 3 calls + Supervisor gate 1 call
   } else {
-    minCalls = 6; // Dual Collaborate A+B joint draft/synth/review + Executor C
+    minCalls = q && !q.finalOutputReview ? 6 : 11; // Joint plan/synth/review + Exec C (+ verify cycle)
   }
-  if (!pol) return minCalls;
-  const q = normalizeQualityPolicy(pol);
+  if (!q) return minCalls;
   if (needsUnifiedEditor(c, q)) {
     minCalls += 1 + (q.factVerification ? 1 : 0);
   }
