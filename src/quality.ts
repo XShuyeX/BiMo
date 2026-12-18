@@ -359,9 +359,13 @@ export function parseStructuredReviewVerdict(
     advisories = Array.from(new Set([...majors, ...minors]));
   }
 
+  const classifiedSet = new Set([...blockers, ...majors, ...minors, ...unverifiedClaims].map((s) => s.toLowerCase()));
+  const unclassifiedIssues = legacyIssues.filter((s) => !classifiedSet.has(s.toLowerCase()));
+
   if (verdictRaw === 'PASS') {
-    if (blocking.length > 0 || (severityGate === 'strict' && fixes.length > 0)) {
-      const merged = blocking.length > 0 ? blocking : fixes;
+    if (blocking.length > 0 || unclassifiedIssues.length > 0 || (severityGate === 'strict' && fixes.length > 0)) {
+      const combined = Array.from(new Set([...blocking, ...unclassifiedIssues]));
+      const merged = combined.length > 0 ? combined : fixes;
       return {
         verdict: 'REVISE',
         issues: merged,
@@ -388,8 +392,6 @@ export function parseStructuredReviewVerdict(
   }
 
   // verdictRaw === 'REVISE'
-  const classifiedSet = new Set([...blockers, ...majors, ...minors, ...unverifiedClaims].map((s) => s.toLowerCase()));
-  const unclassifiedIssues = legacyIssues.filter((s) => !classifiedSet.has(s.toLowerCase()));
 
   if (blocking.length === 0 && severityGate !== 'strict' && unclassifiedIssues.length === 0) {
     const promotedAdvisories = Array.from(new Set(advisories));

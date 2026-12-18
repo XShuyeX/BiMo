@@ -668,6 +668,185 @@ try {
   assert.equal(noFinalReviewRes.deliverables[0].content, 'c-direct-deliverable');
   assert.equal(noFinalReviewRes.factCheckPassed, undefined);
   console.log('[PASS] v2.0.2 reliability regressions (32k review window, honest factCheck, non-empty DONE, interject sync, finalReview toggle)');
+
+  // 10. v2.0.3 Final Reliability Patch regressions
+  // 10a: Collaborate empty DONE deliverable rejected (both with finalOutputReview:true returning ACCEPT & false)
+  const makeEmptyCRunner = () => ({
+    async run(req) {
+      if (req.stage === 'Relay execute') {
+        return { text: '<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"done"}<<<END_BIMO_HANDOFF>>>', durationMs: 1, resolvedModel: req.model };
+      }
+      if (req.stage === 'Joint plan' || req.stage === 'Synthesize') {
+        return { text: JSON.stringify({ stance: 'plan', plan: ['step1'], gptSubtasks: ['exec'], approved: true, finalAnswer: 'ACCEPT' }), durationMs: 1, resolvedModel: req.model };
+      }
+      const pid = req.prompt.match(/（版本 (prop_[a-f0-9]+)）/)?.[1] ?? '';
+      return { text: JSON.stringify({ proposalId: pid, agreed: true, edits: [], requiredChanges: [] }), durationMs: 1, resolvedModel: req.model };
+    },
+  });
+  const collabEmptyFinalOn = await B.runOrchestration({
+    task: 'empty collab exec with review',
+    config: collabCfg,
+    repeatLimit: 2,
+    quality: { finalOutputReview: true, unifiedEditor: false },
+    runner: makeEmptyCRunner(),
+  });
+  assert.equal(collabEmptyFinalOn.approved, false, 'Empty C DONE must not approve or output ACCEPT');
+  assert.notEqual(collabEmptyFinalOn.deliverables[0].content.trim(), 'ACCEPT');
+
+  const collabEmptyFinalOff = await B.runOrchestration({
+    task: 'empty collab exec no review',
+    config: collabCfg,
+    repeatLimit: 2,
+    quality: { finalOutputReview: false, unifiedEditor: false },
+    runner: makeEmptyCRunner(),
+  });
+  assert.equal(collabEmptyFinalOff.approved, false, 'Empty C DONE with finalOutputReview:false must not approve raw plan');
+  assert.ok(collabEmptyFinalOff.deliverables[0].content.includes('未产生有效交付件'));
+
+  // 10b: Single & Compare >32,000-char deliverable emit planner review truncation warnings
+  let single33kTurn = 0;
+  const single33k = await B.runOrchestration({
+    task: 'single > 32k truncation warning',
+    config: singleGptGpt,
+    runner: {
+      async run(req) {
+        if (req.stage === 'Relay plan') {
+          single33kTurn++;
+          if (single33kTurn === 1) return { text: JSON.stringify({ action: 'EXECUTE', plan: ['go'], instructionForExecutor: 'go' }), durationMs: 1, resolvedModel: req.model };
+          return { text: JSON.stringify({ action: 'DONE', finalAnswer: '' }), durationMs: 1, resolvedModel: req.model };
+        }
+        return { text: `${'X'.repeat(32500)}\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"big"}<<<END_BIMO_HANDOFF>>>`, durationMs: 1, resolvedModel: req.model };
+      },
+    },
+  });
+  assert.ok((single33k.warnings ?? []).some((w) => w.includes('32,000 chars') && w.includes('Relay')), 'Single >32k deliverable must warn');
+
+  const cmp33k = await B.runOrchestration({
+    task: 'compare > 32k truncation warning',
+    config: { ...compareCfg, permissions: singleGptGpt.permissions },
+    runner: {
+      async run(req) {
+        if (req.stage.endsWith('plan')) {
+          if (req.prompt.includes('status=DONE')) return { text: JSON.stringify({ action: 'DONE' }), durationMs: 1, resolvedModel: req.model };
+          return { text: JSON.stringify({ action: 'EXECUTE', plan: ['go'], instructionForExecutor: 'go' }), durationMs: 1, resolvedModel: req.model };
+        }
+        return { text: `${'Y'.repeat(32500)}\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"big"}<<<END_BIMO_HANDOFF>>>`, durationMs: 1, resolvedModel: req.model };
+      },
+    },
+  });
+  assert.ok((cmp33k.warnings ?? []).some((w) => w.includes('32,000 chars')), 'Compare >32k deliverable must warn');
+
+  // 10c: Late interjection during finalization emits transparent warning without inflating interjectionsApplied; Compare asymmetric note warns
+  const unappliedQueue = [];
+  const lateUnifyRes = await B.runOrchestration({
+    task: 'late note during finalize',
+    config: {
+      ...supCfg,
+      dualOrchestrator: {
+        ...supCfg.dualOrchestrator,
+        supervise: {
+          supervisor: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+          planner: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+          executor: { provider: 'gpt', model: 'gpt-6.1-terra', effort: 'medium' },
+        },
+      },
+    },
+    drainInterjections: () => unappliedQueue.splice(0, unappliedQueue.length),
+    quality: { unifiedEditor: true, factVerification: false },
+    runner: {
+      async run(req) {
+        if (req.stage === 'Worker plan') {
+          if (req.prompt.includes('status=DONE')) return { text: JSON.stringify({ action: 'DONE' }), durationMs: 1, resolvedModel: req.model };
+          return { text: JSON.stringify({ action: 'EXECUTE', plan: ['w'], instructionForExecutor: 'w' }), durationMs: 1, resolvedModel: req.model };
+        }
+        if (req.stage === 'Worker execute') return { text: 'draft-ok\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"ok"}<<<END_BIMO_HANDOFF>>>', durationMs: 1, resolvedModel: req.model };
+        if (req.stage === 'Supervise gate') return { text: JSON.stringify({ verdict: 'PASS', issues: [], fixes: [] }), durationMs: 1, resolvedModel: req.model };
+        if (req.stage === 'Unify output') {
+          unappliedQueue.push('TOO_LATE_FINAL_EDIT_NOTE');
+          return { text: 'polished-ok', durationMs: 1, resolvedModel: req.model };
+        }
+        throw new Error(`Unexpected stage ${req.stage}`);
+      },
+    },
+  });
+  assert.equal(lateUnifyRes.approved, true);
+  assert.equal(lateUnifyRes.interjectionsApplied, undefined);
+  assert.ok((lateUnifyRes.warnings ?? []).some((w) => w.includes('late interjection(s) arrived during finalization') && w.includes('TOO_LATE_FINAL_EDIT_NOTE')));
+
+  const asymQueue = [];
+  let branchAFastDone = false;
+  const asymCmpRes = await B.runOrchestration({
+    task: 'asymmetric compare interjection',
+    config: { ...compareCfg, permissions: singleGptGpt.permissions },
+    drainInterjections: () => asymQueue.splice(0, asymQueue.length),
+    runner: {
+      async run(req) {
+        if (req.stage === 'Branch A plan') {
+          if (req.prompt.includes('status=DONE')) {
+            branchAFastDone = true;
+            return { text: JSON.stringify({ action: 'DONE' }), durationMs: 1, resolvedModel: req.model };
+          }
+          return { text: JSON.stringify({ action: 'EXECUTE', plan: ['a'], instructionForExecutor: 'a' }), durationMs: 1, resolvedModel: req.model };
+        }
+        if (req.stage === 'Branch B execute') {
+          await new Promise((r) => setTimeout(r, 25));
+          if (branchAFastDone) asymQueue.push('LATE_BRANCH_B_ONLY');
+          return { text: 'b-done\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"b"}<<<END_BIMO_HANDOFF>>>', durationMs: 25, resolvedModel: req.model };
+        }
+        if (req.stage === 'Branch B plan' && req.prompt.includes('status=DONE')) {
+          return { text: JSON.stringify({ action: 'DONE' }), durationMs: 1, resolvedModel: req.model };
+        }
+        if (req.stage === 'Branch B plan') {
+          return { text: JSON.stringify({ action: 'EXECUTE', plan: ['b'], instructionForExecutor: 'b' }), durationMs: 1, resolvedModel: req.model };
+        }
+        return { text: 'a-done\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"a"}<<<END_BIMO_HANDOFF>>>', durationMs: 1, resolvedModel: req.model };
+      },
+    },
+  });
+  assert.ok((asymCmpRes.warnings ?? []).some((w) => w.includes('only applied to the still-running branch')));
+
+  // 10d: MCP Dual Auto preflight uses selectDualModeFromPrompt before planRun (calls=4 allows Supervise audit, blocks Collaborate design)
+  const autoPreflightStore = new B.ConfigStore(path.join(tmpRoot, 'auto-preflight'));
+  autoPreflightStore.saveConfig(autoCfg);
+  const autoSrv = B.createBiMoServer(autoPreflightStore);
+  const [acT, asT] = InMemoryTransport.createLinkedPair();
+  await autoSrv.connect(asT);
+  const autoCli = new Client({ name: 'auto-preflight-test', version: '2.0.3' });
+  await autoCli.connect(acT);
+  const origCliRun2 = B.CliModelRunner.prototype.run;
+  B.CliModelRunner.prototype.run = async function (req) {
+    if (req.stage === 'Worker plan') {
+      if (req.prompt.includes('status=DONE')) return { text: JSON.stringify({ action: 'DONE' }), durationMs: 1, resolvedModel: req.model };
+      return { text: JSON.stringify({ action: 'EXECUTE', plan: ['audit'], instructionForExecutor: 'audit' }), durationMs: 1, resolvedModel: req.model };
+    }
+    if (req.stage === 'Worker execute') return { text: 'audited-ok\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"ok"}<<<END_BIMO_HANDOFF>>>', durationMs: 1, resolvedModel: req.model };
+    return { text: JSON.stringify({ verdict: 'PASS', issues: [], fixes: [] }), durationMs: 1, resolvedModel: req.model };
+  };
+  try {
+    const st0 = (await autoCli.callTool({ name: 'app_controls', arguments: { action: 'status' } })).structuredContent;
+    await autoCli.callTool({
+      name: 'app_controls',
+      arguments: { action: 'save', key: st0.key, limits: { calls: 4, unifiedEditor: false, autoRoute: 'off' } },
+    });
+    const supAllowed = await autoCli.callTool({
+      name: 'run_orchestration',
+      arguments: { task: 'Review and audit auth token refresh logic' },
+    });
+    assert.equal(supAllowed.isError, undefined, 'Dual Auto Supervise (min 4) must run under Max calls=4');
+    assert.equal(supAllowed.structuredContent.latestResult.selectedDualMode.mode, 'supervise');
+    assert.equal(supAllowed.structuredContent.latestResult.selectedDualMode.source, 'prompt_auto');
+
+    const collabBlocked = await autoCli.callTool({
+      name: 'run_orchestration',
+      arguments: { task: 'Design a general event-driven architecture plan' },
+    });
+    assert.equal(collabBlocked.isError, true, 'Dual Auto Collaborate (min 11) must be preflight-blocked under Max calls=4');
+  } finally {
+    B.CliModelRunner.prototype.run = origCliRun2;
+    await autoCli.close();
+    await autoSrv.close();
+  }
+  console.log('[PASS] v2.0.3 final reliability regressions (empty Collaborate DONE, 32k Single/Compare warn, late interject warn, Dual Auto preflight)');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

@@ -110,6 +110,26 @@ try {
     assert.equal(res.verdict, 'REVISE', `Unclassified REVISE issue must not promote to PASS under ${gate}`);
     assert.ok(res.issues.includes('SQL injection vulnerability in query builder'));
   }
+
+  // v2.0.3 regression: contradictory PASS + unclassified issues must force REVISE across all severity gates
+  const contradictoryPass = JSON.stringify({
+    verdict: 'PASS',
+    blockers: [],
+    majors: [],
+    minors: [],
+    issues: ['Missing auth check on webhook endpoint'],
+    fixes: [],
+  });
+  for (const gate of ['blockers_only', 'major_and_blockers', 'strict']) {
+    const res = B.parseStructuredReviewVerdict(contradictoryPass, { severityGate: gate });
+    assert.equal(res.verdict, 'REVISE', `Contradictory PASS with unclassified issues must fail under ${gate}`);
+    assert.ok(res.issues.includes('Missing auth check on webhook endpoint'));
+  }
+  const cleanMinorPass = B.parseStructuredReviewVerdict(
+    JSON.stringify({ verdict: 'PASS', blockers: [], majors: [], minors: ['Minor wording polish'], issues: [], fixes: [] }),
+    { severityGate: 'blockers_only' },
+  );
+  assert.equal(cleanMinorPass.verdict, 'PASS');
   console.log('[PASS] Severity gating & unverifiedClaims anti-exaggeration gate');
 
   // 3. Dual Supervise catches exaggeration in Supervise gate and halts on repeated identical blocker

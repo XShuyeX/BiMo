@@ -1,5 +1,5 @@
 import { Session, Workspace, planRun, Policy } from './controls.js';
-import { QualityMetricsStore } from './quality.js';
+import { QualityMetricsStore, selectDualModeFromPrompt } from './quality.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -267,7 +267,13 @@ async function historyOverview(store: ConfigStore, scope?: string) {
 }
 
 async function runWithLimits(session: Session, config: OrchestratorConfig, task: string, contextBrief?: string) {
-  const plan = planRun(config, session.limits.calls, session.limits);
+  const preflightConfig =
+    config.orchestratorEnabled &&
+    config.orchestratorTopology === 'dual' &&
+    config.dualSelectionMode === 'auto'
+      ? { ...config, dualSelectionMode: selectDualModeFromPrompt(task, contextBrief, config).mode }
+      : config;
+  const plan = planRun(preflightConfig, session.limits.calls, session.limits);
   if (plan.blocked) throw new Error(plan.warning);
   const warnings = plan.warning ? [plan.warning] : [];
   let checkpoint: OrchestrationResult['deliverables'][number] | undefined;
@@ -275,7 +281,7 @@ async function runWithLimits(session: Session, config: OrchestratorConfig, task:
     const result = await runOrchestration({
       task,
       contextBrief,
-      config: plan.config,
+      config,
       repeatLimit: session.limits.repeatLimit,
       quality: session.limits,
       drainInterjections: () => session.drainInterjections(),
@@ -354,7 +360,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '2.0.2',
+      version: '2.0.3',
     },
     {
       capabilities: {

@@ -8096,9 +8096,12 @@ function parseStructuredReviewVerdict(raw, opts = {}) {
     blocking = Array.from(/* @__PURE__ */ new Set([...blockers, ...effectiveUnverified]));
     advisories = Array.from(/* @__PURE__ */ new Set([...majors, ...minors]));
   }
+  const classifiedSet = new Set([...blockers, ...majors, ...minors, ...unverifiedClaims].map((s) => s.toLowerCase()));
+  const unclassifiedIssues = legacyIssues.filter((s) => !classifiedSet.has(s.toLowerCase()));
   if (verdictRaw === "PASS") {
-    if (blocking.length > 0 || severityGate === "strict" && fixes.length > 0) {
-      const merged = blocking.length > 0 ? blocking : fixes;
+    if (blocking.length > 0 || unclassifiedIssues.length > 0 || severityGate === "strict" && fixes.length > 0) {
+      const combined = Array.from(/* @__PURE__ */ new Set([...blocking, ...unclassifiedIssues]));
+      const merged = combined.length > 0 ? combined : fixes;
       return {
         verdict: "REVISE",
         issues: merged,
@@ -8123,8 +8126,6 @@ function parseStructuredReviewVerdict(raw, opts = {}) {
       finalSummary
     };
   }
-  const classifiedSet = new Set([...blockers, ...majors, ...minors, ...unverifiedClaims].map((s) => s.toLowerCase()));
-  const unclassifiedIssues = legacyIssues.filter((s) => !classifiedSet.has(s.toLowerCase()));
   if (blocking.length === 0 && severityGate !== "strict" && unclassifiedIssues.length === 0) {
     const promotedAdvisories = Array.from(new Set(advisories));
     if (promotedAdvisories.length > 0) {
@@ -20303,15 +20304,24 @@ async function runOrchestration(input) {
     if (qualityPolicy) recordVerdictStats(parsed);
     return parsed;
   };
-  const withQualityMeta = (res) => ({
-    ...res,
-    ...totalRelayTurns > 0 ? { relayTurns: totalRelayTurns } : {},
-    ...interjectionsApplied > 0 ? { interjectionsApplied } : {},
-    ...runWarnings.length ? { warnings: [...res.warnings ?? [], ...runWarnings] } : {},
-    ...advisorySet.size ? { advisories: [...advisorySet] } : {},
-    ...autoRouteDecision ? { autoRouteDecision } : {},
-    ...qualityPolicy ? { qualityStats } : {}
-  });
+  const withQualityMeta = (res) => {
+    const lateUnapplied = input.drainInterjections?.() ?? [];
+    const warnings = [...res.warnings ?? [], ...runWarnings];
+    if (lateUnapplied.length > 0) {
+      warnings.push(
+        `${lateUnapplied.length} late interjection(s) arrived during finalization and were not applied: ${lateUnapplied.map((s) => s.slice(0, 80)).join(" | ")}`
+      );
+    }
+    return {
+      ...res,
+      ...totalRelayTurns > 0 ? { relayTurns: totalRelayTurns } : {},
+      ...interjectionsApplied > 0 ? { interjectionsApplied } : {},
+      ...warnings.length ? { warnings } : {},
+      ...advisorySet.size ? { advisories: [...advisorySet] } : {},
+      ...autoRouteDecision ? { autoRouteDecision } : {},
+      ...qualityPolicy ? { qualityStats } : {}
+    };
+  };
   const makeBreaker = (limit) => {
     const seen = /* @__PURE__ */ new Map();
     return (key) => {
@@ -20375,6 +20385,7 @@ async function runOrchestration(input) {
     let turns = 0;
     let invalidCount = 0;
     let lastInvalidNote = "";
+    let truncatedWarned = false;
     for (let cycle = 1; cycle <= maxCycles; cycle++) {
       const freshNotes = pullNotesFor(cursor);
       if (freshNotes.length > 0) ledger.userNotes.push(...freshNotes);
@@ -20392,6 +20403,12 @@ Decision needed from Planner: ${rep.decisionNeeded}` : "")
         );
       }
       if (ledger.lastDeliverable) {
+        if (ledger.lastDeliverable.length > FULL_REVIEW_CHAR_LIMIT && !truncatedWarned) {
+          truncatedWarned = true;
+          runWarnings.push(
+            `${opts.stagePrefix} deliverable exceeded 32,000 chars during planner review; middle section was excerpted.`
+          );
+        }
         statusContext.push(
           `Current executor output:
 ---
@@ -20723,20 +20740,27 @@ ${relay.deliverable}` : relay.deliverable;
     if (writableWorkspace) {
       runWarnings.push("Compare ran both branches in read-only isolation to avoid workspace file conflicts.");
     }
+    const cursorA = { i: 0 };
+    const cursorB = { i: 0 };
     const [resA, resB] = await Promise.all([
       runRelayPair({
         planner: cmp.branchA.planner,
         executor: cmp.branchA.executor,
         stagePrefix: "Branch A",
-        execConfig: branchExecConfig
+        execConfig: branchExecConfig,
+        noteCursor: cursorA
       }),
       runRelayPair({
         planner: cmp.branchB.planner,
         executor: cmp.branchB.executor,
         stagePrefix: "Branch B",
-        execConfig: branchExecConfig
+        execConfig: branchExecConfig,
+        noteCursor: cursorB
       })
     ]);
+    if (cursorA.i < sharedUserNotes.length || cursorB.i < sharedUserNotes.length) {
+      runWarnings.push("A mid-run interjection arrived after one Compare branch finished and was only applied to the still-running branch.");
+    }
     const titleA = `Branch A \xB7 ${modelLabel(cmp.branchA.planner.provider, cmp.branchA.planner.model)} \u2194 ${modelLabel(cmp.branchA.executor.provider, cmp.branchA.executor.model)}`;
     const titleB = `Branch B \xB7 ${modelLabel(cmp.branchB.planner.provider, cmp.branchB.planner.model)} \u2194 ${modelLabel(cmp.branchB.executor.provider, cmp.branchB.executor.model)}`;
     return withQualityMeta({
@@ -21161,13 +21185,25 @@ ${revLog.map((d) => `> - ${d}`).join("\n")}`,
     }
     const postExecApproved = isVerifyPhase && (approvedCandidateFlag === true || approvedCandidateFlag !== false && (consensusCard.plan.length === 0 || Boolean(consensusCard.finalAnswer)));
     if (postExecApproved) {
-      agreedAndFinal = true;
-      finalReviewRan = true;
       const fa = consensusCard.finalAnswer?.trim() ?? "";
       const isAcceptToken = /^(accept|approved|pass|done|同意|通过)\b/i.test(fa) && fa.length <= 80;
-      if (fa && !isAcceptToken && (!lastDeliverable || fa.length >= Math.min(80, lastDeliverable.length * 0.4))) {
-        lastDeliverable = fa;
+      const resolved = fa && !isAcceptToken && (!lastDeliverable || fa.length >= Math.min(80, lastDeliverable.length * 0.4)) ? fa : lastDeliverable.trim();
+      if (!resolved) {
+        runWarnings.push("Collaborate rejected empty deliverable at final verification.");
+        lastExecReport = {
+          status: "HANDBACK",
+          deliverable: "",
+          completed: [],
+          blocker: "Empty deliverable rejected at final verification.",
+          summary: "empty deliverable",
+          explicitTrailer: false
+        };
+        if (jointAgreeBreaker("collab-empty-final")) break;
+        continue;
       }
+      lastDeliverable = resolved;
+      agreedAndFinal = true;
+      finalReviewRan = true;
       break;
     }
     const directives = [...consensusCard.plan, ...consensusCard.gptSubtasks].filter(Boolean);
@@ -21207,6 +21243,18 @@ Execution relay protocol:
       durationMs: cRes.durationMs,
       summary: `${cRep.status}: ${cRep.summary.slice(0, 90)}`
     });
+    if (cRep.status === "DONE" && !cRep.deliverable.trim() && !lastDeliverable.trim()) {
+      lastExecReport = {
+        ...cRep,
+        status: "HANDBACK",
+        blocker: "Executor returned DONE with empty deliverable."
+      };
+      if (jointAgreeBreaker("c-empty-done")) {
+        runWarnings.push(`Executor C (${labelC}) repeatedly returned DONE with empty deliverable.`);
+        break;
+      }
+      continue;
+    }
     if (cRep.status === "DONE" && qualityPolicy && !qualityPolicy.finalOutputReview) {
       const postCNotes = pullNotesFor(collabCursor);
       if (postCNotes.length > 0) {
@@ -21224,13 +21272,16 @@ Execution relay protocol:
       }
     }
   }
+  const rawCollabContent = lastDeliverable.trim();
   let outItem = {
     id: agreedAndFinal ? "collab_consensus_final" : "collab_stalled",
     title: agreedAndFinal ? `\u534F\u4F5C\u5B8C\u6210\uFF08${labelA} \xD7 ${labelB} \u2192 ${labelC} \xB7 \u5DF2\u786E\u8BA4 ${approvedProposalId}\uFF09` : `\u534F\u4F5C\u672A\u6700\u7EC8\u786E\u8BA4\uFF08${labelA} \xD7 ${labelB} \u2192 ${labelC}\uFF09`,
     providerLabel: `${providerName(col.decisionA.provider)} \xD7 ${providerName(col.decisionB.provider)} \u2192 ${providerName(col.executor.provider)}`,
     model: `${col.decisionA.model} \xD7 ${col.decisionB.model} \u2192 ${col.executor.model}`,
     effort: `${col.decisionA.effort}/${col.decisionB.effort}/${col.executor.effort}`,
-    content: lastDeliverable || consensusCard.finalAnswer || formatPlanText(consensusCard)
+    content: agreedAndFinal ? rawCollabContent : rawCollabContent || `> \u26A0\uFE0F \u534F\u4F5C\u672A\u4EA7\u751F\u6709\u6548\u4EA4\u4ED8\u4EF6\uFF0C\u5DF2\u4E2D\u6B62\u5B8C\u6210\u5224\u5B9A\u3002
+
+${formatPlanText(consensusCard)}`
   };
   let unifiedEdited = false;
   let factCheckPassed = qualityPolicy?.factVerification !== true ? void 0 : reviewTruncated ? void 0 : agreedAndFinal && finalReviewRan ? true : !agreedAndFinal ? false : void 0;
@@ -21468,7 +21519,8 @@ async function historyOverview(store, scope) {
   }
 }
 async function runWithLimits(session, config2, task, contextBrief) {
-  const plan = planRun(config2, session.limits.calls, session.limits);
+  const preflightConfig = config2.orchestratorEnabled && config2.orchestratorTopology === "dual" && config2.dualSelectionMode === "auto" ? { ...config2, dualSelectionMode: selectDualModeFromPrompt(task, contextBrief, config2).mode } : config2;
+  const plan = planRun(preflightConfig, session.limits.calls, session.limits);
   if (plan.blocked) throw new Error(plan.warning);
   const warnings = plan.warning ? [plan.warning] : [];
   let checkpoint;
@@ -21476,7 +21528,7 @@ async function runWithLimits(session, config2, task, contextBrief) {
     const result = await runOrchestration({
       task,
       contextBrief,
-      config: plan.config,
+      config: config2,
       repeatLimit: session.limits.repeatLimit,
       quality: session.limits,
       drainInterjections: () => session.drainInterjections(),
@@ -21561,7 +21613,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "2.0.2"
+      version: "2.0.3"
     },
     {
       capabilities: {
