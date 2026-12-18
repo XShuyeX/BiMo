@@ -396,15 +396,24 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     return parsed;
   };
 
-  const withQualityMeta = (res: OrchestrationResult): OrchestrationResult => ({
-    ...res,
-    ...(totalRelayTurns > 0 ? { relayTurns: totalRelayTurns } : {}),
-    ...(interjectionsApplied > 0 ? { interjectionsApplied } : {}),
-    ...(runWarnings.length ? { warnings: [...(res.warnings ?? []), ...runWarnings] } : {}),
-    ...(advisorySet.size ? { advisories: [...advisorySet] } : {}),
-    ...(autoRouteDecision ? { autoRouteDecision } : {}),
-    ...(qualityPolicy ? { qualityStats } : {}),
-  });
+  const withQualityMeta = (res: OrchestrationResult): OrchestrationResult => {
+    const lateUnapplied = input.drainInterjections?.() ?? [];
+    const warnings = [...(res.warnings ?? []), ...runWarnings];
+    if (lateUnapplied.length > 0) {
+      warnings.push(
+        `${lateUnapplied.length} late interjection(s) arrived during finalization and were not applied: ${lateUnapplied.map((s) => s.slice(0, 80)).join(' | ')}`,
+      );
+    }
+    return {
+      ...res,
+      ...(totalRelayTurns > 0 ? { relayTurns: totalRelayTurns } : {}),
+      ...(interjectionsApplied > 0 ? { interjectionsApplied } : {}),
+      ...(warnings.length ? { warnings } : {}),
+      ...(advisorySet.size ? { advisories: [...advisorySet] } : {}),
+      ...(autoRouteDecision ? { autoRouteDecision } : {}),
+      ...(qualityPolicy ? { qualityStats } : {}),
+    };
+  };
 
   // Circuit breaker tracker for identical blockers / rejections
   const makeBreaker = (limit: number) => {
@@ -492,6 +501,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     let turns = 0;
     let invalidCount = 0;
     let lastInvalidNote = '';
+    let truncatedWarned = false;
 
     for (let cycle = 1; cycle <= maxCycles; cycle++) {
       const freshNotes = pullNotesFor(cursor);
@@ -510,6 +520,12 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
         );
       }
       if (ledger.lastDeliverable) {
+        if (ledger.lastDeliverable.length > FULL_REVIEW_CHAR_LIMIT && !truncatedWarned) {
+          truncatedWarned = true;
+          runWarnings.push(
+            `${opts.stagePrefix} deliverable exceeded 32,000 chars during planner review; middle section was excerpted.`,
+          );
+        }
         statusContext.push(
           `Current executor output:\n---\n${buildReworkExcerpt(ledger.lastDeliverable, opts.initialFeedback ?? [], FULL_REVIEW_CHAR_LIMIT)}\n---`,
         );
@@ -866,20 +882,27 @@ Output strict JSON only:
       runWarnings.push('Compare ran both branches in read-only isolation to avoid workspace file conflicts.');
     }
 
+    const cursorA = { i: 0 };
+    const cursorB = { i: 0 };
     const [resA, resB] = await Promise.all([
       runRelayPair({
         planner: cmp.branchA.planner,
         executor: cmp.branchA.executor,
         stagePrefix: 'Branch A',
         execConfig: branchExecConfig,
+        noteCursor: cursorA,
       }),
       runRelayPair({
         planner: cmp.branchB.planner,
         executor: cmp.branchB.executor,
         stagePrefix: 'Branch B',
         execConfig: branchExecConfig,
+        noteCursor: cursorB,
       }),
     ]);
+    if (cursorA.i < sharedUserNotes.length || cursorB.i < sharedUserNotes.length) {
+      runWarnings.push('A mid-run interjection arrived after one Compare branch finished and was only applied to the still-running branch.');
+    }
 
     const titleA = `Branch A · ${modelLabel(cmp.branchA.planner.provider, cmp.branchA.planner.model)} ↔ ${modelLabel(cmp.branchA.executor.provider, cmp.branchA.executor.model)}`;
     const titleB = `Branch B · ${modelLabel(cmp.branchB.planner.provider, cmp.branchB.planner.model)} ↔ ${modelLabel(cmp.branchB.executor.provider, cmp.branchB.executor.model)}`;
@@ -1331,13 +1354,28 @@ ${candJson}
       (approvedCandidateFlag === true ||
         (approvedCandidateFlag !== false && (consensusCard.plan.length === 0 || Boolean(consensusCard.finalAnswer))));
     if (postExecApproved) {
-      agreedAndFinal = true;
-      finalReviewRan = true;
       const fa = consensusCard.finalAnswer?.trim() ?? '';
       const isAcceptToken = /^(accept|approved|pass|done|同意|通过)\b/i.test(fa) && fa.length <= 80;
-      if (fa && !isAcceptToken && (!lastDeliverable || fa.length >= Math.min(80, lastDeliverable.length * 0.4))) {
-        lastDeliverable = fa;
+      const resolved =
+        fa && !isAcceptToken && (!lastDeliverable || fa.length >= Math.min(80, lastDeliverable.length * 0.4))
+          ? fa
+          : lastDeliverable.trim();
+      if (!resolved) {
+        runWarnings.push('Collaborate rejected empty deliverable at final verification.');
+        lastExecReport = {
+          status: 'HANDBACK',
+          deliverable: '',
+          completed: [],
+          blocker: 'Empty deliverable rejected at final verification.',
+          summary: 'empty deliverable',
+          explicitTrailer: false,
+        };
+        if (jointAgreeBreaker('collab-empty-final')) break;
+        continue;
       }
+      lastDeliverable = resolved;
+      agreedAndFinal = true;
+      finalReviewRan = true;
       break;
     }
 
@@ -1372,6 +1410,19 @@ Execution relay protocol:
       summary: `${cRep.status}: ${cRep.summary.slice(0, 90)}`,
     });
 
+    if (cRep.status === 'DONE' && !cRep.deliverable.trim() && !lastDeliverable.trim()) {
+      lastExecReport = {
+        ...cRep,
+        status: 'HANDBACK',
+        blocker: 'Executor returned DONE with empty deliverable.',
+      };
+      if (jointAgreeBreaker('c-empty-done')) {
+        runWarnings.push(`Executor C (${labelC}) repeatedly returned DONE with empty deliverable.`);
+        break;
+      }
+      continue;
+    }
+
     if (cRep.status === 'DONE' && qualityPolicy && !qualityPolicy.finalOutputReview) {
       const postCNotes = pullNotesFor(collabCursor);
       if (postCNotes.length > 0) {
@@ -1391,6 +1442,7 @@ Execution relay protocol:
     }
   }
 
+  const rawCollabContent = lastDeliverable.trim();
   let outItem: DeliverableItem = {
     id: agreedAndFinal ? 'collab_consensus_final' : 'collab_stalled',
     title: agreedAndFinal
@@ -1399,7 +1451,9 @@ Execution relay protocol:
     providerLabel: `${providerName(col.decisionA.provider)} × ${providerName(col.decisionB.provider)} → ${providerName(col.executor.provider)}`,
     model: `${col.decisionA.model} × ${col.decisionB.model} → ${col.executor.model}`,
     effort: `${col.decisionA.effort}/${col.decisionB.effort}/${col.executor.effort}`,
-    content: lastDeliverable || consensusCard.finalAnswer || formatPlanText(consensusCard),
+    content: agreedAndFinal
+      ? rawCollabContent
+      : rawCollabContent || `> ⚠️ 协作未产生有效交付件，已中止完成判定。\n\n${formatPlanText(consensusCard)}`,
   };
 
   let unifiedEdited = false;

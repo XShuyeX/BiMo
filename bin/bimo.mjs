@@ -301,7 +301,7 @@ function probeMcpServer(serverCjsPath) {
         params: {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'bimo-doctor', version: '2.0.2' },
+          clientInfo: { name: 'bimo-doctor', version: '2.0.3' },
         },
       })}\n`,
     );
@@ -408,7 +408,7 @@ function probeCodexAuth(codexPath) {
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'bimo-doctor', version: '2.0.2' } },
+        params: { clientInfo: { name: 'bimo-doctor', version: '2.0.3' } },
       })}\n`,
     );
   });
@@ -606,7 +606,7 @@ export async function fetchLatestRelease(explicitTag, request = fetch, fallback 
     let rows;
     try {
       const res = await request('https://api.github.com/repos/XShuyeX/BiMo/releases', {
-        headers:{Accept:'application/vnd.github+json', 'User-Agent':'bimo-cli/2.0.2'},
+        headers:{Accept:'application/vnd.github+json', 'User-Agent':'bimo-cli/2.0.3'},
         signal:AbortSignal.timeout(15000),
       });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -616,7 +616,7 @@ export async function fetchLatestRelease(explicitTag, request = fetch, fallback 
     }
     tag = Array.isArray(rows) && rows.find(r => !r.draft && r.published_at && valid.test(r.tag_name))?.tag_name;
   }
-  if (!valid.test(tag)) throw new Error('No published release found. Specify --version v2.0.2 or use the verified ZIP.');
+  if (!valid.test(tag)) throw new Error('No published release found. Specify --version v2.0.3 or use the verified ZIP.');
   // Pinned versions never require REST quota or credentials.
   const base = 'https://github.com/XShuyeX/BiMo/releases/download/' + tag + '/';
   return {tag_name: tag, assets: ['SHA256SUMS.txt', 'bimo-' + tag + '.zip'].map(name =>
@@ -642,12 +642,12 @@ async function extractRelease(release, tmpDir) {
   }
 
   const downloadText = async (u) => {
-    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.2' } });
+    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.3' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return r.text();
   };
   const downloadBytes = async (u) => {
-    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.2' } });
+    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.3' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return Buffer.from(await r.arrayBuffer());
   };
@@ -720,7 +720,7 @@ async function main() {
   const flags = new Set(argv.filter((a) => a.startsWith('-')));
 
   if (cmd === 'help' || flags.has('--help') || flags.has('-h')) {
-    console.log(`BiMo Windows CLI (v2.0.2 Beta)
+    console.log(`BiMo Windows CLI (v2.0.3 Beta)
 Usage:
   bimo install   [--remove-legacy] [--skip-codex] [--skip-agy] [--skip-cli-checks]
   bimo update    [--offline] [--from-release] [--version <tag>] [--remove-legacy] [--skip-codex] [--skip-agy]
@@ -863,8 +863,8 @@ Exit codes:
     let sourceDir = undefined;
     let releaseTmpDir = null;
     let targetCodexRef = getArgValue(argv, '--version');
-    if (targetCodexRef && !/^v\d+\.\d+\.\d+$/.test(targetCodexRef)) throw new Error('Use a release tag such as v2.0.2.');
-    if (!targetCodexRef && cmd === 'install' && !flags.has('--local-marketplace')) targetCodexRef = 'v2.0.2';
+    if (targetCodexRef && !/^v\d+\.\d+\.\d+$/.test(targetCodexRef)) throw new Error('Use a release tag such as v2.0.3.');
+    if (!targetCodexRef && cmd === 'install' && !flags.has('--local-marketplace')) targetCodexRef = 'v2.0.3';
     if (cmd === 'update' && !flags.has('--offline')) {
       try {
         const latestRel = await fetchLatestRelease(targetCodexRef || undefined);
