@@ -111,6 +111,8 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
   let revision = 0;
   let busy = false;
   let msgTimer: ReturnType<typeof setTimeout> | undefined;
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let queuedSave = false;
 
   function flashStatus(text: string, transient = false) {
     if (msgTimer) {
@@ -228,7 +230,13 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
   }
 
   async function request(action = 'status', reload = false) {
-    if (busy && action === 'status') return;
+    if (busy) {
+      if (action === 'status') return;
+      if (action === 'save' && !reload) {
+        queuedSave = true;
+        return;
+      }
+    }
     const seq = ++revision;
     busy = true;
     try {
@@ -290,6 +298,10 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
       flashStatus(e instanceof Error ? e.message : String(e));
     } finally {
       if (seq === revision) busy = false;
+      if (queuedSave && !busy) {
+        queuedSave = false;
+        void request('save', false);
+      }
     }
   }
 
@@ -297,7 +309,11 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
     const target = e.target as HTMLElement | null;
     if (!target || target.id === 'profile-name' || target.id === 'profiles') return;
     flashStatus('');
-    void request('save', false);
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = undefined;
+      void request('save', false);
+    }, 150);
   });
 
   $('#interject-input').addEventListener('keydown', (e) => {
@@ -311,6 +327,10 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
     const btn = (e.target as Element).closest<HTMLButtonElement>('[data-control]');
     if (!btn) return;
     const action = btn.dataset.control!;
+    if (saveTimer && action !== 'expand') {
+      clearTimeout(saveTimer);
+      saveTimer = undefined;
+    }
     flashStatus('');
     if (action === 'expand') {
       body.hidden = !body.hidden;

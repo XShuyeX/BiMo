@@ -507,6 +507,167 @@ try {
   fs.writeFileSync(path.join(cfgStoreDir, 'config.json'), '{bad-json', 'utf8');
   assert.equal(cfgStore.loadConfig().active, false, 'Malformed config must stay Off');
   console.log('[PASS] Legacy v1.5.0 config migration & malformed config fail-closed');
+
+  // 9. P1-1..P1-5 + P2-1/P2-3 v2.0.2 Reliability hardening regressions
+  // P1-1: 6,500-char deliverable with mid-document bug marker reaches Collaborate verifier intact; >32,500-char flags truncation & omits false factCheckPassed=true
+  const makeSizedRunner = (docText) => {
+    let verifierSawMidMarker = false;
+    return {
+      get verifierSawMidMarker() { return verifierSawMidMarker; },
+      runner: {
+        async run(req) {
+          if (req.stage === 'Relay execute') {
+            return { text: `${docText}\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["doc"],"summary":"ok"}<<<END_BIMO_HANDOFF>>>`, durationMs: 1, resolvedModel: req.model };
+          }
+          const isVerify = req.prompt.includes('last status=DONE') || req.prompt.includes('finished execution');
+          if (isVerify && req.prompt.includes('MID_ERR_MARKER_42')) verifierSawMidMarker = true;
+          if (req.stage === 'Joint plan') {
+            return { text: JSON.stringify(isVerify ? { stance: 'ok', plan: [], gptSubtasks: [], finalAnswer: 'ACCEPT' } : { stance: 's', plan: ['p1'], gptSubtasks: ['x'] }), durationMs: 1, resolvedModel: req.model };
+          }
+          if (req.stage === 'Synthesize') {
+            return { text: JSON.stringify(isVerify ? { stance: 'ok', plan: [], gptSubtasks: [], approved: true, finalAnswer: 'ACCEPT' } : { stance: 's', plan: ['p1'], gptSubtasks: ['x'] }), durationMs: 1, resolvedModel: req.model };
+          }
+          const pid = req.prompt.match(/（版本 (prop_[a-f0-9]+)）/)?.[1] ?? '';
+          return { text: JSON.stringify({ proposalId: pid, agreed: true, edits: [], requiredChanges: [] }), durationMs: 1, resolvedModel: req.model };
+        },
+      },
+    };
+  };
+  const midDoc6500 = `${'A'.repeat(3000)}\nMID_ERR_MARKER_42\n${'B'.repeat(3500)}`;
+  const h6500 = makeSizedRunner(midDoc6500);
+  const res6500 = await B.runOrchestration({ task: 'long doc check', config: collabCfg, runner: h6500.runner, quality: { finalOutputReview: true, unifiedEditor: false, factVerification: true } });
+  assert.equal(h6500.verifierSawMidMarker, true, '6,500-char deliverable middle must reach Collaborate verifier untruncated');
+  assert.equal(res6500.factCheckPassed, true);
+
+  const hugeDoc33000 = `${'A'.repeat(16500)}\nMID_ERR_MARKER_42\n${'B'.repeat(16500)}`;
+  const hHuge = makeSizedRunner(hugeDoc33000);
+  const resHuge = await B.runOrchestration({ task: 'huge doc check', config: collabCfg, runner: hHuge.runner, quality: { finalOutputReview: true, unifiedEditor: false, factVerification: true } });
+  assert.ok((resHuge.warnings ?? []).some((w) => w.includes('32,000 chars')), 'Must warn when deliverable exceeds 32,000-char review window');
+  assert.equal(resHuge.factCheckPassed, undefined, 'Truncated review must not claim factCheckPassed=true');
+
+  // P1-2: factVerification:false never reports factCheckPassed=true
+  const supNoFact = await B.runOrchestration({
+    task: 'sup no fact check',
+    config: supCfg,
+    quality: { factVerification: false, unifiedEditor: false },
+    runner: {
+      async run(req) {
+        if (req.stage === 'Worker plan') {
+          if (req.prompt.includes('status=DONE')) return { text: JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' }), durationMs: 1, resolvedModel: req.model };
+          return { text: JSON.stringify({ action: 'EXECUTE', plan: ['w'], acceptanceCriteria: [], instructionForExecutor: 'w' }), durationMs: 1, resolvedModel: req.model };
+        }
+        if (req.stage === 'Worker execute') return { text: 'draft\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"ok"}<<<END_BIMO_HANDOFF>>>', durationMs: 1, resolvedModel: req.model };
+        return { text: JSON.stringify({ verdict: 'PASS', issues: [], fixes: [] }), durationMs: 1, resolvedModel: req.model };
+      },
+    },
+  });
+  assert.equal(supNoFact.approved, true);
+  assert.equal(supNoFact.factCheckPassed, undefined, 'factVerification:false must return undefined, never true');
+
+  // P1-3: Empty {"action":"DONE"} with no finalAnswer & no executor deliverable must NOT be approved
+  const emptyDoneOut = await B.runOrchestration({
+    task: 'empty done',
+    config: singleGptGpt,
+    repeatLimit: 2,
+    runner: {
+      async run() {
+        return { text: '{"action":"DONE"}', durationMs: 1, resolvedModel: 'gpt-6.3-astra' };
+      },
+    },
+  });
+  assert.equal(emptyDoneOut.approved, false);
+  assert.notEqual(emptyDoneOut.deliverables[0].content, '{"action":"DONE"}');
+
+  // P1-4: Interject arriving during planner DONE turn + Supervise Worker-turn & Gate-turn interjection sync
+  let lateDoneCalls = 0;
+  const lateQueue = [];
+  const lateDoneRes = await B.runOrchestration({
+    task: 'late interject on done',
+    config: singleGptGpt,
+    drainInterjections: () => lateQueue.splice(0, lateQueue.length),
+    runner: {
+      async run(req) {
+        if (req.stage === 'Relay plan') {
+          lateDoneCalls++;
+          if (lateDoneCalls === 1) {
+            return { text: JSON.stringify({ action: 'EXECUTE', plan: ['d'], acceptanceCriteria: [], instructionForExecutor: 'd' }), durationMs: 1, resolvedModel: req.model };
+          }
+          if (lateDoneCalls === 2) {
+            lateQueue.push('LATE_NOTE_BEFORE_EXIT'); // arrives while planner is returning DONE!
+            return { text: JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' }), durationMs: 1, resolvedModel: req.model };
+          }
+          assert.ok(req.prompt.includes('LATE_NOTE_BEFORE_EXIT'), 'Planner must re-open after late interjection before DONE');
+          return { text: JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '', finalAnswer: 'Applied late note cleanly' }), durationMs: 1, resolvedModel: req.model };
+        }
+        return { text: 'exec-draft\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"ok"}<<<END_BIMO_HANDOFF>>>', durationMs: 1, resolvedModel: req.model };
+      },
+    },
+  });
+  assert.equal(lateDoneCalls, 3);
+  assert.equal(lateDoneRes.deliverables[0].content, 'Applied late note cleanly');
+
+  const supSyncQueue = [];
+  let gateSawWorkerNote = false;
+  let supWorkerIter = 0;
+  const supSyncRes = await B.runOrchestration({
+    task: 'supervise note sync',
+    config: supCfg,
+    drainInterjections: () => supSyncQueue.splice(0, supSyncQueue.length),
+    runner: {
+      async run(req) {
+        if (req.stage === 'Worker plan') {
+          if (supWorkerIter === 0) supSyncQueue.push('SUP_WORKER_NOTE');
+          supWorkerIter++;
+          if (req.prompt.includes('status=DONE') && !req.prompt.includes('Apply mid-run user instruction')) {
+            return { text: JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' }), durationMs: 1, resolvedModel: req.model };
+          }
+          return { text: JSON.stringify({ action: 'EXECUTE', plan: ['w'], acceptanceCriteria: [], instructionForExecutor: req.prompt.includes('GATE_LATE_NOTE') ? 'apply gate note' : 'w' }), durationMs: 1, resolvedModel: req.model };
+        }
+        if (req.stage === 'Worker execute') {
+          return {
+            text: `${req.prompt.includes('apply gate note') ? 'final-with-gate-note' : 'first-draft'}\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"ok"}<<<END_BIMO_HANDOFF>>>`,
+            durationMs: 1,
+            resolvedModel: req.model,
+          };
+        }
+        // Supervise gate
+        if (req.prompt.includes('SUP_WORKER_NOTE')) gateSawWorkerNote = true;
+        if (!req.prompt.includes('final-with-gate-note')) {
+          supSyncQueue.push('GATE_LATE_NOTE'); // arrives during supervisor PASS review!
+          return { text: JSON.stringify({ verdict: 'PASS', issues: [], fixes: [] }), durationMs: 1, resolvedModel: req.model };
+        }
+        return { text: JSON.stringify({ verdict: 'PASS', issues: [], fixes: [] }), durationMs: 1, resolvedModel: req.model };
+      },
+    },
+  });
+  assert.equal(gateSawWorkerNote, true, 'Supervise gate must see interjections queued during Worker turns');
+  assert.equal(supSyncRes.deliverables[0].content, 'final-with-gate-note', 'Gate late interjection must defer PASS until reworked');
+
+  // P2-1 & P2-3: Collaborate skips post-exec verification when finalOutputReview:false (6 calls min)
+  let verifyPhaseEntered = false;
+  const noFinalReviewRes = await B.runOrchestration({
+    task: 'skip final review',
+    config: collabCfg,
+    quality: { finalOutputReview: false, unifiedEditor: false, factVerification: false },
+    runner: {
+      async run(req) {
+        if (req.stage === 'Relay execute') {
+          return { text: 'c-direct-deliverable\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":[],"summary":"ok"}<<<END_BIMO_HANDOFF>>>', durationMs: 1, resolvedModel: req.model };
+        }
+        if (req.prompt.includes('last status=DONE') || req.prompt.includes('finished execution')) verifyPhaseEntered = true;
+        if (req.stage === 'Joint plan' || req.stage === 'Synthesize') {
+          return { text: JSON.stringify({ stance: 's', plan: ['p'], gptSubtasks: ['x'] }), durationMs: 1, resolvedModel: req.model };
+        }
+        const pid = req.prompt.match(/（版本 (prop_[a-f0-9]+)）/)?.[1] ?? '';
+        return { text: JSON.stringify({ proposalId: pid, agreed: true, edits: [], requiredChanges: [] }), durationMs: 1, resolvedModel: req.model };
+      },
+    },
+  });
+  assert.equal(verifyPhaseEntered, false, 'finalOutputReview:false must skip post-exec verification round');
+  assert.equal(noFinalReviewRes.approved, true);
+  assert.equal(noFinalReviewRes.deliverables[0].content, 'c-direct-deliverable');
+  assert.equal(noFinalReviewRes.factCheckPassed, undefined);
+  console.log('[PASS] v2.0.2 reliability regressions (32k review window, honest factCheck, non-empty DONE, interject sync, finalReview toggle)');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

@@ -1,6 +1,6 @@
-# BiMo 2.0.1 · Windows 安装与升级
+# BiMo 2.0.2 · Windows 安装与升级
 
-[发布页 / Release](https://github.com/XShuyeX/BiMo/releases/tag/v2.0.1) · [README](../README.md) · [安全说明](../SECURITY.md)
+[发布页 / Release](https://github.com/XShuyeX/BiMo/releases/tag/v2.0.2) · [README](../README.md) · [安全说明](../SECURITY.md)
 
 ## 准备环境 / Requirements
 
@@ -11,10 +11,10 @@
 
 ## 选择一个安装方式 / Choose one method
 
-从 [Release](https://github.com/XShuyeX/BiMo/releases/tag/v2.0.1) 下载所选文件及 [SHA256SUMS.txt](https://github.com/XShuyeX/BiMo/releases/download/v2.0.1/SHA256SUMS.txt)。在下载目录打开 PowerShell，替换下面的文件名即可验证其他附件。
+从 [Release](https://github.com/XShuyeX/BiMo/releases/tag/v2.0.2) 下载所选文件及 [SHA256SUMS.txt](https://github.com/XShuyeX/BiMo/releases/download/v2.0.2/SHA256SUMS.txt)。在下载目录打开 PowerShell，替换下面的文件名即可验证其他附件。
 
 ```powershell
-$file = 'BiMo-Setup-2.0.1.exe'
+$file = 'BiMo-Setup-2.0.2.exe'
 $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
 if (-not ((Get-Content .\SHA256SUMS.txt) -contains "$hash *$file")) { throw 'SHA-256 mismatch' }
 ```
@@ -23,11 +23,11 @@ if (-not ((Get-Content .\SHA256SUMS.txt) -contains "$hash *$file")) { throw 'SHA
 
 ### A · Windows EXE
 
-双击 [BiMo-Setup-2.0.1.exe](https://github.com/XShuyeX/BiMo/releases/download/v2.0.1/BiMo-Setup-2.0.1.exe)。仅验证内嵌包可运行 `.\BiMo-Setup-2.0.1.exe --verify`。仅注册 Codex 加 `--skip-agy`，仅注册 Antigravity 加 `--skip-codex`。本地插件市场保存在 `%LOCALAPPDATA%\BiMo\packages`，请保留当前版本目录。
+双击 [BiMo-Setup-2.0.2.exe](https://github.com/XShuyeX/BiMo/releases/download/v2.0.2/BiMo-Setup-2.0.2.exe)。仅验证内嵌包可运行 `.\BiMo-Setup-2.0.2.exe --verify`。仅注册 Codex 加 `--skip-agy`，仅注册 Antigravity 加 `--skip-codex`。本地插件市场保存在 `%LOCALAPPDATA%\BiMo\packages`，请保留当前版本目录。
 
 ### B · ZIP
 
-下载 [bimo-v2.0.1.zip](https://github.com/XShuyeX/BiMo/releases/download/v2.0.1/bimo-v2.0.1.zip)，解压至固定目录。在包含 `bin` 和 `plugins` 的目录中运行：
+下载 [bimo-v2.0.2.zip](https://github.com/XShuyeX/BiMo/releases/download/v2.0.2/bimo-v2.0.2.zip)，解压至固定目录。在包含 `bin` 和 `plugins` 的目录中运行：
 
 ```powershell
 node bin/bimo.mjs install --local-marketplace
@@ -37,10 +37,10 @@ node bin/bimo.mjs install --local-marketplace
 
 ### C · PowerShell 在线安装
 
-下载并核对 [install-windows.ps1](https://github.com/XShuyeX/BiMo/releases/download/v2.0.1/install-windows.ps1)。在允许执行脚本的 PowerShell 环境中运行：
+下载并核对 [install-windows.ps1](https://github.com/XShuyeX/BiMo/releases/download/v2.0.2/install-windows.ps1)。在允许执行脚本的 PowerShell 环境中运行：
 
 ```powershell
-powershell.exe -NoProfile -File .\install-windows.ps1 -Version v2.0.1
+powershell.exe -NoProfile -File .\install-windows.ps1 -Version v2.0.2
 ```
 
 脚本校验完整 ZIP，再调用 CLI，Codex 使用 GitHub 标签。若策略阻止脚本，请使用 ZIP 方式。无需修改系统执行策略。
@@ -53,7 +53,7 @@ powershell.exe -NoProfile -File .\install-windows.ps1 -Version v2.0.1
 
 ```powershell
 node bin/bimo.mjs doctor
-node bin/bimo.mjs update --from-release --version v2.0.1
+node bin/bimo.mjs update --from-release --version v2.0.2
 node bin/bimo.mjs rollback
 node bin/bimo.mjs uninstall
 ```
@@ -63,7 +63,7 @@ node bin/bimo.mjs uninstall
 - 旧记录可在 **Run controls** 中选择 **Encrypt existing workspace history**。新记录由当前 Windows 用户的 DPAPI 保护。导出的 Markdown 是明文。任务内容会交给选中的模型提供商。
 - 可写任务需在面板中批准临时 Git 副本，查看差异后另行应用。若无面板或无法批准，请保持只读。当前只支持干净的仓库根目录和不超过 512 KiB 的文本补丁。
 
-## 2.0.1 使用与恢复
+## 2.0.2 使用与恢复
 
 - 从旧版本升级时，推荐下载新版 EXE 或 ZIP，或运行上面的新版脚本。旧版 CLI 仍可能先查询 GitHub API 而遇到 403。新版指定版本直接下载并核验整个 ZIP。自动查找版本遇到限流时可使用已登录的 GitHub CLI。失败后指定版本重试。
 - 升级保留 Active 开关。已有配置损坏会停用路由并切换到只读。请先检查 `%USERPROFILE%\.bimo\config.json`，重新保存会在旁边保留 `config.json.invalid-*`。若提示工作区限制文件无效，先备份提示中的 `controls-*.json`，再从可信副本恢复。配置和备份可能含有本机路径，请勿公开。

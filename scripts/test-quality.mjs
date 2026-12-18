@@ -95,6 +95,21 @@ try {
   });
   const exagBlocked = B.parseStructuredReviewVerdict(exagPass, { severityGate: 'blockers_only', factVerification: true });
   assert.equal(exagBlocked.verdict, 'REVISE', 'unverifiedClaims must force REVISE even when verdict is PASS');
+
+  // P1-5 regression: unclassified REVISE issues (empty blockers/majors/minors) must stay REVISE
+  const unclassifiedRevise = JSON.stringify({
+    verdict: 'REVISE',
+    blockers: [],
+    majors: [],
+    minors: [],
+    issues: ['SQL injection vulnerability in query builder'],
+    fixes: ['Use parameterized queries'],
+  });
+  for (const gate of ['blockers_only', 'major_and_blockers', 'strict']) {
+    const res = B.parseStructuredReviewVerdict(unclassifiedRevise, { severityGate: gate });
+    assert.equal(res.verdict, 'REVISE', `Unclassified REVISE issue must not promote to PASS under ${gate}`);
+    assert.ok(res.issues.includes('SQL injection vulnerability in query builder'));
+  }
   console.log('[PASS] Severity gating & unverifiedClaims anti-exaggeration gate');
 
   // 3. Dual Supervise catches exaggeration in Supervise gate and halts on repeated identical blocker

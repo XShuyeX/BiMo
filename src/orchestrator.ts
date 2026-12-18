@@ -325,6 +325,8 @@ interface RelayLedger {
   userNotes: string[];
 }
 
+const FULL_REVIEW_CHAR_LIMIT = 32_000;
+
 export async function runOrchestration(input: OrchestrateInput): Promise<OrchestrationResult> {
   const startedAt = Date.now();
   const { task, contextBrief, runner } = input;
@@ -489,6 +491,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     const isStalled = makeBreaker(repeatLimit);
     let turns = 0;
     let invalidCount = 0;
+    let lastInvalidNote = '';
 
     for (let cycle = 1; cycle <= maxCycles; cycle++) {
       const freshNotes = pullNotesFor(cursor);
@@ -508,7 +511,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       }
       if (ledger.lastDeliverable) {
         statusContext.push(
-          `Current executor output:\n---\n${buildReworkExcerpt(ledger.lastDeliverable, opts.initialFeedback ?? [], 4000)}\n---`,
+          `Current executor output:\n---\n${buildReworkExcerpt(ledger.lastDeliverable, opts.initialFeedback ?? [], FULL_REVIEW_CHAR_LIMIT)}\n---`,
         );
       }
       if (opts.initialFeedback && opts.initialFeedback.length > 0 && cycle === 1) {
@@ -522,7 +525,7 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
 
 Role: Planner (${pLabel}) coordinating Executor (${eLabel}) in a dynamic relay loop (turn ${cycle}).
 ${opts.extraInstructions ? `Additional context:\n${opts.extraInstructions}\n` : ''}${statusContext.length > 0 ? `\n${statusContext.join('\n\n')}\n` : ''}
-${invalidCount > 0 ? '\n⚠️ Previous response was not valid JSON. Return STRICT JSON only.\n' : ''}Rules:
+${invalidCount > 0 ? `\n⚠️ ${lastInvalidNote || 'Previous response was not valid JSON.'} Return STRICT JSON only.\n` : ''}Rules:
 - Unless no execution work is needed at all, issue action="EXECUTE" to delegate execution or revision to ${eLabel}.
 - If ${eLabel} returned HANDBACK requesting a decision, make the decision and issue updated EXECUTE instructions.
 - Only issue action="DONE" after verifying the final deliverable completely satisfies the task (put the final user-ready answer in "finalAnswer", or leave blank to accept Current executor output verbatim).
@@ -557,6 +560,7 @@ Output strict JSON only:
 
       if (!action.valid || action.action === 'INVALID') {
         invalidCount++;
+        lastInvalidNote = action.error || 'Previous response was not valid JSON.';
         if (invalidCount >= 2 || isStalled(`invalid:${action.error ?? 'json'}`)) {
           return {
             status: 'STALLED',
@@ -567,12 +571,37 @@ Output strict JSON only:
         }
         continue;
       }
-      invalidCount = 0;
 
       if (action.action === 'DONE') {
-        const finalText = action.finalAnswer || ledger.lastDeliverable || planRes.text;
-        return { status: 'DONE', deliverable: finalText, turns };
+        const hasSubstantiveDone = Boolean(
+          (action.finalAnswer && action.finalAnswer.trim().length > 0) ||
+            ledger.lastDeliverable.trim().length > 0,
+        );
+        if (!hasSubstantiveDone) {
+          invalidCount++;
+          lastInvalidNote = 'Previous DONE had no finalAnswer and no executor output; issue EXECUTE or provide non-empty finalAnswer.';
+          if (invalidCount >= 2 || isStalled('empty-done')) {
+            return {
+              status: 'STALLED',
+              deliverable: '',
+              reason: 'Planner returned DONE with empty deliverable.',
+              turns,
+            };
+          }
+          continue;
+        }
+        invalidCount = 0;
+        const candidateDone = (action.finalAnswer && action.finalAnswer.trim()) || ledger.lastDeliverable;
+        const finalNotes = pullNotesFor(cursor);
+        if (finalNotes.length > 0) {
+          ledger.userNotes.push(...finalNotes);
+          if (!ledger.lastDeliverable) ledger.lastDeliverable = candidateDone;
+          continue;
+        }
+        return { status: 'DONE', deliverable: candidateDone, turns };
       }
+      invalidCount = 0;
+      lastInvalidNote = '';
       if (action.action === 'NEED_USER') {
         return {
           status: 'NEED_USER',
@@ -661,9 +690,9 @@ Execution relay protocol:
   const maybeUnifyDeliverable = async (
     item: DeliverableItem,
     effectiveMode: 'collaborate' | 'supervise',
-  ): Promise<{ item: DeliverableItem; unifiedEdited: boolean; factCheckPassed: boolean }> => {
+  ): Promise<{ item: DeliverableItem; unifiedEdited: boolean; factCheckPassed: boolean | undefined }> => {
     if (!qualityPolicy || !needsUnifiedEditor(config, qualityPolicy, effectiveMode)) {
-      return { item, unifiedEdited: false, factCheckPassed: true };
+      return { item, unifiedEdited: false, factCheckPassed: undefined };
     }
     const candidates: ModelSlot[] =
       effectiveMode === 'supervise'
@@ -714,7 +743,7 @@ ${preEditContent}
         return {
           item: { ...item, content: editRes.text },
           unifiedEdited: true,
-          factCheckPassed: true,
+          factCheckPassed: undefined,
         };
       }
 
@@ -769,7 +798,7 @@ Output strict JSON only:
         runWarnings.push('Unified edit failed fact-consistency check; returned verified pre-edit deliverable.');
       }
     }
-    return { item, unifiedEdited: false, factCheckPassed: true };
+    return { item, unifiedEdited: false, factCheckPassed: undefined };
   };
 
   // Branch 2: Single Orchestrator (1 Planner <-> 1 Executor, any model calls any model, unbounded relay)
@@ -896,6 +925,7 @@ Output strict JSON only:
 
     const isGateStalled = makeBreaker(repeatLimit);
     const supCursor = { i: 0 };
+    const gateCursor = { i: 0 };
     const supUserNotes: string[] = [];
     const issueLog: string[] = [];
     let feedback: string[] | undefined;
@@ -950,7 +980,7 @@ Output strict JSON only:
         });
       }
 
-      const freshNotes = pullNotesFor(supCursor);
+      const freshNotes = pullNotesFor(gateCursor);
       if (freshNotes.length > 0) supUserNotes.push(...freshNotes);
       const noteBlock = supUserNotes.length > 0 ? `\nMid-run user notes:\n- ${supUserNotes.join('\n- ')}\n` : '';
       const gatePrompt = `${compactTask}
@@ -986,6 +1016,13 @@ ${reviewJsonSpec('阻塞问题（PASS且无阻塞则[]）', '修改要求（PASS
       });
 
       if (verdict.verdict === 'PASS') {
+        const lateNotes = pullNotesFor(gateCursor);
+        if (lateNotes.length > 0) {
+          supUserNotes.push(...lateNotes);
+          feedback = lateNotes.map((n) => `Apply mid-run user instruction: ${n}`);
+          issueLog.push(`第 ${gateCount} 次验收前收到中途插话，已退回 Worker 应用：${lateNotes.join('；')}`);
+          continue;
+        }
         approved = true;
         reviewerComment = verdict.finalSummary || `${supLabel} 第 ${gateCount} 次验收通过`;
         break;
@@ -1015,12 +1052,15 @@ ${reviewJsonSpec('阻塞问题（PASS且无阻塞则[]）', '修改要求（PASS
     };
 
     let unifiedEdited = false;
-    let factCheckPassed = approved;
+    let factCheckPassed: boolean | undefined =
+      qualityPolicy?.factVerification === true ? approved : undefined;
     if (approved) {
       const unified = await maybeUnifyDeliverable(outItem, 'supervise');
       outItem = unified.item;
       unifiedEdited = unified.unifiedEdited;
-      factCheckPassed = unified.factCheckPassed;
+      if (unified.factCheckPassed !== undefined) {
+        factCheckPassed = unified.factCheckPassed;
+      }
     }
 
     return withQualityMeta({
@@ -1058,19 +1098,25 @@ ${reviewJsonSpec('阻塞问题（PASS且无阻塞则[]）', '修改要求（PASS
   let lastExecReport: RelayExecutorReport | undefined;
   let jointCycles = 0;
   let agreedAndFinal = false;
+  let finalReviewRan = false;
+  let reviewTruncated = false;
 
   for (let outer = 1; outer <= maxCycles; outer++) {
     const notesBefore = pullNotesFor(collabCursor);
     if (notesBefore.length > 0) collabUserNotes.push(...notesBefore);
 
+    const isVerifyPhase = Boolean(lastExecReport && lastExecReport.status === 'DONE');
+    if (isVerifyPhase && lastDeliverable.length > FULL_REVIEW_CHAR_LIMIT && !reviewTruncated) {
+      reviewTruncated = true;
+      runWarnings.push('Deliverable exceeded 32,000 chars during Collaborate review; middle section was excerpted.');
+    }
     const execContext = lastExecReport
       ? `\nExecutor (${labelC}) last status=${lastExecReport.status}` +
         (lastExecReport.decisionNeeded ? `\nDecision requested by C: ${lastExecReport.decisionNeeded}` : '') +
         (lastExecReport.blocker ? `\nBlocker reported by C: ${lastExecReport.blocker}` : '') +
-        (lastDeliverable ? `\nExecutor deliverable:\n---\n${buildReworkExcerpt(lastDeliverable, [], 3500)}\n---` : '')
+        (lastDeliverable ? `\nExecutor deliverable:\n---\n${buildReworkExcerpt(lastDeliverable, [], FULL_REVIEW_CHAR_LIMIT)}\n---` : '')
       : '';
     const notesBlock = collabUserNotes.length > 0 ? `\nMid-run user notes:\n- ${collabUserNotes.join('\n- ')}` : '';
-    const isVerifyPhase = Boolean(lastExecReport && lastExecReport.status === 'DONE');
 
     const promptDraft = `${compactTask}${execContext}${notesBlock}
 
@@ -1286,6 +1332,7 @@ ${candJson}
         (approvedCandidateFlag !== false && (consensusCard.plan.length === 0 || Boolean(consensusCard.finalAnswer))));
     if (postExecApproved) {
       agreedAndFinal = true;
+      finalReviewRan = true;
       const fa = consensusCard.finalAnswer?.trim() ?? '';
       const isAcceptToken = /^(accept|approved|pass|done|同意|通过)\b/i.test(fa) && fa.length <= 80;
       if (fa && !isAcceptToken && (!lastDeliverable || fa.length >= Math.min(80, lastDeliverable.length * 0.4))) {
@@ -1325,6 +1372,16 @@ Execution relay protocol:
       summary: `${cRep.status}: ${cRep.summary.slice(0, 90)}`,
     });
 
+    if (cRep.status === 'DONE' && qualityPolicy && !qualityPolicy.finalOutputReview) {
+      const postCNotes = pullNotesFor(collabCursor);
+      if (postCNotes.length > 0) {
+        collabUserNotes.push(...postCNotes);
+        continue;
+      }
+      agreedAndFinal = true;
+      break;
+    }
+
     if (cRep.status === 'HANDBACK') {
       const hKey = cRep.decisionNeeded || cRep.blocker || cRep.summary;
       if (jointAgreeBreaker(`c-handback:${hKey}`)) {
@@ -1346,12 +1403,23 @@ Execution relay protocol:
   };
 
   let unifiedEdited = false;
-  let factCheckPassed = agreedAndFinal;
+  let factCheckPassed: boolean | undefined =
+    qualityPolicy?.factVerification !== true
+      ? undefined
+      : reviewTruncated
+        ? undefined
+        : agreedAndFinal && finalReviewRan
+          ? true
+          : !agreedAndFinal
+            ? false
+            : undefined;
   if (agreedAndFinal) {
     const unified = await maybeUnifyDeliverable(outItem, 'collaborate');
     outItem = unified.item;
     unifiedEdited = unified.unifiedEdited;
-    factCheckPassed = unified.factCheckPassed;
+    if (unified.factCheckPassed !== undefined && !reviewTruncated) {
+      factCheckPassed = unified.factCheckPassed;
+    }
   }
 
   return withQualityMeta({

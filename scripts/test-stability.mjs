@@ -192,12 +192,13 @@ async function testRounds(store) {
   const compare = B.normalizeConfig({ orchestratorEnabled: true, orchestratorTopology: 'dual', dualSelectionMode: 'compare' });
   const supervise = B.normalizeConfig({ orchestratorEnabled: true, orchestratorTopology: 'dual', dualSelectionMode: 'supervise' });
   const collaborate = B.normalizeConfig({ orchestratorEnabled: true, orchestratorTopology: 'dual', dualSelectionMode: 'collaborate' });
-  assert.equal(B.estimate(single), 2);
-  assert.equal(B.estimate(compare), 4);
-  assert.equal(B.estimate(supervise), 3);
-  assert.equal(B.estimate(collaborate), 6);
-  assert.equal(B.planRun(single, 1).blocked, true);
-  assert.equal(B.planRun(collaborate, 6).blocked, undefined);
+  assert.equal(B.estimate(single), 3);
+  assert.equal(B.estimate(compare), 6);
+  assert.equal(B.estimate(supervise), 4);
+  assert.equal(B.estimate(collaborate), 11);
+  assert.equal(B.estimate(collaborate, { finalOutputReview: false }), 6);
+  assert.equal(B.planRun(single, 2).blocked, true);
+  assert.equal(B.planRun(collaborate, 11).blocked, undefined);
 
   // Verify unbounded dynamic relay succeeds across 6+ cycles within Max calls=24
   let handbacks = 0;

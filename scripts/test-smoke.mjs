@@ -821,7 +821,7 @@ async function testSessions() {
     assert.equal(new Workspace(store, 'first').limits.calls, 1);
     assert.equal(new Workspace(store, 'second').profiles.length, 0);
     const c = normalizeConfig({orchestratorEnabled:true, decisionMode:'collaborate', maxRounds:3});
-    assert.equal(estimate(c), 6);
+    assert.equal(estimate(c), 11);
     const req = { stage:'Review plan', model:'demo', provider:'gpt', prompt:'test' };
     let hits = 0;
     const session = new Session(store, ws.limits, createMockRunner(r => {

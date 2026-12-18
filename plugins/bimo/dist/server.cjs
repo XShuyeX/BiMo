@@ -8123,8 +8123,10 @@ function parseStructuredReviewVerdict(raw, opts = {}) {
       finalSummary
     };
   }
-  if (blocking.length === 0 && severityGate !== "strict") {
-    const promotedAdvisories = Array.from(/* @__PURE__ */ new Set([...advisories, ...legacyIssues]));
+  const classifiedSet = new Set([...blockers, ...majors, ...minors, ...unverifiedClaims].map((s) => s.toLowerCase()));
+  const unclassifiedIssues = legacyIssues.filter((s) => !classifiedSet.has(s.toLowerCase()));
+  if (blocking.length === 0 && severityGate !== "strict" && unclassifiedIssues.length === 0) {
+    const promotedAdvisories = Array.from(new Set(advisories));
     if (promotedAdvisories.length > 0) {
       return {
         verdict: "PASS",
@@ -8140,7 +8142,11 @@ function parseStructuredReviewVerdict(raw, opts = {}) {
       };
     }
   }
-  const finalBlocking = blocking.length > 0 ? blocking : legacyIssues.length > 0 ? legacyIssues : ["Reviewer requested revision"];
+  const finalBlocking = Array.from(
+    new Set(
+      unclassifiedIssues.length > 0 || blocking.length > 0 ? [...blocking, ...unclassifiedIssues] : legacyIssues.length > 0 ? legacyIssues : ["Reviewer requested revision"]
+    )
+  );
   return {
     verdict: "REVISE",
     issues: finalBlocking,
@@ -9952,18 +9958,18 @@ function policy(raw = {}) {
 }
 function estimate(c, pol) {
   if (!c.orchestratorEnabled) return 1;
+  const q = pol ? normalizeQualityPolicy(pol) : void 0;
   let minCalls;
   if (c.orchestratorTopology === "single") {
-    minCalls = 2;
-  } else if (c.dualSelectionMode === "compare") {
-    minCalls = 4;
-  } else if (c.dualSelectionMode === "supervise") {
     minCalls = 3;
-  } else {
+  } else if (c.dualSelectionMode === "compare") {
     minCalls = 6;
+  } else if (c.dualSelectionMode === "supervise") {
+    minCalls = 4;
+  } else {
+    minCalls = q && !q.finalOutputReview ? 6 : 11;
   }
-  if (!pol) return minCalls;
-  const q = normalizeQualityPolicy(pol);
+  if (!q) return minCalls;
   if (needsUnifiedEditor(c, q)) {
     minCalls += 1 + (q.factVerification ? 1 : 0);
   }
@@ -20234,6 +20240,7 @@ ${middleLines.join("\n")}
     tail
   ].join("");
 }
+var FULL_REVIEW_CHAR_LIMIT = 32e3;
 async function runOrchestration(input) {
   const startedAt = Date.now();
   const { task, contextBrief, runner } = input;
@@ -20367,6 +20374,7 @@ async function runOrchestration(input) {
     const isStalled = makeBreaker(repeatLimit);
     let turns = 0;
     let invalidCount = 0;
+    let lastInvalidNote = "";
     for (let cycle = 1; cycle <= maxCycles; cycle++) {
       const freshNotes = pullNotesFor(cursor);
       if (freshNotes.length > 0) ledger.userNotes.push(...freshNotes);
@@ -20387,7 +20395,7 @@ Decision needed from Planner: ${rep.decisionNeeded}` : "")
         statusContext.push(
           `Current executor output:
 ---
-${buildReworkExcerpt(ledger.lastDeliverable, opts.initialFeedback ?? [], 4e3)}
+${buildReworkExcerpt(ledger.lastDeliverable, opts.initialFeedback ?? [], FULL_REVIEW_CHAR_LIMIT)}
 ---`
         );
       }
@@ -20407,7 +20415,9 @@ ${opts.extraInstructions}
 ` : ""}${statusContext.length > 0 ? `
 ${statusContext.join("\n\n")}
 ` : ""}
-${invalidCount > 0 ? "\n\u26A0\uFE0F Previous response was not valid JSON. Return STRICT JSON only.\n" : ""}Rules:
+${invalidCount > 0 ? `
+\u26A0\uFE0F ${lastInvalidNote || "Previous response was not valid JSON."} Return STRICT JSON only.
+` : ""}Rules:
 - Unless no execution work is needed at all, issue action="EXECUTE" to delegate execution or revision to ${eLabel}.
 - If ${eLabel} returned HANDBACK requesting a decision, make the decision and issue updated EXECUTE instructions.
 - Only issue action="DONE" after verifying the final deliverable completely satisfies the task (put the final user-ready answer in "finalAnswer", or leave blank to accept Current executor output verbatim).
@@ -20440,6 +20450,7 @@ Output strict JSON only:
       });
       if (!action.valid || action.action === "INVALID") {
         invalidCount++;
+        lastInvalidNote = action.error || "Previous response was not valid JSON.";
         if (invalidCount >= 2 || isStalled(`invalid:${action.error ?? "json"}`)) {
           return {
             status: "STALLED",
@@ -20450,11 +20461,35 @@ Output strict JSON only:
         }
         continue;
       }
-      invalidCount = 0;
       if (action.action === "DONE") {
-        const finalText = action.finalAnswer || ledger.lastDeliverable || planRes.text;
-        return { status: "DONE", deliverable: finalText, turns };
+        const hasSubstantiveDone = Boolean(
+          action.finalAnswer && action.finalAnswer.trim().length > 0 || ledger.lastDeliverable.trim().length > 0
+        );
+        if (!hasSubstantiveDone) {
+          invalidCount++;
+          lastInvalidNote = "Previous DONE had no finalAnswer and no executor output; issue EXECUTE or provide non-empty finalAnswer.";
+          if (invalidCount >= 2 || isStalled("empty-done")) {
+            return {
+              status: "STALLED",
+              deliverable: "",
+              reason: "Planner returned DONE with empty deliverable.",
+              turns
+            };
+          }
+          continue;
+        }
+        invalidCount = 0;
+        const candidateDone = action.finalAnswer && action.finalAnswer.trim() || ledger.lastDeliverable;
+        const finalNotes = pullNotesFor(cursor);
+        if (finalNotes.length > 0) {
+          ledger.userNotes.push(...finalNotes);
+          if (!ledger.lastDeliverable) ledger.lastDeliverable = candidateDone;
+          continue;
+        }
+        return { status: "DONE", deliverable: candidateDone, turns };
       }
+      invalidCount = 0;
+      lastInvalidNote = "";
       if (action.action === "NEED_USER") {
         return {
           status: "NEED_USER",
@@ -20539,7 +20574,7 @@ Execution relay protocol:
   };
   const maybeUnifyDeliverable = async (item, effectiveMode) => {
     if (!qualityPolicy || !needsUnifiedEditor(config2, qualityPolicy, effectiveMode)) {
-      return { item, unifiedEdited: false, factCheckPassed: true };
+      return { item, unifiedEdited: false, factCheckPassed: void 0 };
     }
     const candidates = effectiveMode === "supervise" ? [
       config2.dualOrchestrator.supervise.planner,
@@ -20584,7 +20619,7 @@ ${preEditContent}
         return {
           item: { ...item, content: editRes.text },
           unifiedEdited: true,
-          factCheckPassed: true
+          factCheckPassed: void 0
         };
       }
       const verifyConsPrompt = `Compare the verified pre-edit content and the edited unified output for dropped facts, newly added exaggerations, or contradictions.
@@ -20635,7 +20670,7 @@ Output strict JSON only:
         runWarnings.push("Unified edit failed fact-consistency check; returned verified pre-edit deliverable.");
       }
     }
-    return { item, unifiedEdited: false, factCheckPassed: true };
+    return { item, unifiedEdited: false, factCheckPassed: void 0 };
   };
   if (config2.orchestratorTopology === "single") {
     const pair = config2.singleOrchestrator;
@@ -20746,6 +20781,7 @@ ${resB.deliverable}`
     const execLabel = modelLabel(sup.executor.provider, sup.executor.model);
     const isGateStalled = makeBreaker(repeatLimit);
     const supCursor = { i: 0 };
+    const gateCursor = { i: 0 };
     const supUserNotes = [];
     const issueLog = [];
     let feedback;
@@ -20796,7 +20832,7 @@ ${lastDeliverable2}`
           totalDurationMs: Date.now() - startedAt
         });
       }
-      const freshNotes = pullNotesFor(supCursor);
+      const freshNotes = pullNotesFor(gateCursor);
       if (freshNotes.length > 0) supUserNotes.push(...freshNotes);
       const noteBlock = supUserNotes.length > 0 ? `
 Mid-run user notes:
@@ -20833,6 +20869,13 @@ ${reviewJsonSpec("\u963B\u585E\u95EE\u9898\uFF08PASS\u4E14\u65E0\u963B\u585E\u52
         summary: `${verdict.verdict}: ${verdict.issues.join("\uFF1B") || "PASS"}`
       });
       if (verdict.verdict === "PASS") {
+        const lateNotes = pullNotesFor(gateCursor);
+        if (lateNotes.length > 0) {
+          supUserNotes.push(...lateNotes);
+          feedback = lateNotes.map((n) => `Apply mid-run user instruction: ${n}`);
+          issueLog.push(`\u7B2C ${gateCount} \u6B21\u9A8C\u6536\u524D\u6536\u5230\u4E2D\u9014\u63D2\u8BDD\uFF0C\u5DF2\u9000\u56DE Worker \u5E94\u7528\uFF1A${lateNotes.join("\uFF1B")}`);
+          continue;
+        }
         approved = true;
         reviewerComment = verdict.finalSummary || `${supLabel} \u7B2C ${gateCount} \u6B21\u9A8C\u6536\u901A\u8FC7`;
         break;
@@ -20860,12 +20903,14 @@ ${issueLog.map((i) => `> - ${i}`).join("\n")}
 ${lastDeliverable2}`
     };
     let unifiedEdited2 = false;
-    let factCheckPassed2 = approved;
+    let factCheckPassed2 = qualityPolicy?.factVerification === true ? approved : void 0;
     if (approved) {
       const unified = await maybeUnifyDeliverable(outItem2, "supervise");
       outItem2 = unified.item;
       unifiedEdited2 = unified.unifiedEdited;
-      factCheckPassed2 = unified.factCheckPassed;
+      if (unified.factCheckPassed !== void 0) {
+        factCheckPassed2 = unified.factCheckPassed;
+      }
     }
     return withQualityMeta({
       runId,
@@ -20899,21 +20944,27 @@ ${lastDeliverable2}`
   let lastExecReport;
   let jointCycles = 0;
   let agreedAndFinal = false;
+  let finalReviewRan = false;
+  let reviewTruncated = false;
   for (let outer = 1; outer <= maxCycles; outer++) {
     const notesBefore = pullNotesFor(collabCursor);
     if (notesBefore.length > 0) collabUserNotes.push(...notesBefore);
+    const isVerifyPhase = Boolean(lastExecReport && lastExecReport.status === "DONE");
+    if (isVerifyPhase && lastDeliverable.length > FULL_REVIEW_CHAR_LIMIT && !reviewTruncated) {
+      reviewTruncated = true;
+      runWarnings.push("Deliverable exceeded 32,000 chars during Collaborate review; middle section was excerpted.");
+    }
     const execContext = lastExecReport ? `
 Executor (${labelC}) last status=${lastExecReport.status}` + (lastExecReport.decisionNeeded ? `
 Decision requested by C: ${lastExecReport.decisionNeeded}` : "") + (lastExecReport.blocker ? `
 Blocker reported by C: ${lastExecReport.blocker}` : "") + (lastDeliverable ? `
 Executor deliverable:
 ---
-${buildReworkExcerpt(lastDeliverable, [], 3500)}
+${buildReworkExcerpt(lastDeliverable, [], FULL_REVIEW_CHAR_LIMIT)}
 ---` : "") : "";
     const notesBlock = collabUserNotes.length > 0 ? `
 Mid-run user notes:
 - ${collabUserNotes.join("\n- ")}` : "";
-    const isVerifyPhase = Boolean(lastExecReport && lastExecReport.status === "DONE");
     const promptDraft = `${compactTask}${execContext}${notesBlock}
 
 ${isVerifyPhase ? `Executor (${labelC}) finished execution. Propose your compact JSON assessment (set finalAnswer ONLY if deliverable is verified complete and ready to deliver to the user, otherwise put fix steps in "plan" for ${labelC}):` : `Collaborate with your peer to plan/decide for Executor (${labelC}). Output compact JSON card (<= 220 chars):`}
@@ -21111,6 +21162,7 @@ ${revLog.map((d) => `> - ${d}`).join("\n")}`,
     const postExecApproved = isVerifyPhase && (approvedCandidateFlag === true || approvedCandidateFlag !== false && (consensusCard.plan.length === 0 || Boolean(consensusCard.finalAnswer)));
     if (postExecApproved) {
       agreedAndFinal = true;
+      finalReviewRan = true;
       const fa = consensusCard.finalAnswer?.trim() ?? "";
       const isAcceptToken = /^(accept|approved|pass|done|同意|通过)\b/i.test(fa) && fa.length <= 80;
       if (fa && !isAcceptToken && (!lastDeliverable || fa.length >= Math.min(80, lastDeliverable.length * 0.4))) {
@@ -21155,6 +21207,15 @@ Execution relay protocol:
       durationMs: cRes.durationMs,
       summary: `${cRep.status}: ${cRep.summary.slice(0, 90)}`
     });
+    if (cRep.status === "DONE" && qualityPolicy && !qualityPolicy.finalOutputReview) {
+      const postCNotes = pullNotesFor(collabCursor);
+      if (postCNotes.length > 0) {
+        collabUserNotes.push(...postCNotes);
+        continue;
+      }
+      agreedAndFinal = true;
+      break;
+    }
     if (cRep.status === "HANDBACK") {
       const hKey = cRep.decisionNeeded || cRep.blocker || cRep.summary;
       if (jointAgreeBreaker(`c-handback:${hKey}`)) {
@@ -21172,12 +21233,14 @@ Execution relay protocol:
     content: lastDeliverable || consensusCard.finalAnswer || formatPlanText(consensusCard)
   };
   let unifiedEdited = false;
-  let factCheckPassed = agreedAndFinal;
+  let factCheckPassed = qualityPolicy?.factVerification !== true ? void 0 : reviewTruncated ? void 0 : agreedAndFinal && finalReviewRan ? true : !agreedAndFinal ? false : void 0;
   if (agreedAndFinal) {
     const unified = await maybeUnifyDeliverable(outItem, "collaborate");
     outItem = unified.item;
     unifiedEdited = unified.unifiedEdited;
-    factCheckPassed = unified.factCheckPassed;
+    if (unified.factCheckPassed !== void 0 && !reviewTruncated) {
+      factCheckPassed = unified.factCheckPassed;
+    }
   }
   return withQualityMeta({
     runId,
@@ -21498,7 +21561,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "2.0.1"
+      version: "2.0.2"
     },
     {
       capabilities: {
