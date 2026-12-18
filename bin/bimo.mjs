@@ -674,14 +674,17 @@ async function extractRelease(release, tmpDir) {
             [
               '-NoProfile',
               '-Command',
-              `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+              "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; " +
+              '[IO.Compression.ZipFile]::ExtractToDirectory($env:BIMO_ARCHIVE_FILE,$env:BIMO_ARCHIVE_DEST)',
             ],
-            { encoding: 'utf8', windowsHide: true },
+            { encoding:'utf8', windowsHide:true, timeout:60000, env:{
+              ...process.env, BIMO_ARCHIVE_FILE:zipPath, BIMO_ARCHIVE_DEST:extractDir,
+            } },
           )
         : spawnSync('unzip', ['-q', zipPath, '-d', extractDir], { encoding: 'utf8' });
 
     if (expandRes.status !== 0) {
-      throw new Error(`Failed extracting release package: ${expandRes.stderr || expandRes.stdout}`);
+      throw new Error(`Failed extracting release package: ${expandRes.error?.message || expandRes.stderr || expandRes.stdout}`);
     }
 
     const candidates = [

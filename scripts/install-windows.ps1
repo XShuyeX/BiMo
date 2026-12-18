@@ -25,6 +25,7 @@ function Assert-Tool([string]$Name) {
 }
 
 Assert-Tool 'node'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $tmp = Join-Path $env:TEMP ("bimo-win-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
@@ -91,7 +92,7 @@ try {
     $zipPath = Join-Path $tmp 'bimo-branch.zip'
     $extractDir = Join-Path $tmp 'src'
     Invoke-WebRequest -Uri "https://github.com/XShuyeX/BiMo/archive/refs/heads/$Branch.zip" -OutFile $zipPath -UseBasicParsing -TimeoutSec 90
-    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+    [IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
     $sub = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
     if (-not $sub) { throw 'Failed to locate extracted BiMo folder.' }
     $repoDir = $sub.FullName
@@ -113,7 +114,7 @@ try {
     Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $zipPath -UseBasicParsing -TimeoutSec 90
     if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne $hash) { throw 'Archive checksum mismatch.' }
     $repoDir = Join-Path $tmp 'package'
-    Expand-Archive -LiteralPath $zipPath -DestinationPath $repoDir
+    [IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $repoDir)
     if (-not (Test-Path -LiteralPath (Join-Path $repoDir 'bin/bimo.mjs'))) { throw 'Incomplete CLI package.' }
     Verify-ReleaseChecksums -RepoDir $repoDir -Tag $resolvedTag -TempDir $tmp
   }

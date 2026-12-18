@@ -46,6 +46,9 @@ jobs:
         shell: powershell
         run: ./scripts/package-windows.ps1
 
+      - name: Verify complete ZIP update and rejection of corrupted archives
+        run: node scripts/test-release.mjs
+
       - name: Check built UI language parity (100% English UI)
         shell: pwsh
         run: |
