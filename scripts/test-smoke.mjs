@@ -1116,7 +1116,7 @@ async function testMcpServerEndToEnd() {
     assert.equal(oldClear.structuredContent.clearedCurrent,false);
     const control = (action,args={}) => rpc('tools/call',{ name:'app_controls',arguments:{action,...args} });
     const info = (await control('status')).structuredContent;
-    assert.equal(info.limits.calls,16);
+    assert.equal(info.limits.calls,20);
     assert.equal((await control('save',{key:'stale',limits:{calls:3}})).isError,true);
     const profile = await control('save',{key:info.key,name:'Demo',limits:{calls:9}});
     assert.equal(profile.structuredContent.limits.calls,9);

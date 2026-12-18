@@ -312,6 +312,23 @@ export interface OrchestrationResult {
   steps: ExecutionStepTrace[];
   totalDurationMs: number;
   usedFallback?: string;
+  advisories?: string[];
+  factCheckPassed?: boolean | null;
+  unifiedEdited?: boolean;
+  autoRouteDecision?: {
+    tier: 'simple' | 'moderate' | 'complex';
+    appliedMode: string;
+    reason: string;
+    savedCalls: number;
+  };
+  qualityStats?: {
+    blockers: number;
+    majors: number;
+    minors: number;
+    exaggerationsCaught: number;
+    consistencyPassed: boolean | null;
+    consistencyRepaired?: boolean;
+  };
 }
 
 export interface RunRecord {

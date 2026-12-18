@@ -2,7 +2,7 @@
   <img src="plugins/bimo/assets/logo.svg" width="88" height="88" alt="BiMo Logo" />
 </p>
 
-<h1 align="center">BiMo (Windows Beta · v1.4.1)</h1>
+<h1 align="center">BiMo (Windows Beta · v1.5.0)</h1>
 
 <p align="center">
   <strong>Local-first SEP-1865 MCP App orchestrating ChatGPT Plus (Codex) &amp; Gemini Pro (Antigravity) on Windows using your existing CLI logins.</strong>
@@ -12,17 +12,17 @@
   <em>跨端双模型控制台（Windows Beta）：基于本机已登录的 Codex 与 Antigravity CLI 实现单模型切换、双模型协作/对比/监督、硬性权限上限控制与双订阅近实时额度监控。</em>
 </p>
 
-[Download v1.4.1 / 下载](https://github.com/XShuyeX/BiMo/releases/tag/v1.4.1) · [Windows setup / 安装与升级](chatgpt-desktop/SETUP.md) · [Security / 安全说明](SECURITY.md)
+[Download v1.5.0 / 下载](https://github.com/XShuyeX/BiMo/releases/tag/v1.5.0) · [Windows setup / 安装与升级](chatgpt-desktop/SETUP.md) · [Security / 安全说明](SECURITY.md)
 
 ## Quick start / 快速开始
 
-**Windows Beta · v1.4.1** requires Node.js 20+ and the CLI for each model you plan to use. Sign in to Codex and Antigravity for dual-model tasks. Git is required for change previews. This release is unsigned.
+**Windows Beta · v1.5.0** requires Node.js 20+ and the CLI for each model you plan to use. Sign in to Codex and Antigravity for dual-model tasks. Git is required for change previews. This release is unsigned.
 
-1. 下载 [Windows 安装程序](https://github.com/XShuyeX/BiMo/releases/download/v1.4.1/BiMo-Setup-1.4.1.exe) 或 [完整 ZIP](https://github.com/XShuyeX/BiMo/releases/download/v1.4.1/bimo-v1.4.1.zip)，按[指南](chatgpt-desktop/SETUP.md)核对 SHA-256。安装包不包含 Node.js、Codex 或 Antigravity。
+1. 下载 [Windows 安装程序](https://github.com/XShuyeX/BiMo/releases/download/v1.5.0/BiMo-Setup-1.5.0.exe) 或 [完整 ZIP](https://github.com/XShuyeX/BiMo/releases/download/v1.5.0/bimo-v1.5.0.zip)，按[指南](chatgpt-desktop/SETUP.md)核对 SHA-256。安装包不包含 Node.js、Codex 或 Antigravity。
 2. 双击 EXE，或将 ZIP 解压到固定目录，在该目录打开 PowerShell 并运行 `node bin/bimo.mjs install --local-marketplace`。请保留本地插件市场所在目录。
-3. 重启宿主并新建会话，输入“打开 BiMo 控制台”。先用只读模式测试，再为可写任务选择干净的 Git 仓库根目录。
+3. 重启宿主并新建会话，输入“打开 BiMo 控制台”。先用只读模式测试，可在 **Run controls** 中一键点击 **Load Balanced preset** 体验“GPT 严谨把关 + Gemini 清晰主创”。
 
-**1.4.1 稳定性更新**　配置损坏时停止调用。历史保存失败会显示警告并保留本次回答。执行前按调用上限计算可用轮次，监督返工保留上下文。指定版本更新无需查询 GitHub Releases API。详见[升级与恢复](chatgpt-desktop/SETUP.md)。
+**1.5.0 双模型优势互补与质量门控更新**　新增阶段感知角色提示词（抑制 GPT 保守套话与 Gemini 夸大倾向）、质量准则同步注入主创与审核阶段、分级审核（`Blockers only` / `Major & blockers` / `Strict`）、创新性保护、协作/执行后**最终成品核验**、**最终统一编辑**消除 `Split` 机械拼接、编辑前后**事实一致性核对**（失败自动修复或回退）、输出简洁度设置、可读性/保守度智能分流（**Smart auto-route**）、**Balanced** 一键预设与本地工作区非敏感质量统计。详见[升级与恢复](chatgpt-desktop/SETUP.md)。
 
 **Upgrading from 1.2.x?** Existing settings remain in `%USERPROFILE%\.bimo`. History is optional. Select **Encrypt existing workspace history** to migrate older workspace files. Check **Run controls** before approving any edits.
 
@@ -40,6 +40,7 @@
 | **Server-Enforced Permissions & Routing Lock** | Presets (`Read-only`, `Workspace`, `Auto`, `Full`) and `workingDir` act as a hard server-side ceiling. `Lock routing` (`lockOrchestration`, **enabled by default**) also prevents model tool calls from changing decision mode, rounds, topology, or aliases; callers cannot enable `BiMo` when `Off`. |
 | **Near-Real-Time 5h & 7d Quotas** | Reads GPT Plus rolling 5h/weekly quotas via `codex app-server` and Gemini Pro 5h/weekly quotas via `agy usage --output-format json` (`agy >= 1.5.22`, 60-second local cache). |
 | **Opt-In History Privacy** | Run history persistence (`saveHistory`) is **off by default**. New history uses Windows DPAPI and lock-guarded files partitioned per workspace hash (effective `workingDir`, unique/sorted host MCP workspace roots, or `cwd`), is excluded from model-visible `structuredContent`, separates `Clear` (`scope: 'current'`) from `Clear legacy` (`scope: 'legacy'`), and verifies disk removal. |
+| **Dual-Model Complementarity & Output Quality (`v1.5.0`)** | **Role prompts** suppress GPT defensive filler while keeping rigor, and keep Gemini clear/creative while curbing exaggeration; shared **Quality & review criteria** reach creators on round 1; **Final output review** checks executed deliverables; **Unified editor + Verify consistency** merges Split outputs and rolls back cleanly if facts are dropped or overstated; **Severity gating**, **Output style**, **Protect creativity**, **Smart auto-route**, **Balanced** preset, and aggregate workspace quality stats keep runs crisp and reliable. |
 
 ---
 
@@ -47,9 +48,10 @@
 
 Expand **Run controls** to see active calls, duration and budget. **Stop** cancels this server's active run. The last completed run can be exported as Markdown until another run starts or you clear current history. Exports are plaintext. Hosts can restrict file downloads.
 
-- Defaults are 16 CLI calls and 15 minutes per task, with early stopping after three identical proposal rejections or repeated review instructions. Set repetitions to 0 to disable. Collaborate can require 2 drafts + 3 calls per review + executor calls. The budget counts CLI calls. Five rounds with one executor can need 18 calls and ten with two can need 34. The panel warns when only fewer rounds fit. BiMo reserves execution and final review capacity and refuses to start if the minimum cannot fit. Saved limits stay unchanged.
+- Defaults are 20 CLI calls (to accommodate default Collaborate/Split with post-execution review, unified edit, and fact consistency checks) and 15 minutes per task, with early stopping after three identical proposal rejections or repeated review instructions. Set repetitions to 0 to disable. Run budget counts CLI calls (`estimate()` accounts for decisions, executors, final output review, unified editor, and consistency verification) and refuses to start if the minimum cannot fit. Saved limits stay unchanged.
+- **Output quality & complementarity**: configure **Output style** (`Concise` / `Balanced` / `Detailed`), **Review gate** (`Blockers only` / `Major & blockers` / `Strict`), **Auto-route** (`Off` / `Smart`, routing short read-only Q&A to 1 direct call while keeping complex/writable tasks on full orchestration), **Role prompts**, **Final output review**, **Unified editor**, **Fact verification**, and **Protect creativity**, or click **Load Balanced preset** (`Supervise #1 GPT -> #2 Gemini`, no extra executors, `2r`, anti-exaggeration rubric). Aggregate **Quality stats** stay local (`quality-metrics-<workspaceHash>.json`) with integer counters only.
 - After a time or quota stop, an available draft (up to 16,000 characters) is marked incomplete. It cannot be applied or added to history. Clear removes the current server's report and events. Discard a pending diff separately.
-- A nonzero quota floor stops further calls when a reported window reaches the floor or the provider reports no usable quota. Usage data may lag by 60 seconds. CLI version display refreshes after 30 seconds or on a manual environment check. Activation and permission settings are read separately. Additional review criteria are sent to the reviewers.
+- A nonzero quota floor stops further calls when a reported window reaches the floor or the provider reports no usable quota. Usage data may lag by 60 seconds. CLI version display refreshes after 30 seconds or on a manual environment check. Activation and permission settings are read separately. Quality & review criteria are sent across creators, executors, and reviewers (retaining required JSON schemas).
 - Save up to 12 routing presets per workspace. Loading a preset changes the shared active route and workspace limits, keeping permissions, activation, history and retention unchanged.
 - History is off by default. Windows DPAPI protects new saved records for the current Windows account. **Encrypt existing workspace history** migrates the selected workspace. Zero days keeps up to 50 records. Shortening retention removes expired records on save or subsequent access. Clear old unscoped history separately.
 
@@ -113,10 +115,10 @@ From the extracted ZIP, install the bundled build with one command:
 node bin/bimo.mjs install --local-marketplace
 ```
 
-For a GitHub-backed Codex marketplace pinned to the v1.4.1 tag, use the verified release script:
+For a GitHub-backed Codex marketplace pinned to the v1.5.0 tag, use the verified release script:
 
 ```powershell
-powershell.exe -NoProfile -File .\scripts\install-windows.ps1 -Version v1.4.1
+powershell.exe -NoProfile -File .\scripts\install-windows.ps1 -Version v1.5.0
 ```
 
 ### 4. CLI Maintenance & Exit Codes
@@ -124,7 +126,7 @@ powershell.exe -NoProfile -File .\scripts\install-windows.ps1 -Version v1.4.1
 ```powershell
 node bin/bimo.mjs doctor                 # Independent Antigravity + Codex checks, Windows sandbox status, stdio MCP probe
 node bin/bimo.mjs doctor --skip-agy      # Verify Codex-only installations cleanly
-node bin/bimo.mjs update --from-release --version v1.4.1  # Download & SHA-256 verify full bimo-vX.Y.Z.zip package, backup + update both hosts
+node bin/bimo.mjs update --from-release --version v1.5.0  # Download & SHA-256 verify full bimo-vX.Y.Z.zip package, backup + update both hosts
 node bin/bimo.mjs rollback               # Restore latest Antigravity + Codex cache backup & pin marketplace ref
 node bin/bimo.mjs uninstall              # Ownership-guarded (.bimo-managed.json) removal of BiMo-managed files
 ```

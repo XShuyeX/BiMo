@@ -1,4 +1,5 @@
 import { Session, Workspace, planRun, Policy } from './controls.js';
+import { QualityMetricsStore } from './quality.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -88,6 +89,31 @@ function formatResultMarkdown(res: OrchestrationResult): string {
         ? '✅ CONSENSUS'
         : `⚠️ ${res.consensusStatus}`;
     headerLines.push(`> 协作状态：${badge}${roundInfo}`);
+  }
+  if (res.autoRouteDecision) {
+    headerLines.push(
+      `> 智能分流：\`${res.autoRouteDecision.tier}\` → ${res.autoRouteDecision.appliedMode}（节省约 ${res.autoRouteDecision.savedCalls} 次调用 · ${res.autoRouteDecision.reason}）`,
+    );
+  }
+  const qBadges: string[] = [];
+  if (res.factCheckPassed === true) qBadges.push('事实核验 ✅');
+  else if (res.factCheckPassed === false) qBadges.push('事实核验 ⚠️');
+  if (res.unifiedEdited) qBadges.push('最终统一编辑 ✅');
+  if (res.qualityStats) {
+    const qs = res.qualityStats;
+    qBadges.push(`分级问题 B:${qs.blockers}/M:${qs.majors}/m:${qs.minors}`);
+    if (qs.exaggerationsCaught > 0) qBadges.push(`拦截夸大:${qs.exaggerationsCaught}`);
+    if (qs.consistencyPassed === true) {
+      qBadges.push(qs.consistencyRepaired ? '编辑一致性:修复通过' : '编辑一致性 ✅');
+    } else if (qs.consistencyPassed === false) {
+      qBadges.push('编辑一致性:已回退已验证正本 ⚠️');
+    }
+  }
+  if (qBadges.length > 0) {
+    headerLines.push(`> 质量门控：${qBadges.join(' · ')}`);
+  }
+  if (res.advisories && res.advisories.length > 0) {
+    headerLines.push(`> 非阻塞参考建议：\n${res.advisories.slice(0, 6).map((a) => `> - ${a}`).join('\n')}`);
   }
 
   const body = res.deliverables
@@ -199,23 +225,27 @@ async function historyOverview(store: ConfigStore, scope?: string) {
 }
 
 async function runWithLimits(session: Session, config: OrchestratorConfig, task: string, contextBrief?: string) {
-  const plan = planRun(config, session.limits.calls);
+  const plan = planRun(config, session.limits.calls, session.limits);
   if (plan.blocked) throw new Error(plan.warning);
   const warnings = plan.warning ? [plan.warning] : [];
   let checkpoint: OrchestrationResult['deliverables'][number] | undefined;
   try {
     const result = await runOrchestration({
-      task, contextBrief, config: plan.config, repeatLimit: session.limits.repeatLimit,
+      task,
+      contextBrief,
+      config: plan.config,
+      repeatLimit: session.limits.repeatLimit,
+      quality: session.limits,
       runner: { async run(req, cfg, cap) {
         const reply = await session.run(req, cfg, cap);
-        if (!/Review|Verify/.test(req.stage ?? '')) {
+        if (!/Review|Verify|Unify/.test(req.stage ?? '')) {
           checkpoint = {id:'incomplete', title:'Incomplete draft (unapproved)', providerLabel:req.provider,
             model:reply.resolvedModel, effort:req.effort, content:reply.text.slice(0,16000)};
         }
         return reply;
       } },
     });
-    result.warnings = warnings;
+    result.warnings = [...warnings, ...(result.warnings ?? [])];
     return result;
   } catch (err) {
     if (!checkpoint || !['Call budget reached','Time limit reached','Quota low or unavailable'].includes(session.status)) throw err;
@@ -281,7 +311,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.4.1',
+      version: '1.5.0',
     },
     {
       capabilities: {
@@ -540,13 +570,16 @@ export function createBiMoServer(store: ConfigStore) {
           active.stop();
         }
         const workspace = new Workspace(store, scope);
+        const metricsStore = new QualityMetricsStore(store.dataDir, key);
         let report: string | undefined;
-        if (['save', 'load', 'delete'].includes(action)) {
+        if (['save', 'load', 'delete', 'balanced'].includes(action)) {
           if (current?.running) throw new Error('Wait for the active run to finish.');
           workspace.change(action, String(args.name ?? '').trim().slice(0,48), (args.limits ?? {}) as Partial<Policy>);
           await store.maintainHistory(scope, workspace.limits.retention);
         } else if (action === 'encrypt') {
           await store.maintainHistory(scope, workspace.limits.retention, true);
+        } else if (action === 'reset_metrics') {
+          metricsStore.reset();
         } else if (action !== 'status' && action !== 'stop') {
           if (!active || active.id !== args.id) throw new Error('Run changed. Refresh the panel.');
           if (action === 'approve') active.approve(args.token);
@@ -559,10 +592,11 @@ export function createBiMoServer(store: ConfigStore) {
           }
           else throw new Error('Unknown action.');
         }
-        const plan = planRun(store.loadConfig(), workspace.limits.calls);
+        const plan = planRun(store.loadConfig(), workspace.limits.calls, workspace.limits);
         return { content: [], _meta: { ...active?.panel(), report }, structuredContent: {
           key, limits: workspace.limits, profiles: workspace.profiles.map(p => p.name),
-          estimate: plan.requested, budgetWarning: plan.warning, blocked: plan.blocked, session: active?.snapshot(),
+          estimate: plan.requested, budgetWarning: plan.warning, blocked: plan.blocked,
+          session: active?.snapshot(), qualityMetrics: metricsStore.summarize(),
         } };
       }
 
@@ -686,7 +720,10 @@ export function createBiMoServer(store: ConfigStore) {
         session = begin(historyScope, extra.signal);
         const result = await runWithLimits(session, activeConfig, task, contextBrief);
         const log = session.events.map((e,i) => [i+1,e.stage,e.provider,e.model,e.elapsed ?? 0].join(' | '));
-        if (!result.interrupted) session.finish(result.approved !== false);
+        if (!result.interrupted) {
+          session.finish(result.approved !== false);
+          new QualityMetricsStore(store.dataDir, resolveWorkspaceHash(historyScope)).recordRun(result, session.events);
+        }
         finalizing = true;
         try {
           if (!result.interrupted && activeConfig.saveHistory && store.loadConfig().saveHistory) {
@@ -821,6 +858,9 @@ export function createBiMoServer(store: ConfigStore) {
           clearScope === 'current' || clearScope === 'all' ? await store.clearHistory(scope) : false;
         const clearedLegacy =
           clearScope === 'legacy' || clearScope === 'all' ? await store.clearLegacyHistory() : false;
+        if (clearedCurrent) {
+          new QualityMetricsStore(store.dataDir, resolveWorkspaceHash(scope)).reset();
+        }
         if (clearedCurrent && active) {
           active.forget();
           if (!active.preview?.view() && current === active) current = undefined;

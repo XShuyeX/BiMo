@@ -1,6 +1,6 @@
 {
   "name": "bimo",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "private": false,
   "engines": {
     "node": ">=20.0.0"
@@ -22,7 +22,7 @@
     "setup": "npm run build && node bin/bimo.mjs install",
     "doctor": "node bin/bimo.mjs doctor",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/test-smoke.mjs && node scripts/test-lifecycle.mjs && node scripts/test-stability.mjs"
+    "test": "node scripts/test-smoke.mjs && node scripts/test-lifecycle.mjs && node scripts/test-stability.mjs && node scripts/test-quality.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",
