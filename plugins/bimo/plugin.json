@@ -2,7 +2,7 @@
   "name": "bimo",
   "displayName": "BiMo",
   "description": "BiMo 双模型控制台：打通 GPT Plus (Astra/Sol/Terra/Luna) 与 Gemini Pro (Neon/Carbon/Hydrogen)，支持全档位调节、模型权限控制、常态/Orchestrator 协作/对比/监督模式及双订阅 5 小时/周额度监控。",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 BiMo 控制台，查看 GPT Plus 和 Gemini Pro 当前的 5 小时及周额度与权限设置",

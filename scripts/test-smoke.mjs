@@ -382,9 +382,9 @@ async function testSecurityAndPrivacyHardening() {
     assert.equal(store.hasLegacyHistory(), false);
     fs.writeFileSync(store.legacyHistoryPath, '{"runId":"legacy1"}\n', 'utf8');
     assert.equal(store.hasLegacyHistory(), true);
-    assert.equal(store.clearLegacyHistory(), true);
+    assert.equal(await store.clearLegacyHistory(), true);
     assert.equal(store.hasLegacyHistory(), false);
-    store.appendRun(
+    await store.appendRun(
       {
         runId: 'r1',
         timestamp: Date.now(),
@@ -397,7 +397,7 @@ async function testSecurityAndPrivacyHardening() {
       },
       'C:\\Work\\RepoA',
     );
-    store.appendRun(
+    await store.appendRun(
       {
         runId: 'r2',
         timestamp: Date.now(),
@@ -412,7 +412,7 @@ async function testSecurityAndPrivacyHardening() {
     );
     assert.equal(store.loadRecentRuns(8, 'C:\\Work\\RepoA').length, 1);
     assert.equal(store.loadRecentRuns(8, 'C:\\Work\\RepoB').length, 1);
-    store.clearHistory('C:\\Work\\RepoA');
+    await store.clearHistory('C:\\Work\\RepoA');
     assert.equal(store.loadRecentRuns(8, 'C:\\Work\\RepoA').length, 0);
     assert.equal(store.loadRecentRuns(8, 'C:\\Work\\RepoB').length, 1);
   } finally {
@@ -429,7 +429,7 @@ async function testSecurityAndPrivacyHardening() {
     // P0-1: Clear legacy vs clear current separation at ConfigStore level
     const scopeCfg = corruptStore.saveConfig({ ...DEFAULT_CONFIG, saveHistory: true });
     assert.equal(scopeCfg.saveHistory, true);
-    corruptStore.appendRun(
+    await corruptStore.appendRun(
       {
         runId: 'ws-run-1',
         timestamp: Date.now(),
@@ -444,7 +444,7 @@ async function testSecurityAndPrivacyHardening() {
     );
     fs.writeFileSync(path.join(corruptDir, 'history.jsonl'), '{"id":"legacy-1"}\n', 'utf8');
     assert.equal(corruptStore.hasLegacyHistory(), true);
-    assert.equal(corruptStore.clearLegacyHistory(), true);
+    assert.equal(await corruptStore.clearLegacyHistory(), true);
     assert.equal(corruptStore.hasLegacyHistory(), false);
     assert.equal(corruptStore.loadRecentRuns(8, 'C:\\Work\\ScopedRepo').length, 1, 'clearLegacyHistory must not delete current workspace history');
   } finally {
@@ -930,11 +930,11 @@ async function testPreview() {
       '-c','core.hooksPath=NUL','commit','-qm','snapshot');
     const store = new ConfigStore(path.join(dir,'data'));
     const record = {runId:'fixture', taskPreview:'private-test-note', timestamp:Date.now()-86400000*10};
-    store.appendRun(record,source);
+    await store.appendRun(record,source);
     const raw = fs.readFileSync(store.getHistoryPath(source),'utf8');
     assert.ok(raw.startsWith('BIMO-DPAPI-1:') && !raw.includes(record.taskPreview));
     assert.equal(new ConfigStore(store.dataDir).loadRecentRuns(1,source)[0].runId,record.runId);
-    store.maintainHistory(source,7);
+    await store.maintainHistory(source,7);
     assert.equal(store.getHistoryCount(source),0);
     const cfg = normalizeConfig({permissions:{preset:'workspace-write',workingDir:source}});
     let calls = 0;

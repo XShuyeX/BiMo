@@ -175,6 +175,7 @@ interface PanelState {
   quotas: DualQuotaSnapshot | null;
   recentRuns: RunRecord[];
   historyCount?: number;
+  historyWarning?: string;
   hasLegacyHistory?: boolean;
   workspaceScopeHash?: string;
   cleared?: boolean;
@@ -182,6 +183,7 @@ interface PanelState {
   clearedLegacy?: boolean;
   legacyCleared?: boolean;
   latestResult?: {
+    warnings?: string[];
     topology: string;
     decisionMode: string;
     consensusStatus?: string;
@@ -254,7 +256,7 @@ function getSkybridge(): OpenAISkybridge | undefined {
 
 let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
 
-const app = new App({ name: 'bimo', version: '1.4.0' });
+const app = new App({ name: 'bimo', version: '1.4.1' });
 
 async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (bridgeMode === 'skybridge') {
@@ -787,10 +789,12 @@ function renderRunnerAndHistory(): string {
               class="micro-tag"
               data-action="clear-history"
               title="Clear workspace history"
-              ${clearingHistory || (savedCount === 0 && !latest) ? 'disabled' : ''}
+              ${clearingHistory || runningTest || loadingHistory ? 'disabled' : ''}
             >Clear</button>
           </span>
         </div>
+        ${(state.latestResult?.warnings ?? []).map(w => '<div class="quota-err">' + esc(w) + '</div>').join('')}
+        ${state.historyWarning ? '<div class="quota-err">' + esc(state.historyWarning) + '</div>' : ''}
         ${
           loadingHistory
             ? '<div class="quota-err">Loading history...</div>'
@@ -1043,6 +1047,7 @@ function applyResultPayload(raw: unknown): { needsUiRefresh: boolean; workspaceC
   if (sc.recentRuns) state.recentRuns = sc.recentRuns;
   if (typeof sc.historyCount === 'number') state.historyCount = sc.historyCount;
   if (typeof sc.hasLegacyHistory === 'boolean') state.hasLegacyHistory = sc.hasLegacyHistory;
+  if (typeof sc.historyWarning === 'string') state.historyWarning = sc.historyWarning;
   if (sc.latestResult) state.latestResult = sc.latestResult;
   render();
 
@@ -1384,6 +1389,9 @@ function bindEvents(): void {
           if (typeof sc.hasLegacyHistory === 'boolean') {
             state.hasLegacyHistory = sc.hasLegacyHistory;
           }
+          controls.forget();
+          testPromptDraft = '';
+          state.historyWarning = '';
           statusMessage = 'History cleared';
         } else {
           if (sc?.recentRuns) state.recentRuns = sc.recentRuns;
@@ -1467,7 +1475,8 @@ function bindEvents(): void {
             (res as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? 'Failed';
           statusMessage = msg.slice(0, 80);
         } else {
-          statusMessage = 'Done';
+          statusMessage = state.latestResult?.warnings?.[0] ||
+            (state.latestResult?.approved === false ? 'Review required' : 'Done');
         }
       } catch (err) {
         statusMessage = `Error: ${err instanceof Error ? err.message : String(err)}`;

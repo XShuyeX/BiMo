@@ -35,6 +35,23 @@ export function estimate(c: OrchestratorConfig) {
   return 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
 }
 
+// Budget for the worst case, including execution and the final review.
+export function planRun(config: OrchestratorConfig, calls: number) {
+  const requested = estimate(config);
+  if (requested <= calls) return {config, requested};
+  if (config.orchestratorEnabled && getActiveDecisionSlots(config).length === 2 &&
+      config.decisionMode !== 'compare') {
+    for (let maxRounds = config.maxRounds - 1; maxRounds >= 1; maxRounds--) {
+      const adjusted = normalizeConfig({...config, maxRounds});
+      if (estimate(adjusted) <= calls) return {config: adjusted, requested,
+        warning: 'Review limit reduced from ' + config.maxRounds + ' to ' + adjusted.maxRounds +
+          ' for this run. Allow ' + requested + ' calls for the full plan.'};
+    }
+  }
+  return {config, requested, blocked: true,
+    warning: 'Call limit too low. Increase Max calls to ' + requested + ' or simplify routing.'};
+}
+
 // Profiles never restore permissions, the active switch or a saved directory.
 function routing(c: OrchestratorConfig) {
   const { normal, orchestratorEnabled, decisionOrder, decisionModels, executionModels,
@@ -50,9 +67,19 @@ export class Workspace {
   constructor(private store: ConfigStore, scope?: string) {
     this.file = path.join(store.dataDir, 'controls-' + resolveWorkspaceHash(scope) + '.json');
     if (fs.existsSync(this.file)) {
-      const data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      this.limits = policy(data.limits);
-      this.profiles = data.profiles;
+      try {
+        const data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+        const limits = policy(data.limits);
+        if (!data.limits || !Object.keys(defaults).every(k =>
+          data.limits[k] === limits[k as keyof Policy]) ||
+          !Array.isArray(data.profiles) ||
+          !data.profiles.every((p: Profile) => typeof p?.name === 'string' && p.route && p.limits))
+          throw new Error();
+        this.limits = limits;
+        this.profiles = data.profiles;
+      } catch {
+        throw new Error('Invalid workspace controls. Restore ' + path.basename(this.file) + ' before running.');
+      }
     }
   }
   change(action: string, name: string, limits: Partial<Policy>) {
@@ -90,13 +117,18 @@ export class Session implements ModelRunner {
   events: Activity[] = [];
   controller = new AbortController();
   timer: NodeJS.Timeout;
+  private detach?: () => void;
   private pendingQuota?: ReturnType<typeof getDualQuotas>;
   constructor(readonly store: ConfigStore, readonly limits: Policy, readonly inner: ModelRunner,
     readonly scope: string, signal?: AbortSignal, readonly source?: string) {
     this.timer = setTimeout(() => this.stop('Time limit reached'), limits.minutes * 60_000);
     this.timer.unref();
     if (signal?.aborted) this.stop();
-    else signal?.addEventListener('abort', () => this.stop(), {once: true});
+    else if (signal) {
+      const cancel = () => this.stop();
+      signal.addEventListener('abort', cancel, {once:true});
+      this.detach = () => signal.removeEventListener('abort', cancel);
+    }
   }
   preview?: Preview;
   private waiting?: Promise<void>;
@@ -141,6 +173,7 @@ export class Session implements ModelRunner {
     if (!this.running) return;
     this.status = reason;
     clearTimeout(this.timer);
+    this.detach?.();
     this.controller.abort(new Error(reason));
     this.accept = undefined;
     this.plan = undefined;
@@ -150,10 +183,18 @@ export class Session implements ModelRunner {
     this.controller.signal.throwIfAborted();
     this.preview?.capture(ok);
     clearTimeout(this.timer);
+    this.detach?.();
     if (this.running) this.status = ok ? 'Completed' : 'Review required';
     this.report = report;
   }
   report?: string;
+  forget() {
+    if (this.running) throw new Error('Stop the active run first.');
+    this.report = undefined;
+    this.events = [];
+    this.plan = undefined;
+    this.waiting = undefined;
+  }
   snapshot() {
     return { id: this.id, started: this.started, status: this.status, events: this.events,
       budget: this.limits.calls, running: this.running, hasReport: !!this.report };

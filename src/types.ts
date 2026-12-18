@@ -294,6 +294,8 @@ export interface DeliverableItem {
 export type ConsensusStatus = 'CONSENSUS' | 'DISAGREEMENT' | 'ARBITRATED' | 'INVALID';
 
 export interface OrchestrationResult {
+  warnings?: string[];
+  interrupted?: string;
   runId: string;
   timestamp: number;
   topology: string;

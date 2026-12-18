@@ -284,10 +284,10 @@ export function parseReviewVerdict(raw: string): ReviewVerdict {
     typeof obj.finalSummary === 'string' ? obj.finalSummary.trim() : undefined;
 
   if (verdictRaw === 'PASS') {
-    if (issues.length > 0) {
+    if (issues.length > 0 || fixes.length > 0) {
       return {
         verdict: 'REVISE',
-        issues,
+        issues: issues.length ? issues : fixes,
         fixes: fixes.length > 0 ? fixes : issues,
         finalSummary,
       };
@@ -1241,7 +1241,7 @@ ${candidatePayload}
         ? hasExecutors
           ? `${compactTask}\n\n请作为方案产出者提出紧凑的执行方案（≤240字），将接受 ${reviewerLabel} 严格审查。输出 JSON：\n{"stance":"核心方案","plan":["步骤1","步骤2"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]}`
           : `${compactTask}\n\n请作为主干产出者直接给出完整高质量回答（将由 ${reviewerLabel} 严格审查）。`
-        : `任务：${task}\n\n你上一版产出：\n${currentDraft}\n\n审查者（${reviewerLabel}）打回要求：\n- ${lastFixes.join('\n- ')}\n\n请精准针对上述问题修改并给出完整更新版。`;
+        : `${compactTask}\n\n你上一版产出：\n${currentDraft}\n\n审查者（${reviewerLabel}）打回要求：\n- ${lastFixes.join('\n- ')}\n\n请精准针对上述问题修改并给出完整更新版。`;
 
     const workerRes = await stage('Draft').run(
       {
@@ -1272,7 +1272,7 @@ ${candidatePayload}
 ${currentDraft}
 ---
 请严格检查事实、逻辑漏洞、边界条件和完整性，只输出 JSON（issues 必须为字符串数组）：
-{"verdict":"PASS 或 REVISE","issues":["发现的问题（若PASS必须为空数组 []）"],"fixes":["需要修改的具体要求（简明要点）"],"finalSummary":"若PASS可附带一句简短确认或补充"}`;
+{"verdict":"PASS 或 REVISE","issues":["发现的问题（若PASS必须为空数组 []）"],"fixes":["需要修改的具体要求（PASS 时必须是空数组）"],"finalSummary":"若PASS可附带一句简短确认或补充"}`;
 
     const auditRes = await stage('Review plan').run(
       {
@@ -1330,7 +1330,7 @@ ${currentDraft}
           id: 'supervise_result',
           title: approved
             ? `监督审查通过（${reviewsUsed}/${effectiveMaxRounds} 次 · 审查：${reviewerLabel} ｜ 产出：${workerLabel}）`
-            : `监督未满意（已达 ${reviewsUsed}/${effectiveMaxRounds} 次审查上限 · 附问题报告）`,
+            : `监督未满意（已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查 · 附问题报告）`,
           providerLabel: `${reviewerLabel} 监督 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
@@ -1358,7 +1358,7 @@ ${currentDraft}
       deliverables: [
         {
           id: 'supervise_precheck_rejected',
-          title: `监督预审未通过（已达 ${reviewsUsed}/${effectiveMaxRounds} 次 · 已阻止进入执行层）`,
+          title: `监督预审未通过（已完成 ${reviewsUsed}/${effectiveMaxRounds} 次 · 已阻止进入执行层）`,
           providerLabel: `${reviewerLabel} 监督 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
@@ -1394,7 +1394,7 @@ ${currentDraft}
 ${combinedExecBody}
 ---
 只输出严格 JSON（issues 必须为字符串数组）：
-{"verdict":"PASS 或 REVISE","issues":["遗留问题（若PASS必须为空数组 []）"],"fixes":["修改建议"],"finalSummary":"审查结论"}`;
+{"verdict":"PASS 或 REVISE","issues":["遗留问题（若PASS必须为空数组 []）"],"fixes":["修改建议（PASS 时必须是空数组）"],"finalSummary":"审查结论"}`;
 
     const gateRes = await stage('Verify output').run(
       {
@@ -1442,7 +1442,7 @@ ${combinedExecBody}
   if (!approved) {
     const flagged = execDeliverables.map((d) => ({
       ...d,
-      title: `${d.title}（⚠️ 已达 ${reviewsUsed}/${effectiveMaxRounds} 次审查仍未满意）`,
+      title: `${d.title}（⚠️ 已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查仍未满意）`,
       content: `> ⚠️ 审核已停止（${reviewsUsed}/${effectiveMaxRounds} 次），审查者 **${reviewerLabel}** 仍未给出 PASS，现输出结果并附问题报告：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${d.content}`,
     }));
     return {

@@ -1,0 +1,4 @@
+# Keep marketplace checkouts byte-identical to the release checksums.
+plugins/bimo/dist/app.html text eol=lf
+plugins/bimo/dist/server.cjs text eol=lf
+scripts/install-windows.ps1 text eol=lf

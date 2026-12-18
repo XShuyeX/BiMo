@@ -1,4 +1,4 @@
-import { Session, Workspace, estimate, Policy } from './controls.js';
+import { Session, Workspace, planRun, Policy } from './controls.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +22,7 @@ import {
   ProviderId,
   RunRecord,
   enforcePermissionCeiling,
+  getTopologyTag,
   isWritablePermission,
   normalizeConfig,
   normalizeEffort,
@@ -73,6 +74,7 @@ function formatResultMarkdown(res: OrchestrationResult): string {
   const headerLines = [
     `**BiMo 调度结果**（\`${res.topology}\` · 耗时 ${(res.totalDurationMs / 1000).toFixed(1)}s）`,
   ];
+  for (const warning of res.warnings ?? []) headerLines.push('> ⚠️ ' + warning);
   const roundInfo =
     typeof res.roundsUsed === 'number' && typeof res.maxRounds === 'number'
       ? `（审核轮次 ${res.roundsUsed}/${res.maxRounds}）`
@@ -187,6 +189,47 @@ function resolveHistoryScope(config: OrchestratorConfig, hostRoot?: string): str
   return undefined;
 }
 
+async function historyOverview(store: ConfigStore, scope?: string) {
+  try {
+    await store.maintainHistory(scope, new Workspace(store,scope).limits.retention);
+    return {historyCount: store.getHistoryCount(scope), historyWarning: ''};
+  } catch {
+    return {historyCount: undefined, historyWarning: 'History unavailable. Existing files retained.'};
+  }
+}
+
+async function runWithLimits(session: Session, config: OrchestratorConfig, task: string, contextBrief?: string) {
+  const plan = planRun(config, session.limits.calls);
+  if (plan.blocked) throw new Error(plan.warning);
+  const warnings = plan.warning ? [plan.warning] : [];
+  let checkpoint: OrchestrationResult['deliverables'][number] | undefined;
+  try {
+    const result = await runOrchestration({
+      task, contextBrief, config: plan.config, repeatLimit: session.limits.repeatLimit,
+      runner: { async run(req, cfg, cap) {
+        const reply = await session.run(req, cfg, cap);
+        if (!/Review|Verify/.test(req.stage ?? '')) {
+          checkpoint = {id:'incomplete', title:'Incomplete draft (unapproved)', providerLabel:req.provider,
+            model:reply.resolvedModel, effort:req.effort, content:reply.text.slice(0,16000)};
+        }
+        return reply;
+      } },
+    });
+    result.warnings = warnings;
+    return result;
+  } catch (err) {
+    if (!checkpoint || !['Call budget reached','Time limit reached','Quota low or unavailable'].includes(session.status)) throw err;
+    warnings.push(session.status + '. Incomplete draft only (up to 16000 characters). No changes applied.');
+    const partial: OrchestrationResult = {
+      runId: session.id, timestamp:session.started, topology:getTopologyTag(plan.config),
+      orchestratorEnabled:config.orchestratorEnabled, decisionMode:config.decisionMode, executionStrategy:'none',
+      approved:false, interrupted:session.status, warnings, deliverables:[checkpoint], steps:[],
+      totalDurationMs:Date.now()-session.started,
+    };
+    return partial;
+  }
+}
+
 async function buildUiPanelState(
   store: ConfigStore,
   forceQuotas = false,
@@ -196,15 +239,14 @@ async function buildUiPanelState(
   const env = checkEnvironment();
   const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
   const scope = resolveHistoryScope(config, hostInfo.scopeRoot);
-  store.maintainHistory(scope, new Workspace(store,scope).limits.retention);
-  const historyCount = store.getHistoryCount(scope);
+  const history = await historyOverview(store, scope);
   return {
     config,
     configSanitized: false,
     summary: summarizeConfig(config, { includeWorkingDir: true }),
     quotas,
     env,
-    historyCount,
+    ...history,
     hasLegacyHistory: store.hasLegacyHistory(),
     workspaceScopeHash: resolveWorkspaceHash(scope),
     hostRootCount: hostInfo.rootCount,
@@ -219,6 +261,7 @@ function buildModelSafePanelState(state: Awaited<ReturnType<typeof buildUiPanelS
     quotas: sanitizeQuotasForModel(state.quotas),
     env: sanitizeEnvForModel(state.env),
     historyCount: state.historyCount,
+    historyWarning: state.historyWarning,
     workspaceScopeHash: state.workspaceScopeHash,
   };
 }
@@ -226,9 +269,10 @@ function buildModelSafePanelState(state: Awaited<ReturnType<typeof buildUiPanelS
 export function createBiMoServer(store: ConfigStore) {
   const runner = new CliModelRunner();
   let current: Session | undefined;
+  let finalizing = false;
   function begin(scope: string | undefined, signal: AbortSignal) {
-    if (current?.running) throw new Error('Another run is active in this server.');
-    if (current?.scope === resolveWorkspaceHash(scope) && current?.preview?.view()?.canApply) throw new Error('Apply or discard the pending patch first.');
+    if (finalizing || current?.running) throw new Error('Another run is active in this server.');
+    if (current?.preview?.view()?.canApply) throw new Error('Apply or discard the pending patch first.');
     const workspace = new Workspace(store, scope);
     current = new Session(store, workspace.limits, runner, resolveWorkspaceHash(scope), signal, scope);
     return current;
@@ -237,7 +281,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.4.0',
+      version: '1.4.1',
     },
     {
       capabilities: {
@@ -490,19 +534,22 @@ export function createBiMoServer(store: ConfigStore) {
         const scope = resolveHistoryScope(config, root.scopeRoot);
         const key = resolveWorkspaceHash(scope);
         const active = current?.scope === key ? current : undefined;
-        const workspace = new Workspace(store, scope);
         if (action !== 'status' && args.key !== key) throw new Error('Workspace changed. Refresh first.');
+        if (action === 'stop') {
+          if (!active || active.id !== args.id) throw new Error('Run changed. Refresh the panel.');
+          active.stop();
+        }
+        const workspace = new Workspace(store, scope);
         let report: string | undefined;
         if (['save', 'load', 'delete'].includes(action)) {
           if (current?.running) throw new Error('Wait for the active run to finish.');
           workspace.change(action, String(args.name ?? '').trim().slice(0,48), (args.limits ?? {}) as Partial<Policy>);
-          store.maintainHistory(scope, workspace.limits.retention);
+          await store.maintainHistory(scope, workspace.limits.retention);
         } else if (action === 'encrypt') {
-          store.maintainHistory(scope, workspace.limits.retention, true);
-        } else if (action !== 'status') {
+          await store.maintainHistory(scope, workspace.limits.retention, true);
+        } else if (action !== 'status' && action !== 'stop') {
           if (!active || active.id !== args.id) throw new Error('Run changed. Refresh the panel.');
-          if (action === 'stop') active.stop();
-          else if (action === 'approve') active.approve(args.token);
+          if (action === 'approve') active.approve(args.token);
           else if (action === 'report') report = active.report;
           else if (action === 'discard' && !active.running) active.preview = undefined;
           else if ((action === 'apply' || action === 'undo') && active.preview && !active.running) {
@@ -512,9 +559,10 @@ export function createBiMoServer(store: ConfigStore) {
           }
           else throw new Error('Unknown action.');
         }
+        const plan = planRun(store.loadConfig(), workspace.limits.calls);
         return { content: [], _meta: { ...active?.panel(), report }, structuredContent: {
           key, limits: workspace.limits, profiles: workspace.profiles.map(p => p.name),
-          estimate: estimate(store.loadConfig()), session: active?.snapshot(),
+          estimate: plan.requested, budgetWarning: plan.warning, blocked: plan.blocked, session: active?.snapshot(),
         } };
       }
 
@@ -636,45 +684,49 @@ export function createBiMoServer(store: ConfigStore) {
         const hostInfo = await resolveHostWorkspaceRoot(server);
         const historyScope = resolveHistoryScope(activeConfig, hostInfo.scopeRoot);
         session = begin(historyScope, extra.signal);
-        const result = await runOrchestration({
-          task,
-          contextBrief,
-          config: activeConfig,
-          runner: session,
-          repeatLimit: session.limits.repeatLimit,
-        });
+        const result = await runWithLimits(session, activeConfig, task, contextBrief);
         const log = session.events.map((e,i) => [i+1,e.stage,e.provider,e.model,e.elapsed ?? 0].join(' | '));
-        session.finish(result.approved !== false, [
-          '# BiMo review', formatResultMarkdown(result), '## Model calls',
-          ['No. | Stage | Provider | Model | ms','--- | --- | --- | --- | ---',...log].join('\n')
-        ].join('\n\n'));
+        if (!result.interrupted) session.finish(result.approved !== false);
+        finalizing = true;
+        try {
+          if (!result.interrupted && activeConfig.saveHistory && store.loadConfig().saveHistory) {
+            const record: RunRecord = {
+              runId: result.runId,
+              timestamp: result.timestamp,
+              taskPreview: task.slice(0, 120),
+              topology: result.topology,
+              decisionMode: result.decisionMode,
+              approved: result.approved,
+              consensusStatus: result.consensusStatus,
+              roundsUsed: result.roundsUsed,
+              maxRounds: result.maxRounds,
+              totalDurationMs: result.totalDurationMs,
+              deliverables: result.deliverables,
+            };
+            try { await store.appendRun(record, historyScope); }
+            catch { result.warnings?.push('History not saved. No plaintext fallback.'); }
+          }
 
-        if (activeConfig.saveHistory && store.loadConfig().saveHistory) {
-          const record: RunRecord = {
-            runId: result.runId,
-            timestamp: result.timestamp,
-            taskPreview: task.slice(0, 120),
-            topology: result.topology,
-            decisionMode: result.decisionMode,
-            approved: result.approved,
-            consensusStatus: result.consensusStatus,
-            roundsUsed: result.roundsUsed,
-            maxRounds: result.maxRounds,
-            totalDurationMs: result.totalDurationMs,
-            deliverables: result.deliverables,
+          let safeState: ReturnType<typeof buildModelSafePanelState> | undefined;
+          try {
+            safeState = buildModelSafePanelState(await buildUiPanelState(store, false, hostInfo));
+            if (safeState.historyWarning) result.warnings?.push(safeState.historyWarning);
+          } catch {
+            result.warnings?.push('Panel refresh failed. Reopen the panel to refresh status.');
+          }
+          const markdown = formatResultMarkdown(result);
+          session.report = [
+            '# BiMo review', markdown, '## Model calls',
+            ['No. | Stage | Provider | Model | ms','--- | --- | --- | --- | ---',...log].join('\n')
+          ].join('\n\n');
+          return {
+            content: [{ type: 'text', text: markdown }],
+            structuredContent: {
+              ...safeState,
+              latestResult: result,
+            },
           };
-          store.appendRun(record, historyScope);
-        }
-
-        const uiState = await buildUiPanelState(store, false, hostInfo);
-        const safeState = buildModelSafePanelState(uiState);
-        return {
-          content: [{ type: 'text', text: formatResultMarkdown(result) }],
-          structuredContent: {
-            ...safeState,
-            latestResult: result,
-          },
-        };
+        } finally { finalizing = false; }
       }
 
       if (name === 'app_get_state') {
@@ -705,7 +757,7 @@ export function createBiMoServer(store: ConfigStore) {
             config: saved,
             configSanitized: false,
             summary,
-            historyCount: store.getHistoryCount(scope),
+            ...await historyOverview(store, scope),
             hasLegacyHistory: store.hasLegacyHistory(),
             workspaceScopeHash: resolveWorkspaceHash(scope),
             hostRootCount: hostInfo.rootCount,
@@ -737,7 +789,7 @@ export function createBiMoServer(store: ConfigStore) {
           typeof args.limit === 'number' && Number.isFinite(args.limit)
             ? Math.min(50, Math.max(1, Math.round(args.limit)))
             : 8;
-        store.maintainHistory(scope, new Workspace(store,scope).limits.retention);
+        await store.maintainHistory(scope, new Workspace(store,scope).limits.retention);
         const recentRuns = store.loadRecentRuns(limit, scope);
         return {
           content: [{ type: 'text', text: `Loaded ${recentRuns.length} run(s).` }],
@@ -763,10 +815,16 @@ export function createBiMoServer(store: ConfigStore) {
               ? 'legacy'
               : (() => { throw new Error('Explicit clear scope required'); })();
 
+        const active = current?.scope === resolveWorkspaceHash(scope) ? current : undefined;
+        if (clearScope !== 'legacy' && (active?.running || finalizing)) throw new Error('Wait for the active run to finish.');
         const clearedCurrent =
-          clearScope === 'current' || clearScope === 'all' ? store.clearHistory(scope) : false;
+          clearScope === 'current' || clearScope === 'all' ? await store.clearHistory(scope) : false;
         const clearedLegacy =
-          clearScope === 'legacy' || clearScope === 'all' ? store.clearLegacyHistory() : false;
+          clearScope === 'legacy' || clearScope === 'all' ? await store.clearLegacyHistory() : false;
+        if (clearedCurrent && active) {
+          active.forget();
+          if (!active.preview?.view() && current === active) current = undefined;
+        }
         const cleared =
           clearScope === 'current'
             ? clearedCurrent
@@ -830,6 +888,7 @@ export function createBiMoServer(store: ConfigStore) {
     }
   });
 
+  server.onclose = () => current?.stop('Disconnected');
   return server;
 }
 

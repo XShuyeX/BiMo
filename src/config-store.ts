@@ -24,65 +24,62 @@ export function resolveDataDir(cliArg?: string): string {
   return path.join(os.homedir(), '.bimo');
 }
 
-function sleepSync(ms: number): void {
-  try {
-    const sab = new SharedArrayBuffer(4);
-    Atomics.wait(new Int32Array(sab), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // fallback wait
-    }
-  }
-}
-
-function withFileLock<T>(lockPath: string, fn: () => T): T {
-  const dir = path.dirname(lockPath);
-  fs.mkdirSync(dir, { recursive: true });
-  // A read-modify-write may unseal and seal while holding the same lock.
+// Both unprotect and protect may run under this lock. Wait without blocking MCP.
+async function withFileLock<T>(file: string, fn: () => T): Promise<T> {
+  fs.mkdirSync(path.dirname(file), {recursive:true});
   const staleMs = 2 * DPAPI_TIMEOUT_MS + 30_000;
-  let fd: number | null = null;
-
-  for (let attempt = 0; attempt < 150; attempt++) {
+  const deadline = Date.now() + staleMs + 5000;
+  const owner = process.pid + ':' + crypto.randomUUID();
+  for (let delay = 10; ; delay = Math.min(250, delay * 2)) {
     try {
-      fd = fs.openSync(lockPath, 'wx');
+      fs.writeFileSync(file, owner, {flag:'wx', mode:0o600});
       break;
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'EEXIST') {
-        throw err;
-      }
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      if (Date.now() >= deadline) throw new Error('History is busy. Try again later.');
       try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          fs.unlinkSync(lockPath);
-          continue;
+        const prev = fs.readFileSync(file,'utf8');
+        if (Date.now() - fs.statSync(file).mtimeMs > staleMs) {
+          const pid = Number(prev.split(':')[0]);
+          let alive = Number.isSafeInteger(pid) && pid > 0;
+          if (alive) {
+            try { process.kill(pid, 0); }
+            catch (e) { alive = (e as NodeJS.ErrnoException).code !== 'ESRCH'; }
+          }
+          if (!alive && fs.readFileSync(file,'utf8') === prev) fs.unlinkSync(file);
         }
-      } catch {
-        // lock released concurrently
-      }
-      sleepSync(10);
+      } catch { /* Another process may be releasing the lock. */ }
+      await new Promise(resolve => setTimeout(resolve, delay + Math.random() * delay));
     }
   }
-
-  if (fd === null) {
-    throw new Error(`Timed out acquiring lock: ${path.basename(lockPath)}`);
-  }
-
   try {
     return fn();
   } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore
-    }
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {
-      // ignore
-    }
+    try { if (fs.readFileSync(file,'utf8') === owner) fs.unlinkSync(file); }
+    catch { console.error('[bimo] Could not release history lock.'); }
   }
+}
+
+// Missing optional fields may come from older versions. Never coerce a malformed
+// switch, provider or permission into an active route.
+function checkedConfig(value: unknown): OrchestratorConfig {
+  const invalid = () => { throw new Error('Invalid BiMo configuration. Check config.json.'); };
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      typeof (value as OrchestratorConfig).active !== 'boolean') return invalid();
+  const config = normalizeConfig(value);
+  function check(raw: unknown, normalized: unknown) {
+    if (Array.isArray(normalized)) {
+      if (JSON.stringify(raw) !== JSON.stringify(normalized)) invalid();
+    } else if (normalized && typeof normalized === 'object') {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid();
+      for (const [key, expected] of Object.entries(normalized)) {
+        if (Object.hasOwn(raw, key)) check((raw as Record<string, unknown>)[key], expected);
+      }
+    } else if ((typeof raw === 'string' ? raw.trim() : raw) !== normalized) invalid();
+  }
+  check(value, config);
+  if (Object.values((value as OrchestratorConfig).modelAliases ?? {}).some(v => typeof v !== 'string' || !v.trim())) invalid();
+  return config;
 }
 
 function atomicWriteJson(filePath: string, payload: unknown): void {
@@ -133,22 +130,14 @@ export class ConfigStore {
           this.dataDir === path.join(os.homedir(), '.bimo') &&
           fs.existsSync(legacyPath)
         ) {
-          try {
-            const legacyRaw = fs.readFileSync(legacyPath, 'utf8');
-            const migrated = normalizeConfig(JSON.parse(legacyRaw) as Partial<OrchestratorConfig>);
-            this.saveConfig(migrated);
-            return migrated;
-          } catch {
-            // ignore legacy migration error
-          }
+          return this.saveConfig(checkedConfig(JSON.parse(fs.readFileSync(legacyPath,'utf8'))));
         }
         const normalized = normalizeConfig(DEFAULT_CONFIG);
         this.saveConfig(normalized);
         return normalized;
       }
       const raw = fs.readFileSync(this.configPath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<OrchestratorConfig>;
-      return normalizeConfig(parsed);
+      return checkedConfig(JSON.parse(raw));
     } catch (err) {
       console.error('[bimo] Invalid configuration. Routing disabled.');
       return normalizeConfig({ ...DEFAULT_CONFIG, active: false });
@@ -156,7 +145,14 @@ export class ConfigStore {
   }
 
   public saveConfig(input: Partial<OrchestratorConfig>): OrchestratorConfig {
-    const normalized = normalizeConfig(input);
+    if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length)
+      throw new Error('Missing configuration.');
+    const normalized = checkedConfig(Object.hasOwn(input,'active') ? input : { ...this.loadConfig(), ...input });
+    if (fs.existsSync(this.configPath)) {
+      const raw = fs.readFileSync(this.configPath,'utf8');
+      try { checkedConfig(JSON.parse(raw)); }
+      catch { fs.writeFileSync(this.configPath + '.invalid-' + crypto.randomUUID(), raw, {flag:'wx', mode:0o600}); }
+    }
     atomicWriteJson(this.configPath, normalized);
     return normalized;
   }
@@ -213,11 +209,11 @@ export class ConfigStore {
     fs.renameSync(tmp,file);
     this.historyCache = {path:file,body,plain};
   }
-  public maintainHistory(scope: string | undefined, days: number, encryptExisting = false) {
+  public async maintainHistory(scope: string | undefined, days: number, encryptExisting = false) {
     const file = this.getHistoryPath(scope);
     if (!fs.existsSync(file) || (!days && !encryptExisting)) return;
     if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error('Invalid retention.');
-    withFileLock(file+'.lock',()=>{
+    await withFileLock(file+'.lock',()=>{
       if (!fs.existsSync(file)) return;
       const all = this.readRecords(file,true);
       const keep = all.filter(r=> !days || !Number.isFinite(r.timestamp) || r.timestamp >= Date.now()-days*86400000);
@@ -225,11 +221,11 @@ export class ConfigStore {
     });
   }
 
-  public appendRun(record: RunRecord, workingDir?: string): void {
+  public async appendRun(record: RunRecord, workingDir?: string): Promise<void> {
     try {
       this.ensureDir();
       const targetPath = this.getHistoryPath(workingDir);
-      withFileLock(`${targetPath}.lock`, () => {
+      await withFileLock(`${targetPath}.lock`, () => {
         const existing = this.readRecords(targetPath,true);
         this.writeRecords(targetPath, [...existing,record].slice(-MAX_HISTORY_RECORDS));
       });
@@ -249,10 +245,10 @@ export class ConfigStore {
     return this.loadAllRunsRaw(workingDir).length;
   }
 
-  public clearHistory(workingDir?: string): boolean {
+  public async clearHistory(workingDir?: string): Promise<boolean> {
     try {
       const targetPath = this.getHistoryPath(workingDir);
-      return withFileLock(`${targetPath}.lock`, () => {
+      return await withFileLock(`${targetPath}.lock`, () => {
         if (fs.existsSync(targetPath)) {
           fs.unlinkSync(targetPath);
         }
@@ -269,9 +265,9 @@ export class ConfigStore {
     return fs.existsSync(this.legacyHistoryPath);
   }
 
-  public clearLegacyHistory(): boolean {
+  public async clearLegacyHistory(): Promise<boolean> {
     try {
-      return withFileLock(`${this.legacyHistoryPath}.lock`, () => {
+      return await withFileLock(`${this.legacyHistoryPath}.lock`, () => {
         if (fs.existsSync(this.legacyHistoryPath)) {
           fs.unlinkSync(this.legacyHistoryPath);
         }

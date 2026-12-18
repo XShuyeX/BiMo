@@ -7903,56 +7903,66 @@ function resolveDataDir(cliArg) {
   }
   return import_node_path3.default.join(import_node_os2.default.homedir(), ".bimo");
 }
-function sleepSync(ms) {
-  try {
-    const sab = new SharedArrayBuffer(4);
-    Atomics.wait(new Int32Array(sab), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-    }
-  }
-}
-function withFileLock(lockPath, fn) {
-  const dir = import_node_path3.default.dirname(lockPath);
-  import_node_fs2.default.mkdirSync(dir, { recursive: true });
+async function withFileLock(file, fn) {
+  import_node_fs2.default.mkdirSync(import_node_path3.default.dirname(file), { recursive: true });
   const staleMs = 2 * DPAPI_TIMEOUT_MS + 3e4;
-  let fd = null;
-  for (let attempt = 0; attempt < 150; attempt++) {
+  const deadline = Date.now() + staleMs + 5e3;
+  const owner = process.pid + ":" + import_node_crypto2.default.randomUUID();
+  for (let delay = 10; ; delay = Math.min(250, delay * 2)) {
     try {
-      fd = import_node_fs2.default.openSync(lockPath, "wx");
+      import_node_fs2.default.writeFileSync(file, owner, { flag: "wx", mode: 384 });
       break;
     } catch (err) {
-      const code = err?.code;
-      if (code !== "EEXIST") {
-        throw err;
-      }
+      if (err.code !== "EEXIST") throw err;
+      if (Date.now() >= deadline) throw new Error("History is busy. Try again later.");
       try {
-        const stat = import_node_fs2.default.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          import_node_fs2.default.unlinkSync(lockPath);
-          continue;
+        const prev = import_node_fs2.default.readFileSync(file, "utf8");
+        if (Date.now() - import_node_fs2.default.statSync(file).mtimeMs > staleMs) {
+          const pid = Number(prev.split(":")[0]);
+          let alive = Number.isSafeInteger(pid) && pid > 0;
+          if (alive) {
+            try {
+              process.kill(pid, 0);
+            } catch (e) {
+              alive = e.code !== "ESRCH";
+            }
+          }
+          if (!alive && import_node_fs2.default.readFileSync(file, "utf8") === prev) import_node_fs2.default.unlinkSync(file);
         }
       } catch {
       }
-      sleepSync(10);
+      await new Promise((resolve) => setTimeout(resolve, delay + Math.random() * delay));
     }
-  }
-  if (fd === null) {
-    throw new Error(`Timed out acquiring lock: ${import_node_path3.default.basename(lockPath)}`);
   }
   try {
     return fn();
   } finally {
     try {
-      import_node_fs2.default.closeSync(fd);
+      if (import_node_fs2.default.readFileSync(file, "utf8") === owner) import_node_fs2.default.unlinkSync(file);
     } catch {
-    }
-    try {
-      import_node_fs2.default.unlinkSync(lockPath);
-    } catch {
+      console.error("[bimo] Could not release history lock.");
     }
   }
+}
+function checkedConfig(value) {
+  const invalid = () => {
+    throw new Error("Invalid BiMo configuration. Check config.json.");
+  };
+  if (!value || typeof value !== "object" || Array.isArray(value) || typeof value.active !== "boolean") return invalid();
+  const config2 = normalizeConfig(value);
+  function check(raw, normalized) {
+    if (Array.isArray(normalized)) {
+      if (JSON.stringify(raw) !== JSON.stringify(normalized)) invalid();
+    } else if (normalized && typeof normalized === "object") {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalid();
+      for (const [key, expected] of Object.entries(normalized)) {
+        if (Object.hasOwn(raw, key)) check(raw[key], expected);
+      }
+    } else if ((typeof raw === "string" ? raw.trim() : raw) !== normalized) invalid();
+  }
+  check(value, config2);
+  if (Object.values(value.modelAliases ?? {}).some((v) => typeof v !== "string" || !v.trim())) invalid();
+  return config2;
 }
 function atomicWriteJson(filePath, payload) {
   const dir = import_node_path3.default.dirname(filePath);
@@ -7990,28 +8000,31 @@ var ConfigStore = class {
       if (!import_node_fs2.default.existsSync(this.configPath)) {
         const legacyPath = import_node_path3.default.join(import_node_os2.default.homedir(), ".dual-orchestrator", "config.json");
         if (this.dataDir === import_node_path3.default.join(import_node_os2.default.homedir(), ".bimo") && import_node_fs2.default.existsSync(legacyPath)) {
-          try {
-            const legacyRaw = import_node_fs2.default.readFileSync(legacyPath, "utf8");
-            const migrated = normalizeConfig(JSON.parse(legacyRaw));
-            this.saveConfig(migrated);
-            return migrated;
-          } catch {
-          }
+          return this.saveConfig(checkedConfig(JSON.parse(import_node_fs2.default.readFileSync(legacyPath, "utf8"))));
         }
         const normalized = normalizeConfig(DEFAULT_CONFIG);
         this.saveConfig(normalized);
         return normalized;
       }
       const raw = import_node_fs2.default.readFileSync(this.configPath, "utf8");
-      const parsed = JSON.parse(raw);
-      return normalizeConfig(parsed);
+      return checkedConfig(JSON.parse(raw));
     } catch (err) {
       console.error("[bimo] Invalid configuration. Routing disabled.");
       return normalizeConfig({ ...DEFAULT_CONFIG, active: false });
     }
   }
   saveConfig(input) {
-    const normalized = normalizeConfig(input);
+    if (!input || typeof input !== "object" || Array.isArray(input) || !Object.keys(input).length)
+      throw new Error("Missing configuration.");
+    const normalized = checkedConfig(Object.hasOwn(input, "active") ? input : { ...this.loadConfig(), ...input });
+    if (import_node_fs2.default.existsSync(this.configPath)) {
+      const raw = import_node_fs2.default.readFileSync(this.configPath, "utf8");
+      try {
+        checkedConfig(JSON.parse(raw));
+      } catch {
+        import_node_fs2.default.writeFileSync(this.configPath + ".invalid-" + import_node_crypto2.default.randomUUID(), raw, { flag: "wx", mode: 384 });
+      }
+    }
     atomicWriteJson(this.configPath, normalized);
     return normalized;
   }
@@ -8064,22 +8077,22 @@ var ConfigStore = class {
     import_node_fs2.default.renameSync(tmp, file);
     this.historyCache = { path: file, body, plain };
   }
-  maintainHistory(scope, days, encryptExisting = false) {
+  async maintainHistory(scope, days, encryptExisting = false) {
     const file = this.getHistoryPath(scope);
     if (!import_node_fs2.default.existsSync(file) || !days && !encryptExisting) return;
     if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error("Invalid retention.");
-    withFileLock(file + ".lock", () => {
+    await withFileLock(file + ".lock", () => {
       if (!import_node_fs2.default.existsSync(file)) return;
       const all = this.readRecords(file, true);
       const keep = all.filter((r) => !days || !Number.isFinite(r.timestamp) || r.timestamp >= Date.now() - days * 864e5);
       if (keep.length !== all.length || encryptExisting) this.writeRecords(file, keep);
     });
   }
-  appendRun(record2, workingDir) {
+  async appendRun(record2, workingDir) {
     try {
       this.ensureDir();
       const targetPath = this.getHistoryPath(workingDir);
-      withFileLock(`${targetPath}.lock`, () => {
+      await withFileLock(`${targetPath}.lock`, () => {
         const existing = this.readRecords(targetPath, true);
         this.writeRecords(targetPath, [...existing, record2].slice(-MAX_HISTORY_RECORDS));
       });
@@ -8096,10 +8109,10 @@ var ConfigStore = class {
   getHistoryCount(workingDir) {
     return this.loadAllRunsRaw(workingDir).length;
   }
-  clearHistory(workingDir) {
+  async clearHistory(workingDir) {
     try {
       const targetPath = this.getHistoryPath(workingDir);
-      return withFileLock(`${targetPath}.lock`, () => {
+      return await withFileLock(`${targetPath}.lock`, () => {
         if (import_node_fs2.default.existsSync(targetPath)) {
           import_node_fs2.default.unlinkSync(targetPath);
         }
@@ -8114,9 +8127,9 @@ var ConfigStore = class {
   hasLegacyHistory() {
     return import_node_fs2.default.existsSync(this.legacyHistoryPath);
   }
-  clearLegacyHistory() {
+  async clearLegacyHistory() {
     try {
-      return withFileLock(`${this.legacyHistoryPath}.lock`, () => {
+      return await withFileLock(`${this.legacyHistoryPath}.lock`, () => {
         if (import_node_fs2.default.existsSync(this.legacyHistoryPath)) {
           import_node_fs2.default.unlinkSync(this.legacyHistoryPath);
         }
@@ -9064,6 +9077,26 @@ function estimate(c) {
   if (c.decisionMode === "collaborate") return 2 + 3 * c.maxRounds + e;
   return 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
 }
+function planRun(config2, calls) {
+  const requested = estimate(config2);
+  if (requested <= calls) return { config: config2, requested };
+  if (config2.orchestratorEnabled && getActiveDecisionSlots(config2).length === 2 && config2.decisionMode !== "compare") {
+    for (let maxRounds = config2.maxRounds - 1; maxRounds >= 1; maxRounds--) {
+      const adjusted = normalizeConfig({ ...config2, maxRounds });
+      if (estimate(adjusted) <= calls) return {
+        config: adjusted,
+        requested,
+        warning: "Review limit reduced from " + config2.maxRounds + " to " + adjusted.maxRounds + " for this run. Allow " + requested + " calls for the full plan."
+      };
+    }
+  }
+  return {
+    config: config2,
+    requested,
+    blocked: true,
+    warning: "Call limit too low. Increase Max calls to " + requested + " or simplify routing."
+  };
+}
 function routing(c) {
   const {
     normal,
@@ -9091,9 +9124,16 @@ var Workspace = class {
     this.store = store;
     this.file = import_node_path5.default.join(store.dataDir, "controls-" + resolveWorkspaceHash(scope) + ".json");
     if (import_node_fs4.default.existsSync(this.file)) {
-      const data = JSON.parse(import_node_fs4.default.readFileSync(this.file, "utf8"));
-      this.limits = policy(data.limits);
-      this.profiles = data.profiles;
+      try {
+        const data = JSON.parse(import_node_fs4.default.readFileSync(this.file, "utf8"));
+        const limits = policy(data.limits);
+        if (!data.limits || !Object.keys(defaults).every((k) => data.limits[k] === limits[k]) || !Array.isArray(data.profiles) || !data.profiles.every((p) => typeof p?.name === "string" && p.route && p.limits))
+          throw new Error();
+        this.limits = limits;
+        this.profiles = data.profiles;
+      } catch {
+        throw new Error("Invalid workspace controls. Restore " + import_node_path5.default.basename(this.file) + " before running.");
+      }
     }
   }
   file;
@@ -9133,7 +9173,11 @@ var Session = class {
     this.timer = setTimeout(() => this.stop("Time limit reached"), limits.minutes * 6e4);
     this.timer.unref();
     if (signal?.aborted) this.stop();
-    else signal?.addEventListener("abort", () => this.stop(), { once: true });
+    else if (signal) {
+      const cancel = () => this.stop();
+      signal.addEventListener("abort", cancel, { once: true });
+      this.detach = () => signal.removeEventListener("abort", cancel);
+    }
   }
   id = (0, import_node_crypto3.randomUUID)();
   started = Date.now();
@@ -9141,6 +9185,7 @@ var Session = class {
   events = [];
   controller = new AbortController();
   timer;
+  detach;
   pendingQuota;
   preview;
   waiting;
@@ -9190,6 +9235,7 @@ var Session = class {
     if (!this.running) return;
     this.status = reason;
     clearTimeout(this.timer);
+    this.detach?.();
     this.controller.abort(new Error(reason));
     this.accept = void 0;
     this.plan = void 0;
@@ -9203,10 +9249,18 @@ var Session = class {
     this.controller.signal.throwIfAborted();
     this.preview?.capture(ok);
     clearTimeout(this.timer);
+    this.detach?.();
     if (this.running) this.status = ok ? "Completed" : "Review required";
     this.report = report;
   }
   report;
+  forget() {
+    if (this.running) throw new Error("Stop the active run first.");
+    this.report = void 0;
+    this.events = [];
+    this.plan = void 0;
+    this.waiting = void 0;
+  }
   snapshot() {
     return {
       id: this.id,
@@ -19221,10 +19275,10 @@ function parseReviewVerdict(raw) {
   const fixes = obj.fixes ? obj.fixes.map((s) => s.trim()).filter((s) => s.length > 0) : [];
   const finalSummary = typeof obj.finalSummary === "string" ? obj.finalSummary.trim() : void 0;
   if (verdictRaw === "PASS") {
-    if (issues.length > 0) {
+    if (issues.length > 0 || fixes.length > 0) {
       return {
         verdict: "REVISE",
-        issues,
+        issues: issues.length ? issues : fixes,
         fixes: fixes.length > 0 ? fixes : issues,
         finalSummary
       };
@@ -20110,7 +20164,7 @@ ${cardB.finalAnswer || formatPlanText(cardB)}`
 \u8BF7\u4F5C\u4E3A\u65B9\u6848\u4EA7\u51FA\u8005\u63D0\u51FA\u7D27\u51D1\u7684\u6267\u884C\u65B9\u6848\uFF08\u2264240\u5B57\uFF09\uFF0C\u5C06\u63A5\u53D7 ${reviewerLabel} \u4E25\u683C\u5BA1\u67E5\u3002\u8F93\u51FA JSON\uFF1A
 {"stance":"\u6838\u5FC3\u65B9\u6848","plan":["\u6B65\u9AA41","\u6B65\u9AA42"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]}` : `${compactTask}
 
-\u8BF7\u4F5C\u4E3A\u4E3B\u5E72\u4EA7\u51FA\u8005\u76F4\u63A5\u7ED9\u51FA\u5B8C\u6574\u9AD8\u8D28\u91CF\u56DE\u7B54\uFF08\u5C06\u7531 ${reviewerLabel} \u4E25\u683C\u5BA1\u67E5\uFF09\u3002` : `\u4EFB\u52A1\uFF1A${task}
+\u8BF7\u4F5C\u4E3A\u4E3B\u5E72\u4EA7\u51FA\u8005\u76F4\u63A5\u7ED9\u51FA\u5B8C\u6574\u9AD8\u8D28\u91CF\u56DE\u7B54\uFF08\u5C06\u7531 ${reviewerLabel} \u4E25\u683C\u5BA1\u67E5\uFF09\u3002` : `${compactTask}
 
 \u4F60\u4E0A\u4E00\u7248\u4EA7\u51FA\uFF1A
 ${currentDraft}
@@ -20147,7 +20201,7 @@ ${currentDraft}
 ${currentDraft}
 ---
 \u8BF7\u4E25\u683C\u68C0\u67E5\u4E8B\u5B9E\u3001\u903B\u8F91\u6F0F\u6D1E\u3001\u8FB9\u754C\u6761\u4EF6\u548C\u5B8C\u6574\u6027\uFF0C\u53EA\u8F93\u51FA JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
-{"verdict":"PASS \u6216 REVISE","issues":["\u53D1\u73B0\u7684\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u9700\u8981\u4FEE\u6539\u7684\u5177\u4F53\u8981\u6C42\uFF08\u7B80\u660E\u8981\u70B9\uFF09"],"finalSummary":"\u82E5PASS\u53EF\u9644\u5E26\u4E00\u53E5\u7B80\u77ED\u786E\u8BA4\u6216\u8865\u5145"}`;
+{"verdict":"PASS \u6216 REVISE","issues":["\u53D1\u73B0\u7684\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u9700\u8981\u4FEE\u6539\u7684\u5177\u4F53\u8981\u6C42\uFF08PASS \u65F6\u5FC5\u987B\u662F\u7A7A\u6570\u7EC4\uFF09"],"finalSummary":"\u82E5PASS\u53EF\u9644\u5E26\u4E00\u53E5\u7B80\u77ED\u786E\u8BA4\u6216\u8865\u5145"}`;
     const auditRes = await stage("Review plan").run(
       {
         provider: reviewer.provider,
@@ -20204,7 +20258,7 @@ ${currentDraft}`;
       deliverables: [
         {
           id: "supervise_result",
-          title: approved ? `\u76D1\u7763\u5BA1\u67E5\u901A\u8FC7\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel} \uFF5C \u4EA7\u51FA\uFF1A${workerLabel}\uFF09` : `\u76D1\u7763\u672A\u6EE1\u610F\uFF08\u5DF2\u8FBE ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\u4E0A\u9650 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
+          title: approved ? `\u76D1\u7763\u5BA1\u67E5\u901A\u8FC7\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel} \uFF5C \u4EA7\u51FA\uFF1A${workerLabel}\uFF09` : `\u76D1\u7763\u672A\u6EE1\u610F\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
           providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
@@ -20230,7 +20284,7 @@ ${currentDraft}`;
       deliverables: [
         {
           id: "supervise_precheck_rejected",
-          title: `\u76D1\u7763\u9884\u5BA1\u672A\u901A\u8FC7\uFF08\u5DF2\u8FBE ${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09`,
+          title: `\u76D1\u7763\u9884\u5BA1\u672A\u901A\u8FC7\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09`,
           providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
           model: worker.slot.model,
           effort: worker.slot.effort,
@@ -20268,7 +20322,7 @@ ${d.content}` : d.content).join("\n\n---\n\n");
 ${combinedExecBody}
 ---
 \u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
-{"verdict":"PASS \u6216 REVISE","issues":["\u9057\u7559\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u4FEE\u6539\u5EFA\u8BAE"],"finalSummary":"\u5BA1\u67E5\u7ED3\u8BBA"}`;
+{"verdict":"PASS \u6216 REVISE","issues":["\u9057\u7559\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09"],"fixes":["\u4FEE\u6539\u5EFA\u8BAE\uFF08PASS \u65F6\u5FC5\u987B\u662F\u7A7A\u6570\u7EC4\uFF09"],"finalSummary":"\u5BA1\u67E5\u7ED3\u8BBA"}`;
     const gateRes = await stage("Verify output").run(
       {
         provider: reviewer.provider,
@@ -20312,7 +20366,7 @@ ${combinedExecBody}
   if (!approved) {
     const flagged = execDeliverables.map((d) => ({
       ...d,
-      title: `${d.title}\uFF08\u26A0\uFE0F \u5DF2\u8FBE ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\u4ECD\u672A\u6EE1\u610F\uFF09`,
+      title: `${d.title}\uFF08\u26A0\uFE0F \u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\u4ECD\u672A\u6EE1\u610F\uFF09`,
       content: `> \u26A0\uFE0F \u5BA1\u6838\u5DF2\u505C\u6B62\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21\uFF09\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u7ED9\u51FA PASS\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u62A5\u544A\uFF1A
 >
 ${issueLog.map((item) => `> - ${item}`).join("\n")}
@@ -20401,6 +20455,7 @@ function formatResultMarkdown(res) {
   const headerLines = [
     `**BiMo \u8C03\u5EA6\u7ED3\u679C**\uFF08\`${res.topology}\` \xB7 \u8017\u65F6 ${(res.totalDurationMs / 1e3).toFixed(1)}s\uFF09`
   ];
+  for (const warning of res.warnings ?? []) headerLines.push("> \u26A0\uFE0F " + warning);
   const roundInfo = typeof res.roundsUsed === "number" && typeof res.maxRounds === "number" ? `\uFF08\u5BA1\u6838\u8F6E\u6B21 ${res.roundsUsed}/${res.maxRounds}\uFF09` : "";
   if (res.decisionMode === "supervise") {
     const badge = res.approved ? "\u2705 \u5BA1\u67E5\u901A\u8FC7" : "\u26A0\uFE0F \u5BA1\u6838\u672A\u901A\u8FC7";
@@ -20493,20 +20548,75 @@ function resolveHistoryScope(config2, hostRoot) {
   }
   return void 0;
 }
+async function historyOverview(store, scope) {
+  try {
+    await store.maintainHistory(scope, new Workspace(store, scope).limits.retention);
+    return { historyCount: store.getHistoryCount(scope), historyWarning: "" };
+  } catch {
+    return { historyCount: void 0, historyWarning: "History unavailable. Existing files retained." };
+  }
+}
+async function runWithLimits(session, config2, task, contextBrief) {
+  const plan = planRun(config2, session.limits.calls);
+  if (plan.blocked) throw new Error(plan.warning);
+  const warnings = plan.warning ? [plan.warning] : [];
+  let checkpoint;
+  try {
+    const result = await runOrchestration({
+      task,
+      contextBrief,
+      config: plan.config,
+      repeatLimit: session.limits.repeatLimit,
+      runner: { async run(req, cfg, cap) {
+        const reply = await session.run(req, cfg, cap);
+        if (!/Review|Verify/.test(req.stage ?? "")) {
+          checkpoint = {
+            id: "incomplete",
+            title: "Incomplete draft (unapproved)",
+            providerLabel: req.provider,
+            model: reply.resolvedModel,
+            effort: req.effort,
+            content: reply.text.slice(0, 16e3)
+          };
+        }
+        return reply;
+      } }
+    });
+    result.warnings = warnings;
+    return result;
+  } catch (err) {
+    if (!checkpoint || !["Call budget reached", "Time limit reached", "Quota low or unavailable"].includes(session.status)) throw err;
+    warnings.push(session.status + ". Incomplete draft only (up to 16000 characters). No changes applied.");
+    const partial2 = {
+      runId: session.id,
+      timestamp: session.started,
+      topology: getTopologyTag(plan.config),
+      orchestratorEnabled: config2.orchestratorEnabled,
+      decisionMode: config2.decisionMode,
+      executionStrategy: "none",
+      approved: false,
+      interrupted: session.status,
+      warnings,
+      deliverables: [checkpoint],
+      steps: [],
+      totalDurationMs: Date.now() - session.started
+    };
+    return partial2;
+  }
+}
 async function buildUiPanelState(store, forceQuotas = false, hostInfo = { rootCount: 0 }) {
   const config2 = store.loadConfig();
   const env = checkEnvironment();
   const quotas = sanitizeQuotasForModel(await getDualQuotas(store, forceQuotas));
   const scope = resolveHistoryScope(config2, hostInfo.scopeRoot);
-  store.maintainHistory(scope, new Workspace(store, scope).limits.retention);
-  const historyCount = store.getHistoryCount(scope);
+  const history = await historyOverview(store, scope);
   return {
     config: config2,
     configSanitized: false,
     summary: summarizeConfig(config2, { includeWorkingDir: true }),
     quotas,
     env,
-    historyCount,
+    ...history,
     hasLegacyHistory: store.hasLegacyHistory(),
     workspaceScopeHash: resolveWorkspaceHash(scope),
     hostRootCount: hostInfo.rootCount
@@ -20520,15 +20630,17 @@ function buildModelSafePanelState(state) {
     quotas: sanitizeQuotasForModel(state.quotas),
     env: sanitizeEnvForModel(state.env),
     historyCount: state.historyCount,
+    historyWarning: state.historyWarning,
     workspaceScopeHash: state.workspaceScopeHash
   };
 }
 function createBiMoServer(store) {
   const runner = new CliModelRunner();
   let current;
+  let finalizing = false;
   function begin(scope, signal) {
-    if (current?.running) throw new Error("Another run is active in this server.");
-    if (current?.scope === resolveWorkspaceHash(scope) && current?.preview?.view()?.canApply) throw new Error("Apply or discard the pending patch first.");
+    if (finalizing || current?.running) throw new Error("Another run is active in this server.");
+    if (current?.preview?.view()?.canApply) throw new Error("Apply or discard the pending patch first.");
     const workspace = new Workspace(store, scope);
     current = new Session(store, workspace.limits, runner, resolveWorkspaceHash(scope), signal, scope);
     return current;
@@ -20536,7 +20648,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "1.4.0"
+      version: "1.4.1"
     },
     {
       capabilities: {
@@ -20784,19 +20896,22 @@ function createBiMoServer(store) {
         const scope = resolveHistoryScope(config2, root.scopeRoot);
         const key = resolveWorkspaceHash(scope);
         const active = current?.scope === key ? current : void 0;
-        const workspace = new Workspace(store, scope);
         if (action !== "status" && args.key !== key) throw new Error("Workspace changed. Refresh first.");
+        if (action === "stop") {
+          if (!active || active.id !== args.id) throw new Error("Run changed. Refresh the panel.");
+          active.stop();
+        }
+        const workspace = new Workspace(store, scope);
         let report;
         if (["save", "load", "delete"].includes(action)) {
           if (current?.running) throw new Error("Wait for the active run to finish.");
           workspace.change(action, String(args.name ?? "").trim().slice(0, 48), args.limits ?? {});
-          store.maintainHistory(scope, workspace.limits.retention);
+          await store.maintainHistory(scope, workspace.limits.retention);
         } else if (action === "encrypt") {
-          store.maintainHistory(scope, workspace.limits.retention, true);
-        } else if (action !== "status") {
+          await store.maintainHistory(scope, workspace.limits.retention, true);
+        } else if (action !== "status" && action !== "stop") {
           if (!active || active.id !== args.id) throw new Error("Run changed. Refresh the panel.");
-          if (action === "stop") active.stop();
-          else if (action === "approve") active.approve(args.token);
+          if (action === "approve") active.approve(args.token);
           else if (action === "report") report = active.report;
           else if (action === "discard" && !active.running) active.preview = void 0;
           else if ((action === "apply" || action === "undo") && active.preview && !active.running) {
@@ -20805,11 +20920,14 @@ function createBiMoServer(store) {
             active.preview.change(action, args.digest);
           } else throw new Error("Unknown action.");
         }
+        const plan = planRun(store.loadConfig(), workspace.limits.calls);
         return { content: [], _meta: { ...active?.panel(), report }, structuredContent: {
           key,
           limits: workspace.limits,
           profiles: workspace.profiles.map((p) => p.name),
-          estimate: estimate(store.loadConfig()),
+          estimate: plan.requested,
+          budgetWarning: plan.warning,
+          blocked: plan.blocked,
           session: active?.snapshot()
         } };
       }
@@ -20920,45 +21038,55 @@ ${userPrompt}` : userPrompt;
         const hostInfo = await resolveHostWorkspaceRoot(server);
         const historyScope = resolveHistoryScope(activeConfig, hostInfo.scopeRoot);
         session = begin(historyScope, extra.signal);
-        const result = await runOrchestration({
-          task,
-          contextBrief,
-          config: activeConfig,
-          runner: session,
-          repeatLimit: session.limits.repeatLimit
-        });
+        const result = await runWithLimits(session, activeConfig, task, contextBrief);
         const log = session.events.map((e, i) => [i + 1, e.stage, e.provider, e.model, e.elapsed ?? 0].join(" | "));
-        session.finish(result.approved !== false, [
-          "# BiMo review",
-          formatResultMarkdown(result),
-          "## Model calls",
-          ["No. | Stage | Provider | Model | ms", "--- | --- | --- | --- | ---", ...log].join("\n")
-        ].join("\n\n"));
-        if (activeConfig.saveHistory && store.loadConfig().saveHistory) {
-          const record2 = {
-            runId: result.runId,
-            timestamp: result.timestamp,
-            taskPreview: task.slice(0, 120),
-            topology: result.topology,
-            decisionMode: result.decisionMode,
-            approved: result.approved,
-            consensusStatus: result.consensusStatus,
-            roundsUsed: result.roundsUsed,
-            maxRounds: result.maxRounds,
-            totalDurationMs: result.totalDurationMs,
-            deliverables: result.deliverables
-          };
-          store.appendRun(record2, historyScope);
-        }
-        const uiState = await buildUiPanelState(store, false, hostInfo);
-        const safeState = buildModelSafePanelState(uiState);
-        return {
-          content: [{ type: "text", text: formatResultMarkdown(result) }],
-          structuredContent: {
-            ...safeState,
-            latestResult: result
+        if (!result.interrupted) session.finish(result.approved !== false);
+        finalizing = true;
+        try {
+          if (!result.interrupted && activeConfig.saveHistory && store.loadConfig().saveHistory) {
+            const record2 = {
+              runId: result.runId,
+              timestamp: result.timestamp,
+              taskPreview: task.slice(0, 120),
+              topology: result.topology,
+              decisionMode: result.decisionMode,
+              approved: result.approved,
+              consensusStatus: result.consensusStatus,
+              roundsUsed: result.roundsUsed,
+              maxRounds: result.maxRounds,
+              totalDurationMs: result.totalDurationMs,
+              deliverables: result.deliverables
+            };
+            try {
+              await store.appendRun(record2, historyScope);
+            } catch {
+              result.warnings?.push("History not saved. No plaintext fallback.");
+            }
           }
-        };
+          let safeState;
+          try {
+            safeState = buildModelSafePanelState(await buildUiPanelState(store, false, hostInfo));
+            if (safeState.historyWarning) result.warnings?.push(safeState.historyWarning);
+          } catch {
+            result.warnings?.push("Panel refresh failed. Reopen the panel to refresh status.");
+          }
+          const markdown = formatResultMarkdown(result);
+          session.report = [
+            "# BiMo review",
+            markdown,
+            "## Model calls",
+            ["No. | Stage | Provider | Model | ms", "--- | --- | --- | --- | ---", ...log].join("\n")
+          ].join("\n\n");
+          return {
+            content: [{ type: "text", text: markdown }],
+            structuredContent: {
+              ...safeState,
+              latestResult: result
+            }
+          };
+        } finally {
+          finalizing = false;
+        }
       }
       if (name === "app_get_state") {
         const hostInfo = await resolveHostWorkspaceRoot(server);
@@ -20984,7 +21112,7 @@ ${userPrompt}` : userPrompt;
             config: saved,
             configSanitized: false,
             summary,
-            historyCount: store.getHistoryCount(scope),
+            ...await historyOverview(store, scope),
             hasLegacyHistory: store.hasLegacyHistory(),
             workspaceScopeHash: resolveWorkspaceHash(scope),
             hostRootCount: hostInfo.rootCount
@@ -21010,7 +21138,7 @@ ${userPrompt}` : userPrompt;
         const cfg = store.loadConfig();
         const scope = resolveHistoryScope(cfg, hostInfo.scopeRoot);
         const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.min(50, Math.max(1, Math.round(args.limit))) : 8;
-        store.maintainHistory(scope, new Workspace(store, scope).limits.retention);
+        await store.maintainHistory(scope, new Workspace(store, scope).limits.retention);
         const recentRuns = store.loadRecentRuns(limit, scope);
         return {
           content: [{ type: "text", text: `Loaded ${recentRuns.length} run(s).` }],
@@ -21031,8 +21159,14 @@ ${userPrompt}` : userPrompt;
         const clearScope = args.scope === "legacy" || args.scope === "all" || args.scope === "current" ? args.scope : args.includeLegacy === true ? "legacy" : (() => {
           throw new Error("Explicit clear scope required");
         })();
-        const clearedCurrent = clearScope === "current" || clearScope === "all" ? store.clearHistory(scope) : false;
-        const clearedLegacy = clearScope === "legacy" || clearScope === "all" ? store.clearLegacyHistory() : false;
+        const active = current?.scope === resolveWorkspaceHash(scope) ? current : void 0;
+        if (clearScope !== "legacy" && (active?.running || finalizing)) throw new Error("Wait for the active run to finish.");
+        const clearedCurrent = clearScope === "current" || clearScope === "all" ? await store.clearHistory(scope) : false;
+        const clearedLegacy = clearScope === "legacy" || clearScope === "all" ? await store.clearLegacyHistory() : false;
+        if (clearedCurrent && active) {
+          active.forget();
+          if (!active.preview?.view() && current === active) current = void 0;
+        }
         const cleared = clearScope === "current" ? clearedCurrent : clearScope === "legacy" ? clearedLegacy : clearedCurrent && clearedLegacy;
         const remainingRuns = store.loadRecentRuns(8, scope);
         const remainingCount = store.getHistoryCount(scope);
@@ -21082,6 +21216,7 @@ ${userPrompt}` : userPrompt;
       };
     }
   });
+  server.onclose = () => current?.stop("Disconnected");
   return server;
 }
 async function main() {

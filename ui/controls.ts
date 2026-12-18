@@ -2,7 +2,7 @@ import type { Activity, Policy } from '../src/controls.js';
 
 type Call = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 type Info = {
-  key: string; limits: Policy; profiles: string[]; estimate: number; report?: string;
+  key: string; limits: Policy; profiles: string[]; estimate: number; budgetWarning?: string; report?: string;
   approval?: {token:string;plan:string;source:string};
   patch?: {base:string;diff:string;digest:string;canApply:boolean;canUndo:boolean};
   session?: {id: string; running: boolean; events: Activity[]; status: string; budget: number; hasReport: boolean};
@@ -44,6 +44,7 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
         <small>Presets include limits and routing. Permissions and history settings stay unchanged.</small>
       </fieldset>
     </div>
+    <div id="budget-warning" role="alert"></div>
     <div id="run-message" role="alert"></div>`;
   const $ = <T extends HTMLElement = HTMLElement>(selector: string) => box.querySelector<T>(selector)!;
   const body = $('#run-body');
@@ -91,6 +92,7 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
 
   function paint(data: Info, reload: boolean) {
     showReview(data);
+    $('#budget-warning').textContent = data.budgetWarning ?? '';
     const job = data.session;
     const events = job?.events ?? [];
     const budget = job?.budget ?? data.limits.calls;
@@ -160,6 +162,7 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 30000);
       }
+      delete data.report;
       paint(data, reload);
       if (action === 'load') await refresh();
       if (action !== 'status') msg.textContent = action === 'stop' ? 'Stopped' : 'Done';
@@ -188,5 +191,10 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
   return { mount(root: HTMLElement) {
     root.querySelector('.footer-line')?.before(box);
     if (!info) void request();
-  }, request };
+  }, request, forget() {
+    ++revision;
+    busy = false;
+    if (info) paint({...info, session:undefined, approval:undefined}, false);
+    void request();
+  } };
 }

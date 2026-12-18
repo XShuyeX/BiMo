@@ -301,7 +301,7 @@ function probeMcpServer(serverCjsPath) {
         params: {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'bimo-doctor', version: '1.4.0' },
+          clientInfo: { name: 'bimo-doctor', version: '1.4.1' },
         },
       })}\n`,
     );
@@ -408,7 +408,7 @@ function probeCodexAuth(codexPath) {
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'bimo-doctor', version: '1.4.0' } },
+        params: { clientInfo: { name: 'bimo-doctor', version: '1.4.1' } },
       })}\n`,
     );
   });
@@ -591,40 +591,63 @@ async function runDoctor(options = {}) {
   return EXIT_OK;
 }
 
-async function fetchLatestRelease(explicitTag) {
-  const url = explicitTag
-    ? `https://api.github.com/repos/XShuyeX/BiMo/releases/tags/${encodeURIComponent(explicitTag)}`
-    : 'https://api.github.com/repos/XShuyeX/BiMo/releases';
-  const res = await fetch(url, {
-    headers: {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'bimo-cli/1.4.0',
-    },
+function ghReleases() {
+  const result = spawnSync('gh', ['api', '--hostname', 'github.com', 'repos/XShuyeX/BiMo/releases'], {
+    encoding:'utf8', timeout:15000, windowsHide:true, env:{...process.env, GH_PROMPT_DISABLED:'1'},
   });
-  if (!res.ok) {
-    throw new Error(`GitHub Releases API HTTP ${res.status}`);
-  }
-  const payload = await res.json();
-  return Array.isArray(payload) ? payload[0] : payload;
+  if (result.status !== 0) throw new Error('Release lookup failed.');
+  return JSON.parse(result.stdout);
 }
 
-async function downloadReleaseSourceCopy(release) {
+export async function fetchLatestRelease(explicitTag, request = fetch, fallback = ghReleases) {
+  const valid = /^v\d+\.\d+\.\d+$/;
+  let tag = explicitTag;
+  if (!tag) {
+    let rows;
+    try {
+      const res = await request('https://api.github.com/repos/XShuyeX/BiMo/releases', {
+        headers:{Accept:'application/vnd.github+json', 'User-Agent':'bimo-cli/1.4.1'},
+        signal:AbortSignal.timeout(15000),
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      rows = await res.json();
+    } catch {
+      try { rows = fallback(); } catch { rows = []; }
+    }
+    tag = Array.isArray(rows) && rows.find(r => !r.draft && r.published_at && valid.test(r.tag_name))?.tag_name;
+  }
+  if (!valid.test(tag)) throw new Error('No published release found. Specify --version v1.4.1 or use the verified ZIP.');
+  // Pinned versions never require REST quota or credentials.
+  const base = 'https://github.com/XShuyeX/BiMo/releases/download/' + tag + '/';
+  return {tag_name: tag, assets: ['SHA256SUMS.txt', 'bimo-' + tag + '.zip'].map(name =>
+    ({name, browser_download_url:base + name}))};
+}
+
+export async function downloadReleaseSourceCopy(release) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bimo-release-'));
+  try {
+    return await extractRelease(release, tmpDir);
+  } catch (err) {
+    fs.rmSync(tmpDir, {recursive:true, force:true});
+    throw err;
+  }
+}
+
+async function extractRelease(release, tmpDir) {
   const assets = Array.isArray(release?.assets) ? release.assets : [];
   const findAsset = (pred) => assets.find(pred);
   const sumsAsset = findAsset((a) => a.name === 'SHA256SUMS.txt');
   if (!sumsAsset?.browser_download_url) {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
     throw new Error(`Release ${release?.tag_name} is missing SHA256SUMS.txt`);
   }
 
   const downloadText = async (u) => {
-    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.4.0' } });
+    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/1.4.1' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return r.text();
   };
   const downloadBytes = async (u) => {
-    const r = await fetch(u, { headers: { 'User-Agent': 'bimo-cli/1.4.0' } });
+    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/1.4.1' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return Buffer.from(await r.arrayBuffer());
   };
@@ -651,7 +674,7 @@ async function downloadReleaseSourceCopy(release) {
             [
               '-NoProfile',
               '-Command',
-              `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+              `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
             ],
             { encoding: 'utf8', windowsHide: true },
           )
@@ -671,10 +694,12 @@ async function downloadReleaseSourceCopy(release) {
       throw new Error('Extracted release archive missing plugins/bimo/plugin.json');
     }
     verifySha256Sums(path.join(pluginCopy, 'dist'), sumsText);
+    if (readPluginVersionFromDir(pluginCopy) !== tagName.slice(1) ||
+        readPluginVersionFromDir(path.join(pluginCopy, '.codex-plugin')) !== tagName.slice(1))
+      throw new Error('Plugin version does not match the requested release.');
     return { tmpDir, pluginCopy, tagName };
   }
 
-  fs.rmSync(tmpDir, {recursive:true, force:true});
   throw new Error('This release has no complete verified plugin archive.');
 }
 
@@ -692,7 +717,7 @@ async function main() {
   const flags = new Set(argv.filter((a) => a.startsWith('-')));
 
   if (cmd === 'help' || flags.has('--help') || flags.has('-h')) {
-    console.log(`BiMo Windows CLI (v1.4.0 Beta)
+    console.log(`BiMo Windows CLI (v1.4.1 Beta)
 Usage:
   bimo install   [--remove-legacy] [--skip-codex] [--skip-agy] [--skip-cli-checks]
   bimo update    [--offline] [--from-release] [--version <tag>] [--remove-legacy] [--skip-codex] [--skip-agy]
@@ -835,8 +860,8 @@ Exit codes:
     let sourceDir = undefined;
     let releaseTmpDir = null;
     let targetCodexRef = getArgValue(argv, '--version');
-    if (targetCodexRef && !/^v\d+\.\d+\.\d+$/.test(targetCodexRef)) throw new Error('Use a release tag such as v1.4.0.');
-    if (!targetCodexRef && cmd === 'install' && !flags.has('--local-marketplace')) targetCodexRef = 'v1.4.0';
+    if (targetCodexRef && !/^v\d+\.\d+\.\d+$/.test(targetCodexRef)) throw new Error('Use a release tag such as v1.4.1.');
+    if (!targetCodexRef && cmd === 'install' && !flags.has('--local-marketplace')) targetCodexRef = 'v1.4.1';
     if (cmd === 'update' && !flags.has('--offline')) {
       try {
         const latestRel = await fetchLatestRelease(targetCodexRef || undefined);
