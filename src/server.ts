@@ -360,7 +360,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '2.0.4',
+      version: '2.0.5',
     },
     {
       capabilities: {
@@ -444,6 +444,12 @@ export function createBiMoServer(store: ConfigStore) {
             type: 'object',
             properties: {},
           },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
+          },
           _meta: {
             ui: { resourceUri: APP_URI },
             'openai/outputTemplate': APP_URI,
@@ -494,6 +500,12 @@ export function createBiMoServer(store: ConfigStore) {
             'openai/toolInvocation/invoking': 'Running BiMo...',
             'openai/toolInvocation/invoked': 'BiMo finished',
           },
+          annotations: {
+            readOnlyHint: false,
+            destructiveHint: false,
+            idempotentHint: false,
+            openWorldHint: true,
+          },
         },
         {
           name: 'get_active_config',
@@ -502,6 +514,12 @@ export function createBiMoServer(store: ConfigStore) {
           inputSchema: {
             type: 'object',
             properties: {},
+          },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
           },
         },
         {
@@ -526,11 +544,23 @@ export function createBiMoServer(store: ConfigStore) {
             },
             required: ['provider', 'model', 'prompt'],
           },
+          annotations: {
+            readOnlyHint: false,
+            destructiveHint: false,
+            idempotentHint: false,
+            openWorldHint: true,
+          },
         },
         {
           name: 'app_get_state',
           description: 'UI 面板内部拉取当前配置、双订阅额度、环境检测与最近运行记录。',
           inputSchema: { type: 'object', properties: {} },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
+          },
           _meta: {
             ui: { visibility: ['app'] },
             'openai/widgetAccessible': true,
@@ -555,6 +585,12 @@ export function createBiMoServer(store: ConfigStore) {
           name: 'app_refresh_quotas',
           description: 'UI 面板内部强制刷新 GPT Plus 与 Gemini Pro 的 5 小时/周额度。',
           inputSchema: { type: 'object', properties: {} },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
+          },
           _meta: {
             ui: { visibility: ['app'] },
             'openai/widgetAccessible': true,
@@ -564,6 +600,12 @@ export function createBiMoServer(store: ConfigStore) {
           name: 'app_check_env',
           description: 'UI 面板内部重新检测本机 codex 与 agy CLI 安装状态。',
           inputSchema: { type: 'object', properties: {} },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
+          },
           _meta: {
             ui: { visibility: ['app'] },
             'openai/widgetAccessible': true,
@@ -577,6 +619,12 @@ export function createBiMoServer(store: ConfigStore) {
             properties: {
               limit: { type: 'number' },
             },
+          },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
           },
           _meta: {
             ui: { visibility: ['app'] },

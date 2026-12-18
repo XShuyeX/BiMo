@@ -36,12 +36,12 @@ const WIN_SANDBOX_MIN_BUILD = 26100;
 const BIMO_AGENTS_START = '<!-- BIMO_ROUTING_START -->';
 const BIMO_AGENTS_END = '<!-- BIMO_ROUTING_END -->';
 const BIMO_AGENTS_BLOCK = `${BIMO_AGENTS_START}
-# BiMo Active Routing Rule (managed by bimo CLI; safe to keep alongside your own rules)
-- **Subcall shield**: If this prompt starts with or contains \`[BIMO_WORKER_SUBCALL]\`, you were spawned by BiMo. Answer the prompt directly and NEVER call any BiMo MCP tool.
-- **Panel**: When asked to open BiMo, check 5h/weekly quotas, or change models/permissions, call BiMo's \`open_panel\`.
-- **Mandatory delegation when BiMo is Active**: Before answering any normal user message (no \`@BiMo\` mention needed), call BiMo's \`get_active_config\` MCP tool first:
-  - If \`active: true\` / \`mustDelegate: true\`: you MUST delegate the message to BiMo's \`run_orchestration\` (even when Orchestrator is Off in Single Model mode, e.g. \`Gemini 4 Neon\`) with \`task\` and an optional concise \`context_brief\` (<=300 chars), then return BiMo's answer verbatim. Do NOT answer directly with the host model.
-  - If \`active: false\` / \`mustDelegate: false\`: answer normally with the native host model and do NOT call \`run_orchestration\`.
+# BiMo Active 强制路由规则（由 bimo CLI 托管，自动置顶且完整保留下方用户规则）
+1. **防递归护栏（最高优先级）**：若提示词包含 \`[BIMO_WORKER_SUBCALL]\`，说明你是 BiMo 调起的底层模型，**严禁调用任何 BiMo MCP 工具**，直接回答问题。
+2. **控制台管理**：当用户要求打开/关闭 BiMo、查看 5 小时/周额度或切换模型/权限时，立即调用 \`mcp__bimo__open_panel\`（或 \`open_panel\`）。
+3. **Active 强制全量路由（无需 \`@BiMo\` 或触发词）**：每轮收到**任意**用户消息（**即使是“你是什么模型”、简单算术、闲聊或短句，且无论有没有 \`@BiMo\`**）时，必须先调用 \`mcp__bimo__get_active_config\` 检查状态，禁止未查先答：
+   - 若返回 \`active: true\`（\`mustDelegate: true\`）：**无论 Orchestrator 关闭（Single Model 切换如 \`Gemini 4 Neon\` / \`GPT-6.3 Astra\`）还是开启**，**严禁当前模型直接回答**，必须立即调用 \`mcp__bimo__run_orchestration\`（传当前 \`task\` 与可选 \`context_brief\` ≤300 字）并原样交付 BiMo 返回结果。
+   - 若返回 \`active: false\`（\`mustDelegate: false\`）：直接由当前原生模型回答，不要调用 \`run_orchestration\`。
 ${BIMO_AGENTS_END}`;
 
 export function getCodexHomeDir(override) {
@@ -61,8 +61,8 @@ export function syncCodexAgentsRule(codexHomeOverride) {
   const agentsPath = path.join(codexHome, 'AGENTS.md');
   fs.mkdirSync(codexHome, { recursive: true });
   const existing = fs.existsSync(agentsPath) ? fs.readFileSync(agentsPath, 'utf8') : '';
-  const cleaned = stripManagedAgentsBlock(existing).trimEnd();
-  const next = cleaned ? `${cleaned}\n\n${BIMO_AGENTS_BLOCK}\n` : `${BIMO_AGENTS_BLOCK}\n`;
+  const cleaned = stripManagedAgentsBlock(existing).trim();
+  const next = cleaned ? `${BIMO_AGENTS_BLOCK}\n\n${cleaned}\n` : `${BIMO_AGENTS_BLOCK}\n`;
   const tmp = `${agentsPath}.tmp-${process.pid}-${Date.now()}`;
   fs.writeFileSync(tmp, next, 'utf8');
   fs.renameSync(tmp, agentsPath);
@@ -350,7 +350,7 @@ function probeMcpServer(serverCjsPath) {
         params: {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'bimo-doctor', version: '2.0.4' },
+          clientInfo: { name: 'bimo-doctor', version: '2.0.5' },
         },
       })}\n`,
     );
@@ -457,7 +457,7 @@ function probeCodexAuth(codexPath) {
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'bimo-doctor', version: '2.0.4' } },
+        params: { clientInfo: { name: 'bimo-doctor', version: '2.0.5' } },
       })}\n`,
     );
   });
@@ -655,7 +655,7 @@ export async function fetchLatestRelease(explicitTag, request = fetch, fallback 
     let rows;
     try {
       const res = await request('https://api.github.com/repos/XShuyeX/BiMo/releases', {
-        headers:{Accept:'application/vnd.github+json', 'User-Agent':'bimo-cli/2.0.4'},
+        headers:{Accept:'application/vnd.github+json', 'User-Agent':'bimo-cli/2.0.5'},
         signal:AbortSignal.timeout(15000),
       });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -691,12 +691,12 @@ async function extractRelease(release, tmpDir) {
   }
 
   const downloadText = async (u) => {
-    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.4' } });
+    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.5' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return r.text();
   };
   const downloadBytes = async (u) => {
-    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.4' } });
+    const r = await fetch(u, { signal: AbortSignal.timeout(90000), headers: { 'User-Agent': 'bimo-cli/2.0.5' } });
     if (!r.ok) throw new Error(`Download failed (${r.status}): ${u}`);
     return Buffer.from(await r.arrayBuffer());
   };
@@ -769,7 +769,7 @@ async function main() {
   const flags = new Set(argv.filter((a) => a.startsWith('-')));
 
   if (cmd === 'help' || flags.has('--help') || flags.has('-h')) {
-    console.log(`BiMo Windows CLI (v2.0.4 Beta)
+    console.log(`BiMo Windows CLI (v2.0.5 Beta)
 Usage:
   bimo install   [--remove-legacy] [--skip-codex] [--skip-agy] [--skip-cli-checks]
   bimo update    [--offline] [--from-release] [--version <tag>] [--remove-legacy] [--skip-codex] [--skip-agy]
