@@ -9,7 +9,7 @@ import {
 } from './quality.js';
 export { needsFinalOutputReview, needsUnifiedEditor };
 import { Preview } from './preview.js';
-import { resolveEffectivePermissions } from './types.js';
+import { resolveEffectivePermissions, withReadOnlyPermissions } from './types.js';
 import { randomUUID } from 'node:crypto';
 import { ConfigStore, resolveWorkspaceHash } from './config-store.js';
 import { getDualQuotas } from './quota.js';
@@ -237,7 +237,12 @@ export class Session implements ModelRunner {
     const p = resolveEffectivePermissions(config.permissions);
     const writable = req.provider === 'gpt' ? p.gptSandbox !== 'read-only' : p.geminiMode !== 'plan-sandbox';
     if (writable && !this.preview) {
-      if (!this.source || this.source.includes('|')) throw new Error('Select a single Git working directory first.');
+      if (!this.source) {
+        return withReadOnlyPermissions(config);
+      }
+      if (this.source.includes('|')) {
+        throw new Error('Select a single Git working directory first.');
+      }
       this.preview = new Preview(this.source);
       this.plan = req.prompt;
       this.waiting = new Promise<void>((resolve,reject)=>{

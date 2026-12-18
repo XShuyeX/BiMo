@@ -892,6 +892,79 @@ try {
     await routeSrv.close();
   }
   console.log('[PASS] v2.0.4 active auto-routing directive & BIMO_SUBCALL recursion shield');
+
+  // 12. v2.0.5 workspace-free auto-sandbox read-only fallback, multi-root guard, and MCP tool annotations
+  const wsFreeDir = path.join(tmpRoot, 'ws-free');
+  fs.mkdirSync(wsFreeDir, { recursive: true });
+  const wsStore = new B.ConfigStore(wsFreeDir);
+  const wsAutoCfg = B.normalizeConfig({
+    active: true,
+    orchestratorEnabled: false,
+    normal: { provider: 'gpt', model: 'GPT-6.3 Astra', effort: 'low' },
+    permissions: { preset: 'auto-sandbox', workingDir: '' },
+  });
+  let seenSandbox = null;
+  let seenGeminiMode = null;
+  const captureRunner = {
+    run: async (req, cfg) => {
+      seenSandbox = cfg.permissions.gptSandbox;
+      seenGeminiMode = cfg.permissions.geminiMode;
+      return { ok: true, output: '39', durationMs: 5 };
+    },
+  };
+  const noWsSession = new B.Session(wsStore, B.policy(), captureRunner, 'ws-free');
+  try {
+    const gptOut = await noWsSession.run(
+      { provider: 'gpt', model: 'GPT-6.3 Astra', effort: 'low', prompt: '16+23' },
+      wsAutoCfg,
+    );
+    assert.equal(gptOut.ok, true);
+    assert.equal(seenSandbox, 'read-only', 'Workspace-free auto-sandbox must clamp GPT to read-only');
+    const gemOut = await noWsSession.run(
+      { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'low', prompt: '16+23' },
+      wsAutoCfg,
+    );
+    assert.equal(gemOut.ok, true);
+    assert.equal(seenGeminiMode, 'plan-sandbox', 'Workspace-free auto-sandbox must clamp Gemini to plan-sandbox');
+  } finally {
+    clearTimeout(noWsSession.timer);
+  }
+
+  const multiRootSession = new B.Session(
+    wsStore,
+    B.policy(),
+    captureRunner,
+    'multi',
+    undefined,
+    'C:\\RepoA|C:\\RepoB',
+  );
+  try {
+    await assert.rejects(
+      () => multiRootSession.run({ provider: 'gpt', model: 'GPT-6.3 Astra', effort: 'low', prompt: 'edit' }, wsAutoCfg),
+      /Select a single Git working directory first/,
+    );
+  } finally {
+    clearTimeout(multiRootSession.timer);
+  }
+
+  const [annSrvTr, annCliTr] = InMemoryTransport.createLinkedPair();
+  const annSrv = B.createBiMoServer(wsStore);
+  const annCli = new Client({ name: 'ann-check', version: '2.0.5' });
+  await Promise.all([annSrv.connect(annSrvTr), annCli.connect(annCliTr)]);
+  try {
+    const listed = await annCli.listTools();
+    const byName = new Map(listed.tools.map((t) => [t.name, t]));
+    for (const roName of ['open_panel', 'get_active_config', 'app_get_state', 'app_refresh_quotas', 'app_check_env', 'app_get_history']) {
+      assert.equal(byName.get(roName)?.annotations?.readOnlyHint, true, `${roName} must advertise readOnlyHint=true`);
+    }
+    for (const execName of ['run_orchestration', 'invoke_single_model']) {
+      assert.equal(byName.get(execName)?.annotations?.readOnlyHint, false, `${execName} must advertise readOnlyHint=false`);
+    }
+  } finally {
+    await annCli.close();
+    await annSrv.close();
+  }
+  console.log('[PASS] v2.0.5 workspace-free fallback, multi-root guard, and MCP tool annotations');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

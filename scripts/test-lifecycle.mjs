@@ -164,6 +164,12 @@ try {
   assert.ok(afterSync.includes('Never flatter the user.'), 'User AGENTS.md rules must remain intact');
   assert.equal(afterSync.match(/BIMO_ROUTING_START/g)?.length, 1, 'Managed block must not duplicate on re-sync');
   assert.ok(afterSync.includes('mustDelegate: true'), 'Managed block must include active routing directive');
+  assert.ok(afterSync.includes('mcp__bimo__get_active_config'), 'Managed block must reference mcp__bimo__get_active_config');
+  assert.ok(afterSync.includes('Active 强制全量路由'), 'Managed block must use Chinese-first active routing directive');
+  assert.ok(
+    afterSync.indexOf('BIMO_ROUTING_START') < afterSync.indexOf('Never flatter the user.'),
+    'Managed block must be placed at the top of AGENTS.md ahead of existing user rules',
+  );
   assert.equal(removeCodexAgentsRule(mockCodexHome), true);
   const afterRemove = fs.readFileSync(agentsFile, 'utf8');
   assert.ok(afterRemove.includes('Never flatter the user.'), 'User AGENTS.md rules must remain after removal');

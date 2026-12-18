@@ -308,7 +308,7 @@ function getSkybridge(): OpenAISkybridge | undefined {
 
 let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
 
-const app = new App({ name: 'bimo', version: '2.0.4' });
+const app = new App({ name: 'bimo', version: '2.0.5' });
 
 async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (bridgeMode === 'skybridge') {

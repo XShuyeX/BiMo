@@ -10145,7 +10145,12 @@ var Session = class {
     const p = resolveEffectivePermissions(config2.permissions);
     const writable = req.provider === "gpt" ? p.gptSandbox !== "read-only" : p.geminiMode !== "plan-sandbox";
     if (writable && !this.preview) {
-      if (!this.source || this.source.includes("|")) throw new Error("Select a single Git working directory first.");
+      if (!this.source) {
+        return withReadOnlyPermissions(config2);
+      }
+      if (this.source.includes("|")) {
+        throw new Error("Select a single Git working directory first.");
+      }
       this.preview = new Preview(this.source);
       this.plan = req.prompt;
       this.waiting = new Promise((resolve, reject) => {
@@ -21619,7 +21624,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "2.0.4"
+      version: "2.0.5"
     },
     {
       capabilities: {
@@ -21704,6 +21709,12 @@ function createBiMoServer(store) {
             type: "object",
             properties: {}
           },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false
+          },
           _meta: {
             ui: { resourceUri: APP_URI },
             "openai/outputTemplate": APP_URI,
@@ -21752,6 +21763,12 @@ function createBiMoServer(store) {
             "openai/widgetAccessible": true,
             "openai/toolInvocation/invoking": "Running BiMo...",
             "openai/toolInvocation/invoked": "BiMo finished"
+          },
+          annotations: {
+            readOnlyHint: false,
+            destructiveHint: false,
+            idempotentHint: false,
+            openWorldHint: true
           }
         },
         {
@@ -21760,6 +21777,12 @@ function createBiMoServer(store) {
           inputSchema: {
             type: "object",
             properties: {}
+          },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false
           }
         },
         {
@@ -21781,12 +21804,24 @@ function createBiMoServer(store) {
               system_instruction: { type: "string" }
             },
             required: ["provider", "model", "prompt"]
+          },
+          annotations: {
+            readOnlyHint: false,
+            destructiveHint: false,
+            idempotentHint: false,
+            openWorldHint: true
           }
         },
         {
           name: "app_get_state",
           description: "UI \u9762\u677F\u5185\u90E8\u62C9\u53D6\u5F53\u524D\u914D\u7F6E\u3001\u53CC\u8BA2\u9605\u989D\u5EA6\u3001\u73AF\u5883\u68C0\u6D4B\u4E0E\u6700\u8FD1\u8FD0\u884C\u8BB0\u5F55\u3002",
           inputSchema: { type: "object", properties: {} },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false
+          },
           _meta: {
             ui: { visibility: ["app"] },
             "openai/widgetAccessible": true
@@ -21811,6 +21846,12 @@ function createBiMoServer(store) {
           name: "app_refresh_quotas",
           description: "UI \u9762\u677F\u5185\u90E8\u5F3A\u5236\u5237\u65B0 GPT Plus \u4E0E Gemini Pro \u7684 5 \u5C0F\u65F6/\u5468\u989D\u5EA6\u3002",
           inputSchema: { type: "object", properties: {} },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false
+          },
           _meta: {
             ui: { visibility: ["app"] },
             "openai/widgetAccessible": true
@@ -21820,6 +21861,12 @@ function createBiMoServer(store) {
           name: "app_check_env",
           description: "UI \u9762\u677F\u5185\u90E8\u91CD\u65B0\u68C0\u6D4B\u672C\u673A codex \u4E0E agy CLI \u5B89\u88C5\u72B6\u6001\u3002",
           inputSchema: { type: "object", properties: {} },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false
+          },
           _meta: {
             ui: { visibility: ["app"] },
             "openai/widgetAccessible": true
@@ -21833,6 +21880,12 @@ function createBiMoServer(store) {
             properties: {
               limit: { type: "number" }
             }
+          },
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false
           },
           _meta: {
             ui: { visibility: ["app"] },
