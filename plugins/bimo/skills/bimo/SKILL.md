@@ -13,10 +13,10 @@ description: >-
 ## 何时调用
 
 - 用户要求**打开 BiMo 控制台**、查看两份订阅的 **5 小时 / 周额度**、调整模型/档位或**模型权限设置**时：调用 MCP 工具 `bimo_bimo` 的 `open_panel`。
-- 仅当用户消息附带了 `BiMo` 路由上下文（且不是 `BiMo: Off`）或用户明确要求使用 BiMo 协作/对比/监督时：
+- 仅当用户消息附带了 `BiMo` 路由上下文（且不是 `BiMo: Off`）或用户明确要求使用 BiMo 协作/对比/监督/接力时：
   1. 先调用 `get_active_config` 确认 `active === true` 以及当前模型、档位与权限配置。若 `active === false`，直接走原生对话，不要调用 `run_orchestration`。
   2. 将当前聊天精简为 **≤300 字的 `context_brief`**（绝不传递冗长整段历史），连同当前 `task` 传给 `run_orchestration`。
-  3. 日常需要兼顾严谨性与易读性时，可在面板 `Run controls → Load Balanced preset` 一键加载 `Supervise`（`#1 GPT 审查 → #2 Gemini 主创`，关闭额外执行器）及反夸大/去套话准则。
+  3. BiMo 2.0.0 支持 **Single (`1→1` 任意模型互调动态接力)** 与 **Dual (`Auto` 根据提示词自动路由 `Collaborate A+B↔C` / `Compare A↔a vs B↔b` / `Supervise A 👁 B↔b`)**，全部不设固定轮次上限并支持运行中 `Interject` 中途插话。
 
 ## 降级协同原则
 

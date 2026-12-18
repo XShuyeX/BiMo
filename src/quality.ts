@@ -2,11 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  DecisionMode,
   OrchestrationResult,
   OrchestratorConfig,
   ProviderId,
-  getActiveDecisionSlots,
-  getActiveExecutionSlots,
   getTopologyTag,
   isWritablePermission,
   normalizeConfig,
@@ -100,30 +99,25 @@ export function normalizeQualityPolicy(raw: Partial<QualityPolicy> = {}): Qualit
 
 export function needsFinalOutputReview(c: OrchestratorConfig, pol: QualityPolicy): boolean {
   if (!pol.finalOutputReview || !c.orchestratorEnabled) return false;
-  const d = getActiveDecisionSlots(c).length;
-  const e = getActiveExecutionSlots(c).length;
-  if (e === 0) return false;
-  if (d === 2 && c.decisionMode === 'supervise') return false;
-  if (d === 2 && c.decisionMode === 'compare') return false;
-  if (e >= 2 && c.executionStrategy === 'compare') return false;
-  return d === 2 || d === 1;
+  if (c.orchestratorTopology === 'single') return true;
+  if (c.dualSelectionMode === 'compare') return false;
+  return true;
 }
 
-export function needsUnifiedEditor(c: OrchestratorConfig, pol: QualityPolicy): boolean {
+export function needsUnifiedEditor(c: OrchestratorConfig, pol: QualityPolicy, effectiveMode?: DecisionMode): boolean {
   if (!pol.unifiedEditor || !c.orchestratorEnabled) return false;
-  const dSlots = getActiveDecisionSlots(c);
-  const eSlots = getActiveExecutionSlots(c);
-  const d = dSlots.length;
-  const e = eSlots.length;
-  if (d === 2 && c.decisionMode === 'compare') return false;
-  if (e >= 2) return c.executionStrategy === 'split';
-  const hasGeminiAvail =
-    c.decisionModels.gemini.enabled ||
-    c.executionModels.gemini.enabled ||
-    dSlots.some((s) => s.provider === 'gemini');
-  if (e === 1) return eSlots[0].provider === 'gpt' && hasGeminiAvail;
-  if (d === 2 && c.decisionMode === 'supervise') return dSlots[1].provider === 'gpt';
-  if (d === 2 && c.decisionMode === 'collaborate') return true;
+  if (c.orchestratorTopology === 'single') return false;
+  const mode = effectiveMode ?? (c.dualSelectionMode === 'auto' ? undefined : c.dualSelectionMode);
+  if (!mode || mode === 'compare') return false;
+  if (mode === 'collaborate') {
+    const col = c.dualOrchestrator.collaborate;
+    const hasGemini = col.decisionA.provider === 'gemini' || col.decisionB.provider === 'gemini' || col.executor.provider === 'gemini';
+    return hasGemini && col.executor.provider === 'gpt';
+  }
+  if (mode === 'supervise') {
+    const sup = c.dualOrchestrator.supervise;
+    return sup.executor.provider === 'gpt' && (sup.planner.provider === 'gemini' || sup.supervisor.provider === 'gemini');
+  }
   return false;
 }
 
@@ -156,8 +150,8 @@ export function extractJsonObject<T = Record<string, unknown>>(raw: string): T |
   return null;
 }
 
-const CREATOR_STAGE_RE = /^(Direct|Draft|Propose|Synthesize|Execute|Split|Compare output|Unify output)$/i;
-const REVIEW_STAGE_RE = /^(Review|Verify|Review proposal|Review plan|Verify output|Verify consistency)$/i;
+const CREATOR_STAGE_RE = /^(Direct|Draft|Propose|Synthesize|Execute|Split|Compare output|Unify output|Relay plan|Relay execute|Joint plan|Worker plan|Worker execute|Branch A plan|Branch A execute|Branch B plan|Branch B execute)$/i;
+const REVIEW_STAGE_RE = /^(Review|Verify|Review proposal|Review plan|Verify output|Verify consistency|Relay review|Joint review|Supervise gate)$/i;
 
 function concisenessInstruction(level: ConcisenessLevel): string {
   if (level === 'concise') {
@@ -477,6 +471,239 @@ export function parseConsistencyCheck(raw: string): ConsistencyCheckResult {
   };
 }
 
+export interface DualModeSelection {
+  mode: DecisionMode;
+  source: 'prompt_auto' | 'manual';
+  reason: string;
+}
+
+const EXPLICIT_COMPARE_RE = /(?:使用|用|走|开启)?\s*(?:对比模式|compare\s*mode)/i;
+const EXPLICIT_SUPERVISE_RE = /(?:使用|用|走|开启)?\s*(?:监督模式|审查模式|supervise\s*mode)/i;
+const EXPLICIT_COLLAB_RE = /(?:使用|用|走|开启)?\s*(?:协作模式|collaborate\s*mode)/i;
+
+const AUTO_COMPARE_RE =
+  /(对比|比较|两个方案|多方案|备选|PK|arena|各自给出|分别给出|独立给出|发散|头脑风暴|compare|versus|\bvs\.?\b|alternatives|side[- ]by[- ]side|two approaches|brainstorm)/i;
+const AUTO_SUPERVISE_RE =
+  /(审查|审核|复查|验收|检查|质检|把关|漏洞|安全|修复|重构|调试|排错|测试|严谨|核验|supervise|review|audit|verify|security|fix|debug|refactor|production|critique)/i;
+
+/**
+ * Selects Collaborate, Compare, or Supervise automatically from prompt intent when dualSelectionMode === 'auto'.
+ */
+export function selectDualModeFromPrompt(
+  task: string,
+  contextBrief: string | undefined,
+  config: OrchestratorConfig,
+): DualModeSelection {
+  if (config.dualSelectionMode !== 'auto') {
+    return {
+      mode: config.dualSelectionMode,
+      source: 'manual',
+      reason: `Pinned to ${config.dualSelectionMode} in panel.`,
+    };
+  }
+  const combined = `${task}\n${contextBrief ?? ''}`.trim();
+  if (EXPLICIT_COMPARE_RE.test(combined)) {
+    return { mode: 'compare', source: 'prompt_auto', reason: 'Prompt explicitly requested Compare mode.' };
+  }
+  if (EXPLICIT_SUPERVISE_RE.test(combined)) {
+    return { mode: 'supervise', source: 'prompt_auto', reason: 'Prompt explicitly requested Supervise mode.' };
+  }
+  if (EXPLICIT_COLLAB_RE.test(combined)) {
+    return { mode: 'collaborate', source: 'prompt_auto', reason: 'Prompt explicitly requested Collaborate mode.' };
+  }
+  if (AUTO_COMPARE_RE.test(combined)) {
+    return {
+      mode: 'compare',
+      source: 'prompt_auto',
+      reason: 'Prompt seeks independent comparison, alternatives, or brainstorming.',
+    };
+  }
+  if (AUTO_SUPERVISE_RE.test(combined) || isWritablePermission(config.permissions)) {
+    return {
+      mode: 'supervise',
+      source: 'prompt_auto',
+      reason: isWritablePermission(config.permissions)
+        ? 'Writable workspace task routed to Supervise quality gate.'
+        : 'Prompt emphasizes auditing, debugging, verification, or strict correctness.',
+    };
+  }
+  return {
+    mode: 'collaborate',
+    source: 'prompt_auto',
+    reason: 'General design/synthesis task routed to dual Collaborate planning.',
+  };
+}
+
+export interface RelayPlannerAction {
+  valid: boolean;
+  action: 'EXECUTE' | 'DONE' | 'NEED_USER' | 'INVALID';
+  plan: string[];
+  acceptanceCriteria: string[];
+  instructionForExecutor: string;
+  finalAnswer?: string;
+  questionForUser?: string;
+  error?: string;
+}
+
+export function parseRelayPlannerAction(raw: string): RelayPlannerAction {
+  const obj = extractJsonObject<Record<string, unknown>>(raw);
+  if (!obj) {
+    return {
+      valid: false,
+      action: 'INVALID',
+      plan: [],
+      acceptanceCriteria: [],
+      instructionForExecutor: '',
+      error: 'Planner response missing valid JSON object.',
+    };
+  }
+  const act = typeof obj.action === 'string' ? obj.action.trim().toUpperCase() : '';
+  const plan = cleanStrings(obj.plan);
+  const acceptanceCriteria = cleanStrings(obj.acceptanceCriteria);
+  const instructionForExecutor =
+    typeof obj.instructionForExecutor === 'string' ? obj.instructionForExecutor.trim() : '';
+  const finalAnswer = typeof obj.finalAnswer === 'string' ? obj.finalAnswer.trim() : undefined;
+  const questionForUser =
+    typeof obj.questionForUser === 'string' ? obj.questionForUser.trim() : undefined;
+
+  if (act === 'EXECUTE') {
+    if (!instructionForExecutor && plan.length === 0) {
+      return {
+        valid: false,
+        action: 'INVALID',
+        plan,
+        acceptanceCriteria,
+        instructionForExecutor,
+        error: 'Planner action EXECUTE requires non-empty plan or instructionForExecutor.',
+      };
+    }
+    return {
+      valid: true,
+      action: 'EXECUTE',
+      plan,
+      acceptanceCriteria,
+      instructionForExecutor: instructionForExecutor || plan.join('\n'),
+      finalAnswer,
+      questionForUser,
+    };
+  }
+  if (act === 'DONE') {
+    return {
+      valid: true,
+      action: 'DONE',
+      plan,
+      acceptanceCriteria,
+      instructionForExecutor,
+      finalAnswer,
+      questionForUser,
+    };
+  }
+  if (act === 'NEED_USER') {
+    return {
+      valid: true,
+      action: 'NEED_USER',
+      plan,
+      acceptanceCriteria,
+      instructionForExecutor,
+      finalAnswer,
+      questionForUser: questionForUser || 'Planner requested clarification before continuing.',
+    };
+  }
+  return {
+    valid: false,
+    action: 'INVALID',
+    plan,
+    acceptanceCriteria,
+    instructionForExecutor,
+    error: `Unrecognized planner action: ${act || '(empty)'}`,
+  };
+}
+
+export interface RelayExecutorReport {
+  status: 'DONE' | 'HANDBACK' | 'CHECKPOINT';
+  deliverable: string;
+  completed: string[];
+  blocker?: string;
+  decisionNeeded?: string;
+  summary: string;
+  explicitTrailer: boolean;
+}
+
+export function parseRelayExecutorReport(raw: string): RelayExecutorReport {
+  const trimmed = raw.trim();
+  const markerMatch = trimmed.match(/<<<BIMO_HANDOFF>>>\s*([\s\S]*?)\s*<<<END_BIMO_HANDOFF>>>/i);
+
+  const normalizeTrailer = (
+    obj: Record<string, unknown>,
+    bodyText: string,
+    explicitTrailer: boolean,
+  ): RelayExecutorReport | null => {
+    const rawStatus = typeof obj.status === 'string' ? obj.status.trim().toUpperCase() : '';
+    if (rawStatus !== 'DONE' && rawStatus !== 'HANDBACK' && rawStatus !== 'CHECKPOINT') {
+      return null;
+    }
+    const completed = cleanStrings(obj.completed);
+    const blocker = typeof obj.blocker === 'string' && obj.blocker.trim() ? obj.blocker.trim() : undefined;
+    const decisionNeeded =
+      typeof obj.decisionNeeded === 'string' && obj.decisionNeeded.trim()
+        ? obj.decisionNeeded.trim()
+        : undefined;
+    const objDeliverable = typeof obj.deliverable === 'string' ? obj.deliverable.trim() : '';
+    const deliverable = bodyText || objDeliverable;
+    const summary =
+      (typeof obj.summary === 'string' && obj.summary.trim()) ||
+      blocker ||
+      decisionNeeded ||
+      deliverable.slice(0, 200);
+    return {
+      status: rawStatus as 'DONE' | 'HANDBACK' | 'CHECKPOINT',
+      deliverable,
+      completed,
+      blocker,
+      decisionNeeded,
+      summary,
+      explicitTrailer,
+    };
+  };
+
+  if (markerMatch) {
+    const obj = extractJsonObject<Record<string, unknown>>(markerMatch[1]);
+    const body = trimmed.replace(markerMatch[0], '').trim();
+    if (obj) {
+      const rep = normalizeTrailer(obj, body, true);
+      if (rep) return rep;
+    }
+  }
+
+  // Whole output is JSON
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const obj = extractJsonObject<Record<string, unknown>>(trimmed);
+    if (obj) {
+      const rep = normalizeTrailer(obj, '', true);
+      if (rep) return rep;
+    }
+  }
+
+  // Trailing fenced JSON with status
+  const trailingFence = trimmed.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```\s*$/i);
+  if (trailingFence) {
+    const obj = extractJsonObject<Record<string, unknown>>(trailingFence[1]);
+    if (obj) {
+      const body = trimmed.slice(0, trailingFence.index).trim();
+      const rep = normalizeTrailer(obj, body, true);
+      if (rep) return rep;
+    }
+  }
+
+  return {
+    status: 'DONE',
+    deliverable: trimmed,
+    completed: [],
+    summary: trimmed.slice(0, 200),
+    explicitTrailer: false,
+  };
+}
+
 export interface AutoRouteDecision {
   tier: 'simple' | 'moderate' | 'complex';
   appliedMode: string;
@@ -488,13 +715,11 @@ const COMPLEX_INTENT_RE =
   /(对比|比较|审查|评审|架构|重构|设计方案|安全|漏洞|代码实现|排错|compare|review|audit|architect|refactor|security|trade-?off|step-by-step|debug|implement)/i;
 
 function estimateBaseCalls(c: OrchestratorConfig): number {
-  const d = getActiveDecisionSlots(c).length;
-  const e = getActiveExecutionSlots(c).length;
   if (!c.orchestratorEnabled) return 1;
-  if (d === 1) return 1 + e;
-  if (c.decisionMode === 'compare') return 2 + 2 * e;
-  if (c.decisionMode === 'collaborate') return 2 + 3 * c.maxRounds + e;
-  return 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
+  if (c.orchestratorTopology === 'single') return 2;
+  if (c.dualSelectionMode === 'compare') return 4;
+  if (c.dualSelectionMode === 'supervise') return 3;
+  return 6;
 }
 
 /**
@@ -543,14 +768,17 @@ export function classifyTaskComplexity(
   }
 
   if (trimmed.length <= 140 && !contextBrief?.trim() && !trimmed.includes('\n')) {
-    const useGemini = config.decisionModels.gemini.enabled || config.normal.provider === 'gemini';
-    const simpleModel = useGemini ? config.decisionModels.gemini.model : config.normal.model;
-    const simpleEffort = useGemini ? config.decisionModels.gemini.effort : config.normal.effort;
+    const useGemini =
+      config.orchestratorTopology === 'dual' ||
+      config.singleOrchestrator.planner.provider === 'gemini' ||
+      config.normal.provider === 'gemini';
+    const simpleModel = useGemini ? 'Gemini 4 Neon' : config.singleOrchestrator.planner.model;
+    const simpleEffort = useGemini ? 'high' : config.singleOrchestrator.planner.effort;
     const appliedConfig = normalizeConfig({
       ...config,
       orchestratorEnabled: false,
       normal: {
-        provider: useGemini ? 'gemini' : config.normal.provider,
+        provider: useGemini ? 'gemini' : 'gpt',
         model: simpleModel,
         effort: simpleEffort,
       },
@@ -567,28 +795,13 @@ export function classifyTaskComplexity(
     };
   }
 
-  if (trimmed.length <= 600 && config.maxRounds > 2) {
-    const appliedConfig = normalizeConfig({ ...config, maxRounds: 2 });
-    const modCalls = estimateBaseCalls(appliedConfig);
-    return {
-      tier: 'moderate',
-      appliedConfig,
-      decision: {
-        tier: 'moderate',
-        appliedMode: `${getTopologyTag(appliedConfig)} (<=2r)`,
-        reason: 'Moderate task capped at 2 review rounds while preserving dual-model checks.',
-        savedCalls: Math.max(0, baseCalls - modCalls),
-      },
-    };
-  }
-
   return {
     tier: 'complex',
     appliedConfig: config,
     decision: {
       tier: 'complex',
       appliedMode: getTopologyTag(config),
-      reason: 'Using full configured orchestration.',
+      reason: 'Using configured native relay orchestration.',
       savedCalls: 0,
     },
   };

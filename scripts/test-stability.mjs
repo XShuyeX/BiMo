@@ -147,18 +147,27 @@ async function testMcp(store) {
     fs.writeFileSync(workspace.file,'{"limits":{"calls":"bad"}}');
     assert.ok((await rpc('run_orchestration',{task:'test'})).isError);
     fs.unlinkSync(workspace.file);
-    const cfg = B.normalizeConfig({orchestratorEnabled:true, decisionMode:'supervise', maxRounds:5,
-      executionModels:{gemini:{enabled:false},gpt:{enabled:false}}});
+    const cfg = B.normalizeConfig({
+      orchestratorEnabled: true,
+      orchestratorTopology: 'dual',
+      dualSelectionMode: 'supervise',
+    });
     store.saveConfig(cfg);
     await rpc('app_controls',{action:'save',key,limits:{calls:1}});
     assert.ok((await status()).blocked);
     assert.ok((await rpc('run_orchestration',{task:'test'})).isError);
     assert.equal(count,1);
-    await rpc('app_controls',{action:'save',key,limits:{calls:16}});
+    await rpc('app_controls',{action:'save',key,limits:{calls:24}});
     const run = B.Session.prototype.run;
     try {
       B.Session.prototype.run = async function(req,...rest) {
-        if (req.stage === 'Review plan') this.stop('Time limit reached');
+        if (req.stage === 'Worker plan') {
+          if (req.prompt.includes('Current executor output:')) {
+            return { text: JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' }), durationMs: 1, resolvedModel: req.model };
+          }
+          return { text: JSON.stringify({ action: 'EXECUTE', plan: ['step1'], acceptanceCriteria: [], instructionForExecutor: 'run' }), durationMs: 1, resolvedModel: req.model };
+        }
+        if (req.stage === 'Supervise gate') this.stop('Time limit reached');
         return run.call(this,req,...rest);
       };
       const response = await rpc('run_orchestration',{task:'test'});
@@ -179,56 +188,81 @@ async function testMcp(store) {
 }
 
 async function testRounds(store) {
-  const five = B.normalizeConfig({orchestratorEnabled:true,maxRounds:5});
-  assert.equal(B.estimate(five),18);
-  assert.equal(B.planRun(five,16).config.maxRounds,4);
-  const ten = B.normalizeConfig({...five,maxRounds:10,executionModels:{gpt:{enabled:true},gemini:{enabled:true}}});
-  assert.equal(B.estimate(ten),34);
-  assert.equal(B.planRun(ten,16).config.maxRounds,4);
-  assert.equal(B.planRun(ten,34).config.maxRounds,10);
-  const supervise = B.normalizeConfig({...ten,decisionMode:'supervise',
-    executionModels:{gpt:{enabled:false},gemini:{enabled:false}}});
+  const single = B.normalizeConfig({ orchestratorEnabled: true, orchestratorTopology: 'single' });
+  const compare = B.normalizeConfig({ orchestratorEnabled: true, orchestratorTopology: 'dual', dualSelectionMode: 'compare' });
+  const supervise = B.normalizeConfig({ orchestratorEnabled: true, orchestratorTopology: 'dual', dualSelectionMode: 'supervise' });
+  const collaborate = B.normalizeConfig({ orchestratorEnabled: true, orchestratorTopology: 'dual', dualSelectionMode: 'collaborate' });
+  assert.equal(B.estimate(single), 2);
+  assert.equal(B.estimate(compare), 4);
+  assert.equal(B.estimate(supervise), 3);
+  assert.equal(B.estimate(collaborate), 6);
+  assert.equal(B.planRun(single, 1).blocked, true);
+  assert.equal(B.planRun(collaborate, 6).blocked, undefined);
+
+  // Verify unbounded dynamic relay succeeds across 6+ cycles within Max calls=24
+  let handbacks = 0;
   let calls = 0;
-  const runner = {async run(req) {
-    calls++;
-    assert.ok(req.prompt.includes('brief-marker'));
-    let text = '{"stance":"answer","plan":["test a meaningful plan"],"finalAnswer":"draft"}';
-    if (req.stage==='Review proposal') {
-      const proposalId = req.prompt.match(/"proposalId":"([^"]+)"/)[1];
-      text = JSON.stringify({proposalId,agreed:true,edits:[],requiredChanges:[]});
-    }
-    if (req.stage==='Review plan') text = '{"verdict":"REVISE","issues":["fix"],"fixes":["fix"]}';
-    return {text,durationMs:1,resolvedModel:req.model};
-  }};
-  let reviews = 0;
-  const lastRound = new B.Session(store,B.policy({calls:34}),{async run(req) {
-    const reply = await runner.run(req);
-    if (req.stage === 'Review proposal' && ++reviews <= 18) {
-      const json = JSON.parse(reply.text);
-      reply.text = JSON.stringify({...json,agreed:false,requiredChanges:['revise']});
-    }
-    return reply;
-  }},'test');
-  const full = await B.runOrchestration({config:ten,runner:lastRound,contextBrief:'brief-marker',task:'fixture',repeatLimit:0});
+  const multiTurnRunner = {
+    async run(req) {
+      calls++;
+      assert.ok(req.prompt.includes('brief-marker'));
+      if (req.stage === 'Relay plan') {
+        if (handbacks >= 3 && req.prompt.includes('status=DONE')) {
+          return { text: JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' }), durationMs: 1, resolvedModel: req.model };
+        }
+        return { text: JSON.stringify({ action: 'EXECUTE', plan: [`turn-${handbacks + 1}`], acceptanceCriteria: [], instructionForExecutor: 'continue' }), durationMs: 1, resolvedModel: req.model };
+      }
+      if (req.stage === 'Relay execute') {
+        if (handbacks < 3) {
+          handbacks++;
+          return {
+            text: `draft-${handbacks}\n<<<BIMO_HANDOFF>>>{"status":"HANDBACK","completed":[],"decisionNeeded":"choice-${handbacks}","summary":"need decision"}<<<END_BIMO_HANDOFF>>>`,
+            durationMs: 1,
+            resolvedModel: req.model,
+          };
+        }
+        return { text: 'final-multi-relay\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["all"],"summary":"ok"}<<<END_BIMO_HANDOFF>>>', durationMs: 1, resolvedModel: req.model };
+      }
+      if (req.stage === 'Worker plan') {
+        if (req.prompt.includes('Current executor output:') && !req.prompt.includes('Supervisor / reviewer feedback')) {
+          return { text: JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' }), durationMs: 1, resolvedModel: req.model };
+        }
+        return { text: JSON.stringify({ action: 'EXECUTE', plan: ['p'], acceptanceCriteria: [], instructionForExecutor: 'go' }), durationMs: 1, resolvedModel: req.model };
+      }
+      if (req.stage === 'Worker execute') {
+        return { text: 'sup-worker-draft\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["p"],"summary":"done"}<<<END_BIMO_HANDOFF>>>', durationMs: 1, resolvedModel: req.model };
+      }
+      if (req.stage === 'Supervise gate') {
+        return { text: JSON.stringify({ verdict: 'REVISE', issues: ['fix'], fixes: ['fix'] }), durationMs: 1, resolvedModel: req.model };
+      }
+      return { text: 'ok', durationMs: 1, resolvedModel: req.model };
+    },
+  };
+  const multiSession = new B.Session(store, B.policy({ calls: 24 }), multiTurnRunner, 'test');
+  const full = await B.runOrchestration({ config: single, runner: multiSession, contextBrief: 'brief-marker', task: 'fixture', repeatLimit: 0 });
   assert.ok(full.approved);
-  assert.equal(full.roundsUsed,10);
-  assert.equal(lastRound.events.length,34);
-  lastRound.finish(true);
-  console.log('[PASS] Ten complete review rounds and dual execution within exactly 34 calls');
+  assert.equal(full.deliverables[0].content, 'final-multi-relay');
+  assert.equal(multiSession.events.length, 9);
+  multiSession.finish(true);
+  console.log('[PASS] Unbounded multi-turn dynamic relay completed within call budget');
+
   calls = 0;
   const runs = Number(process.env.BIMO_STRESS_RUNS || 1000);
-  for (let i=0;i<runs;i++) {
-    const config = i%2 ? ten : supervise;
-    const session = new B.Session(store,B.policy({calls:34}),runner,'test');
-    const result = await B.runOrchestration({config,runner:session,contextBrief:'brief-marker',
-      task:'fixture',repeatLimit:3});
+  for (let i = 0; i < runs; i++) {
+    const config = i % 2 ? single : supervise;
+    handbacks = 3; // deterministic 3-call Single relay or 9-call Supervise (3 cycles x 3 calls with repeatLimit=3)
+    const session = new B.Session(store, B.policy({ calls: 24 }), multiTurnRunner, 'test');
+    const result = await B.runOrchestration({
+      config,
+      runner: session,
+      contextBrief: 'brief-marker',
+      task: 'fixture',
+      repeatLimit: 3,
+    });
     session.finish(result.approved);
-    assert.equal(result.approved,!!(i%2));
-    assert.equal(result.roundsUsed,i%2 ? 1 : 3);
-    assert.equal(session.events.length,i%2 ? 7 : 6);
-    assert.ok(session.events.every(e=>e.status==='Done'));
+    assert.equal(result.approved, !!(i % 2));
+    assert.ok(session.events.every((e) => e.status === 'Done'));
     assert.ok(!session.running);
-    if (!(i%2)) assert.doesNotMatch(result.deliverables[0].title,/上限/);
   }
-  console.log('[PASS]',runs,'simulated sessions,',calls,'mock calls, repeated reviews and context preservation');
+  console.log('[PASS]', runs, 'simulated sessions,', calls, 'mock calls, repeatLimit breaker and context preservation');
 }

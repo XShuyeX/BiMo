@@ -7370,6 +7370,21 @@ function resolveEffectivePermissions(perms) {
     workingDir: perms.workingDir.trim()
   };
 }
+var ALL_DECISION_MODEL_IDS = [
+  "gpt-6.3-astra",
+  "gpt-6.2-sol",
+  "Gemini 4 Neon",
+  "Gemini 4 Carbon"
+];
+var ALL_EXECUTION_MODEL_IDS = [
+  "gpt-6.3-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-terra",
+  "gpt-6-luna",
+  "Gemini 4 Neon",
+  "Gemini 4 Carbon",
+  "Gemini 4 Hydrogen"
+];
 var MAX_CONTEXT_BRIEF_CHARS = 300;
 var MIN_REVIEW_ROUNDS = 1;
 var MAX_REVIEW_ROUNDS = 10;
@@ -7377,12 +7392,40 @@ var MIN_SUPERVISE_EXEC_ROUNDS = 2;
 var DEFAULT_CONFIG = {
   active: true,
   orchestratorEnabled: false,
+  orchestratorTopology: "dual",
+  dualSelectionMode: "auto",
   lockOrchestration: true,
   saveHistory: false,
   normal: {
     provider: "gpt",
     model: "gpt-6.3-astra",
     effort: "medium"
+  },
+  singleOrchestrator: {
+    planner: { provider: "gpt", model: "gpt-6.3-astra", effort: "medium" },
+    executor: { provider: "gpt", model: "gpt-6.2-sol", effort: "high" }
+  },
+  dualOrchestrator: {
+    collaborate: {
+      decisionA: { provider: "gpt", model: "gpt-6.3-astra", effort: "high" },
+      decisionB: { provider: "gemini", model: "Gemini 4 Neon", effort: "high" },
+      executor: { provider: "gemini", model: "Gemini 4 Hydrogen", effort: "medium" }
+    },
+    compare: {
+      branchA: {
+        planner: { provider: "gpt", model: "gpt-6.3-astra", effort: "high" },
+        executor: { provider: "gpt", model: "gpt-6.2-sol", effort: "medium" }
+      },
+      branchB: {
+        planner: { provider: "gemini", model: "Gemini 4 Neon", effort: "high" },
+        executor: { provider: "gemini", model: "Gemini 4 Hydrogen", effort: "medium" }
+      }
+    },
+    supervise: {
+      supervisor: { provider: "gpt", model: "gpt-6.3-astra", effort: "high" },
+      planner: { provider: "gemini", model: "Gemini 4 Neon", effort: "high" },
+      executor: { provider: "gemini", model: "Gemini 4 Hydrogen", effort: "medium" }
+    }
   },
   decisionOrder: ["gpt", "gemini"],
   decisionModels: {
@@ -7469,8 +7512,102 @@ function normalizePermissions(raw) {
     workingDir
   };
 }
+function normalizeModelSlot(raw, fallback, role) {
+  const allowed = role === "decision" ? ALL_DECISION_MODEL_IDS : ALL_EXECUTION_MODEL_IDS;
+  const candidateModel = typeof raw?.model === "string" ? raw.model.trim() : "";
+  const spec = candidateModel ? MODEL_CATALOG[candidateModel] : void 0;
+  if (spec && allowed.includes(spec.id)) {
+    return {
+      provider: spec.provider,
+      model: spec.id,
+      effort: normalizeEffort(spec.id, raw?.effort ?? fallback.effort, spec.provider)
+    };
+  }
+  const fallbackSpec = MODEL_CATALOG[fallback.model] ?? getModelSpec(fallback.model, fallback.provider);
+  return {
+    provider: fallbackSpec.provider,
+    model: fallbackSpec.id,
+    effort: normalizeEffort(fallbackSpec.id, raw?.effort ?? fallback.effort, fallbackSpec.provider)
+  };
+}
 function normalizeConfig(input) {
   const raw = input ?? {};
+  const orchestratorTopology = raw.orchestratorTopology === "single" ? "single" : "dual";
+  const dualSelectionMode = raw.dualSelectionMode === "collaborate" || raw.dualSelectionMode === "compare" || raw.dualSelectionMode === "supervise" ? raw.dualSelectionMode : "auto";
+  const singleOrchestrator = {
+    planner: normalizeModelSlot(
+      raw.singleOrchestrator?.planner,
+      DEFAULT_CONFIG.singleOrchestrator.planner,
+      "decision"
+    ),
+    executor: normalizeModelSlot(
+      raw.singleOrchestrator?.executor,
+      DEFAULT_CONFIG.singleOrchestrator.executor,
+      "execution"
+    )
+  };
+  const dualOrchestrator = {
+    collaborate: {
+      decisionA: normalizeModelSlot(
+        raw.dualOrchestrator?.collaborate?.decisionA,
+        DEFAULT_CONFIG.dualOrchestrator.collaborate.decisionA,
+        "decision"
+      ),
+      decisionB: normalizeModelSlot(
+        raw.dualOrchestrator?.collaborate?.decisionB,
+        DEFAULT_CONFIG.dualOrchestrator.collaborate.decisionB,
+        "decision"
+      ),
+      executor: normalizeModelSlot(
+        raw.dualOrchestrator?.collaborate?.executor,
+        DEFAULT_CONFIG.dualOrchestrator.collaborate.executor,
+        "execution"
+      )
+    },
+    compare: {
+      branchA: {
+        planner: normalizeModelSlot(
+          raw.dualOrchestrator?.compare?.branchA?.planner,
+          DEFAULT_CONFIG.dualOrchestrator.compare.branchA.planner,
+          "decision"
+        ),
+        executor: normalizeModelSlot(
+          raw.dualOrchestrator?.compare?.branchA?.executor,
+          DEFAULT_CONFIG.dualOrchestrator.compare.branchA.executor,
+          "execution"
+        )
+      },
+      branchB: {
+        planner: normalizeModelSlot(
+          raw.dualOrchestrator?.compare?.branchB?.planner,
+          DEFAULT_CONFIG.dualOrchestrator.compare.branchB.planner,
+          "decision"
+        ),
+        executor: normalizeModelSlot(
+          raw.dualOrchestrator?.compare?.branchB?.executor,
+          DEFAULT_CONFIG.dualOrchestrator.compare.branchB.executor,
+          "execution"
+        )
+      }
+    },
+    supervise: {
+      supervisor: normalizeModelSlot(
+        raw.dualOrchestrator?.supervise?.supervisor,
+        DEFAULT_CONFIG.dualOrchestrator.supervise.supervisor,
+        "decision"
+      ),
+      planner: normalizeModelSlot(
+        raw.dualOrchestrator?.supervise?.planner,
+        DEFAULT_CONFIG.dualOrchestrator.supervise.planner,
+        "decision"
+      ),
+      executor: normalizeModelSlot(
+        raw.dualOrchestrator?.supervise?.executor,
+        DEFAULT_CONFIG.dualOrchestrator.supervise.executor,
+        "execution"
+      )
+    }
+  };
   const normalProvider = raw.normal?.provider === "gemini" ? "gemini" : "gpt";
   const rawNormalModel = raw.normal?.model ?? (normalProvider === "gpt" ? "gpt-6.3-astra" : "Gemini 4 Neon");
   const normalSpec = MODEL_CATALOG[rawNormalModel];
@@ -7530,6 +7667,8 @@ function normalizeConfig(input) {
   return {
     active,
     orchestratorEnabled,
+    orchestratorTopology,
+    dualSelectionMode,
     lockOrchestration,
     saveHistory,
     normal: {
@@ -7537,6 +7676,8 @@ function normalizeConfig(input) {
       model: normalModel,
       effort: normalEffort
     },
+    singleOrchestrator,
+    dualOrchestrator,
     decisionOrder,
     decisionModels,
     decisionMode,
@@ -7597,9 +7738,13 @@ function sanitizeConfigForModel(config2) {
   return {
     active: config2.active,
     orchestratorEnabled: config2.orchestratorEnabled,
+    orchestratorTopology: config2.orchestratorTopology,
+    dualSelectionMode: config2.dualSelectionMode,
     lockOrchestration: config2.lockOrchestration,
     saveHistory: config2.saveHistory,
     normal: config2.normal,
+    singleOrchestrator: config2.singleOrchestrator,
+    dualOrchestrator: config2.dualOrchestrator,
     decisionOrder: config2.decisionOrder,
     decisionModels: config2.decisionModels,
     decisionMode: config2.decisionMode,
@@ -7644,13 +7789,6 @@ function sanitizeQuotasForModel(quotas) {
     }
   };
 }
-function getActiveDecisionSlots(config2) {
-  return config2.decisionOrder.map((provider) => ({ provider, slot: config2.decisionModels[provider] })).filter((entry) => entry.slot.enabled);
-}
-function getActiveExecutionSlots(config2) {
-  const order = ["gpt", "gemini"];
-  return order.map((provider) => ({ provider, slot: config2.executionModels[provider] })).filter((entry) => entry.slot.enabled);
-}
 var MODE_LABELS = {
   collaborate: "Collaborate",
   compare: "Compare",
@@ -7664,10 +7802,18 @@ function getTopologyTag(config2) {
     const spec = getModelSpec(config2.normal.model, config2.normal.provider);
     return `${spec.label} \xB7 ${config2.normal.effort}`;
   }
-  const dCount = getActiveDecisionSlots(config2).length;
-  const eCount = getActiveExecutionSlots(config2).length;
-  const modeText = dCount >= 2 ? ` \xB7 ${MODE_LABELS[config2.decisionMode]}` : "";
-  return `${dCount}\u2192${eCount}${modeText}`;
+  if (config2.orchestratorTopology === "single") {
+    return "Single \xB7 1\u21921";
+  }
+  if (config2.dualSelectionMode === "auto") {
+    return "Dual \xB7 Auto";
+  }
+  const topologyByMode = {
+    collaborate: "Dual \xB7 Collaborate (2\u21921)",
+    compare: "Dual \xB7 Compare (1\u21921\xD72)",
+    supervise: "Dual \xB7 Supervise (A \u{1F441} B\u2192b)"
+  };
+  return topologyByMode[config2.dualSelectionMode];
 }
 function summarizePermissions(perms, opts) {
   const dirSuffix = perms.workingDir ? opts?.includeWorkingDir ? ` (${perms.workingDir})` : " (custom workspace)" : "";
@@ -7676,6 +7822,9 @@ function summarizePermissions(perms, opts) {
   }
   return `Perm: ${PERMISSION_LABELS[perms.preset]}${dirSuffix}`;
 }
+function fmtSlot(s) {
+  return `${getModelSpec(s.model, s.provider).label}(${s.effort})`;
+}
 function summarizeConfig(config2, opts) {
   if (!config2.active) {
     return "BiMo: Off (native mode)";
@@ -7683,20 +7832,18 @@ function summarizeConfig(config2, opts) {
   const permDesc = summarizePermissions(config2.permissions, opts);
   if (!config2.orchestratorEnabled) {
     const spec = getModelSpec(config2.normal.model, config2.normal.provider);
-    return `Single: ${spec.label} (${config2.normal.effort}) | ${permDesc}`;
+    return `Single Model: ${spec.label} (${config2.normal.effort}) | ${permDesc}`;
   }
-  const decisions = getActiveDecisionSlots(config2).map((d, idx) => {
-    const label = getModelSpec(d.slot.model, d.provider).label;
-    const roleTag = config2.decisionMode === "supervise" && getActiveDecisionSlots(config2).length >= 2 ? idx === 0 ? "[Review]" : "[Draft]" : "";
-    return `${roleTag}${label}(${d.slot.effort})`;
-  });
-  const executors = getActiveExecutionSlots(config2).map((e) => {
-    const label = getModelSpec(e.slot.model, e.provider).label;
-    return `${label}(${e.slot.effort})`;
-  });
-  const modeDesc = decisions.length >= 2 ? ` | ${MODE_LABELS[config2.decisionMode]}(${config2.maxRounds}r)` : "";
-  const execDesc = executors.length === 0 ? " | Exec: none" : executors.length === 1 ? ` | Exec: ${executors[0]}` : ` | Exec: ${executors.join(" + ")} (${config2.executionStrategy === "compare" ? "Compare" : "Split"})`;
-  return `[${getTopologyTag(config2)}] Decision: ${decisions.join(" -> ")}${modeDesc}${execDesc} | ${permDesc}`;
+  if (config2.orchestratorTopology === "single") {
+    const s = config2.singleOrchestrator;
+    return `[Single \xB7 1\u21921] Planner: ${fmtSlot(s.planner)} \u2194 Exec: ${fmtSlot(s.executor)} | ${permDesc}`;
+  }
+  const d = config2.dualOrchestrator;
+  const routeLabel = config2.dualSelectionMode === "auto" ? "Auto (prompt-routed)" : MODE_LABELS[config2.dualSelectionMode];
+  const col = `Collab: ${fmtSlot(d.collaborate.decisionA)} + ${fmtSlot(d.collaborate.decisionB)} \u2192 ${fmtSlot(d.collaborate.executor)}`;
+  const cmp = `Compare: (${fmtSlot(d.compare.branchA.planner)}\u2192${fmtSlot(d.compare.branchA.executor)}) vs (${fmtSlot(d.compare.branchB.planner)}\u2192${fmtSlot(d.compare.branchB.executor)})`;
+  const sup = `Supervise: ${fmtSlot(d.supervise.supervisor)} \u{1F441} (${fmtSlot(d.supervise.planner)}\u2192${fmtSlot(d.supervise.executor)})`;
+  return `[${getTopologyTag(config2)}] Route: ${routeLabel} | ${col} | ${cmp} | ${sup} | ${permDesc}`;
 }
 
 // src/quality.ts
@@ -7750,28 +7897,20 @@ function normalizeQualityPolicy(raw = {}) {
     rubric: str(raw.rubric, 1200)
   };
 }
-function needsFinalOutputReview(c, pol) {
-  if (!pol.finalOutputReview || !c.orchestratorEnabled) return false;
-  const d = getActiveDecisionSlots(c).length;
-  const e = getActiveExecutionSlots(c).length;
-  if (e === 0) return false;
-  if (d === 2 && c.decisionMode === "supervise") return false;
-  if (d === 2 && c.decisionMode === "compare") return false;
-  if (e >= 2 && c.executionStrategy === "compare") return false;
-  return d === 2 || d === 1;
-}
-function needsUnifiedEditor(c, pol) {
+function needsUnifiedEditor(c, pol, effectiveMode) {
   if (!pol.unifiedEditor || !c.orchestratorEnabled) return false;
-  const dSlots = getActiveDecisionSlots(c);
-  const eSlots = getActiveExecutionSlots(c);
-  const d = dSlots.length;
-  const e = eSlots.length;
-  if (d === 2 && c.decisionMode === "compare") return false;
-  if (e >= 2) return c.executionStrategy === "split";
-  const hasGeminiAvail = c.decisionModels.gemini.enabled || c.executionModels.gemini.enabled || dSlots.some((s) => s.provider === "gemini");
-  if (e === 1) return eSlots[0].provider === "gpt" && hasGeminiAvail;
-  if (d === 2 && c.decisionMode === "supervise") return dSlots[1].provider === "gpt";
-  if (d === 2 && c.decisionMode === "collaborate") return true;
+  if (c.orchestratorTopology === "single") return false;
+  const mode = effectiveMode ?? (c.dualSelectionMode === "auto" ? void 0 : c.dualSelectionMode);
+  if (!mode || mode === "compare") return false;
+  if (mode === "collaborate") {
+    const col = c.dualOrchestrator.collaborate;
+    const hasGemini = col.decisionA.provider === "gemini" || col.decisionB.provider === "gemini" || col.executor.provider === "gemini";
+    return hasGemini && col.executor.provider === "gpt";
+  }
+  if (mode === "supervise") {
+    const sup = c.dualOrchestrator.supervise;
+    return sup.executor.provider === "gpt" && (sup.planner.provider === "gemini" || sup.supervisor.provider === "gemini");
+  }
   return false;
 }
 function isStringArrayStrict(val) {
@@ -7798,8 +7937,8 @@ function extractJsonObject(raw) {
   }
   return null;
 }
-var CREATOR_STAGE_RE = /^(Direct|Draft|Propose|Synthesize|Execute|Split|Compare output|Unify output)$/i;
-var REVIEW_STAGE_RE = /^(Review|Verify|Review proposal|Review plan|Verify output|Verify consistency)$/i;
+var CREATOR_STAGE_RE = /^(Direct|Draft|Propose|Synthesize|Execute|Split|Compare output|Unify output|Relay plan|Relay execute|Joint plan|Worker plan|Worker execute|Branch A plan|Branch A execute|Branch B plan|Branch B execute)$/i;
+var REVIEW_STAGE_RE = /^(Review|Verify|Review proposal|Review plan|Verify output|Verify consistency|Relay review|Joint review|Supervise gate)$/i;
 function concisenessInstruction(level) {
   if (level === "concise") {
     return "Style & length: Be concise and direct. Lead with the answer, omit filler/boilerplate/repetitive restatements, and keep essential facts and key constraints.";
@@ -8046,15 +8185,183 @@ function parseConsistencyCheck(raw) {
     fixes
   };
 }
+var EXPLICIT_COMPARE_RE = /(?:使用|用|走|开启)?\s*(?:对比模式|compare\s*mode)/i;
+var EXPLICIT_SUPERVISE_RE = /(?:使用|用|走|开启)?\s*(?:监督模式|审查模式|supervise\s*mode)/i;
+var EXPLICIT_COLLAB_RE = /(?:使用|用|走|开启)?\s*(?:协作模式|collaborate\s*mode)/i;
+var AUTO_COMPARE_RE = /(对比|比较|两个方案|多方案|备选|PK|arena|各自给出|分别给出|独立给出|发散|头脑风暴|compare|versus|\bvs\.?\b|alternatives|side[- ]by[- ]side|two approaches|brainstorm)/i;
+var AUTO_SUPERVISE_RE = /(审查|审核|复查|验收|检查|质检|把关|漏洞|安全|修复|重构|调试|排错|测试|严谨|核验|supervise|review|audit|verify|security|fix|debug|refactor|production|critique)/i;
+function selectDualModeFromPrompt(task, contextBrief, config2) {
+  if (config2.dualSelectionMode !== "auto") {
+    return {
+      mode: config2.dualSelectionMode,
+      source: "manual",
+      reason: `Pinned to ${config2.dualSelectionMode} in panel.`
+    };
+  }
+  const combined = `${task}
+${contextBrief ?? ""}`.trim();
+  if (EXPLICIT_COMPARE_RE.test(combined)) {
+    return { mode: "compare", source: "prompt_auto", reason: "Prompt explicitly requested Compare mode." };
+  }
+  if (EXPLICIT_SUPERVISE_RE.test(combined)) {
+    return { mode: "supervise", source: "prompt_auto", reason: "Prompt explicitly requested Supervise mode." };
+  }
+  if (EXPLICIT_COLLAB_RE.test(combined)) {
+    return { mode: "collaborate", source: "prompt_auto", reason: "Prompt explicitly requested Collaborate mode." };
+  }
+  if (AUTO_COMPARE_RE.test(combined)) {
+    return {
+      mode: "compare",
+      source: "prompt_auto",
+      reason: "Prompt seeks independent comparison, alternatives, or brainstorming."
+    };
+  }
+  if (AUTO_SUPERVISE_RE.test(combined) || isWritablePermission(config2.permissions)) {
+    return {
+      mode: "supervise",
+      source: "prompt_auto",
+      reason: isWritablePermission(config2.permissions) ? "Writable workspace task routed to Supervise quality gate." : "Prompt emphasizes auditing, debugging, verification, or strict correctness."
+    };
+  }
+  return {
+    mode: "collaborate",
+    source: "prompt_auto",
+    reason: "General design/synthesis task routed to dual Collaborate planning."
+  };
+}
+function parseRelayPlannerAction(raw) {
+  const obj = extractJsonObject(raw);
+  if (!obj) {
+    return {
+      valid: false,
+      action: "INVALID",
+      plan: [],
+      acceptanceCriteria: [],
+      instructionForExecutor: "",
+      error: "Planner response missing valid JSON object."
+    };
+  }
+  const act = typeof obj.action === "string" ? obj.action.trim().toUpperCase() : "";
+  const plan = cleanStrings(obj.plan);
+  const acceptanceCriteria = cleanStrings(obj.acceptanceCriteria);
+  const instructionForExecutor = typeof obj.instructionForExecutor === "string" ? obj.instructionForExecutor.trim() : "";
+  const finalAnswer = typeof obj.finalAnswer === "string" ? obj.finalAnswer.trim() : void 0;
+  const questionForUser = typeof obj.questionForUser === "string" ? obj.questionForUser.trim() : void 0;
+  if (act === "EXECUTE") {
+    if (!instructionForExecutor && plan.length === 0) {
+      return {
+        valid: false,
+        action: "INVALID",
+        plan,
+        acceptanceCriteria,
+        instructionForExecutor,
+        error: "Planner action EXECUTE requires non-empty plan or instructionForExecutor."
+      };
+    }
+    return {
+      valid: true,
+      action: "EXECUTE",
+      plan,
+      acceptanceCriteria,
+      instructionForExecutor: instructionForExecutor || plan.join("\n"),
+      finalAnswer,
+      questionForUser
+    };
+  }
+  if (act === "DONE") {
+    return {
+      valid: true,
+      action: "DONE",
+      plan,
+      acceptanceCriteria,
+      instructionForExecutor,
+      finalAnswer,
+      questionForUser
+    };
+  }
+  if (act === "NEED_USER") {
+    return {
+      valid: true,
+      action: "NEED_USER",
+      plan,
+      acceptanceCriteria,
+      instructionForExecutor,
+      finalAnswer,
+      questionForUser: questionForUser || "Planner requested clarification before continuing."
+    };
+  }
+  return {
+    valid: false,
+    action: "INVALID",
+    plan,
+    acceptanceCriteria,
+    instructionForExecutor,
+    error: `Unrecognized planner action: ${act || "(empty)"}`
+  };
+}
+function parseRelayExecutorReport(raw) {
+  const trimmed = raw.trim();
+  const markerMatch = trimmed.match(/<<<BIMO_HANDOFF>>>\s*([\s\S]*?)\s*<<<END_BIMO_HANDOFF>>>/i);
+  const normalizeTrailer = (obj, bodyText, explicitTrailer) => {
+    const rawStatus = typeof obj.status === "string" ? obj.status.trim().toUpperCase() : "";
+    if (rawStatus !== "DONE" && rawStatus !== "HANDBACK" && rawStatus !== "CHECKPOINT") {
+      return null;
+    }
+    const completed = cleanStrings(obj.completed);
+    const blocker = typeof obj.blocker === "string" && obj.blocker.trim() ? obj.blocker.trim() : void 0;
+    const decisionNeeded = typeof obj.decisionNeeded === "string" && obj.decisionNeeded.trim() ? obj.decisionNeeded.trim() : void 0;
+    const objDeliverable = typeof obj.deliverable === "string" ? obj.deliverable.trim() : "";
+    const deliverable = bodyText || objDeliverable;
+    const summary = typeof obj.summary === "string" && obj.summary.trim() || blocker || decisionNeeded || deliverable.slice(0, 200);
+    return {
+      status: rawStatus,
+      deliverable,
+      completed,
+      blocker,
+      decisionNeeded,
+      summary,
+      explicitTrailer
+    };
+  };
+  if (markerMatch) {
+    const obj = extractJsonObject(markerMatch[1]);
+    const body = trimmed.replace(markerMatch[0], "").trim();
+    if (obj) {
+      const rep = normalizeTrailer(obj, body, true);
+      if (rep) return rep;
+    }
+  }
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    const obj = extractJsonObject(trimmed);
+    if (obj) {
+      const rep = normalizeTrailer(obj, "", true);
+      if (rep) return rep;
+    }
+  }
+  const trailingFence = trimmed.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```\s*$/i);
+  if (trailingFence) {
+    const obj = extractJsonObject(trailingFence[1]);
+    if (obj) {
+      const body = trimmed.slice(0, trailingFence.index).trim();
+      const rep = normalizeTrailer(obj, body, true);
+      if (rep) return rep;
+    }
+  }
+  return {
+    status: "DONE",
+    deliverable: trimmed,
+    completed: [],
+    summary: trimmed.slice(0, 200),
+    explicitTrailer: false
+  };
+}
 var COMPLEX_INTENT_RE = /(对比|比较|审查|评审|架构|重构|设计方案|安全|漏洞|代码实现|排错|compare|review|audit|architect|refactor|security|trade-?off|step-by-step|debug|implement)/i;
 function estimateBaseCalls(c) {
-  const d = getActiveDecisionSlots(c).length;
-  const e = getActiveExecutionSlots(c).length;
   if (!c.orchestratorEnabled) return 1;
-  if (d === 1) return 1 + e;
-  if (c.decisionMode === "compare") return 2 + 2 * e;
-  if (c.decisionMode === "collaborate") return 2 + 3 * c.maxRounds + e;
-  return 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
+  if (c.orchestratorTopology === "single") return 2;
+  if (c.dualSelectionMode === "compare") return 4;
+  if (c.dualSelectionMode === "supervise") return 3;
+  return 6;
 }
 function classifyTaskComplexity(task, contextBrief, config2) {
   const trimmed = task.trim();
@@ -8084,14 +8391,14 @@ function classifyTaskComplexity(task, contextBrief, config2) {
     };
   }
   if (trimmed.length <= 140 && !contextBrief?.trim() && !trimmed.includes("\n")) {
-    const useGemini = config2.decisionModels.gemini.enabled || config2.normal.provider === "gemini";
-    const simpleModel = useGemini ? config2.decisionModels.gemini.model : config2.normal.model;
-    const simpleEffort = useGemini ? config2.decisionModels.gemini.effort : config2.normal.effort;
+    const useGemini = config2.orchestratorTopology === "dual" || config2.singleOrchestrator.planner.provider === "gemini" || config2.normal.provider === "gemini";
+    const simpleModel = useGemini ? "Gemini 4 Neon" : config2.singleOrchestrator.planner.model;
+    const simpleEffort = useGemini ? "high" : config2.singleOrchestrator.planner.effort;
     const appliedConfig = normalizeConfig({
       ...config2,
       orchestratorEnabled: false,
       normal: {
-        provider: useGemini ? "gemini" : config2.normal.provider,
+        provider: useGemini ? "gemini" : "gpt",
         model: simpleModel,
         effort: simpleEffort
       }
@@ -8107,27 +8414,13 @@ function classifyTaskComplexity(task, contextBrief, config2) {
       }
     };
   }
-  if (trimmed.length <= 600 && config2.maxRounds > 2) {
-    const appliedConfig = normalizeConfig({ ...config2, maxRounds: 2 });
-    const modCalls = estimateBaseCalls(appliedConfig);
-    return {
-      tier: "moderate",
-      appliedConfig,
-      decision: {
-        tier: "moderate",
-        appliedMode: `${getTopologyTag(appliedConfig)} (<=2r)`,
-        reason: "Moderate task capped at 2 review rounds while preserving dual-model checks.",
-        savedCalls: Math.max(0, baseCalls - modCalls)
-      }
-    };
-  }
   return {
     tier: "complex",
     appliedConfig: config2,
     decision: {
       tier: "complex",
       appliedMode: getTopologyTag(config2),
-      reason: "Using full configured orchestration.",
+      reason: "Using configured native relay orchestration.",
       savedCalls: 0
     }
   };
@@ -9638,7 +9931,7 @@ async function getDualQuotas(store, forceRefresh = false) {
 var import_node_fs5 = __toESM(require("node:fs"), 1);
 var import_node_path6 = __toESM(require("node:path"), 1);
 var defaults = {
-  calls: 20,
+  calls: 24,
   minutes: 15,
   quotaFloor: 0,
   repeatLimit: 3,
@@ -9650,7 +9943,7 @@ function policy(raw = {}) {
   const qp = normalizeQualityPolicy(raw);
   return {
     ...qp,
-    calls: num(raw.calls, 1, 60, defaults.calls),
+    calls: num(raw.calls, 1, 100, defaults.calls),
     minutes: num(raw.minutes, 1, 120, defaults.minutes),
     quotaFloor: num(raw.quotaFloor, 0, 99, 0),
     repeatLimit: num(raw.repeatLimit, 0, 10, defaults.repeatLimit),
@@ -9658,48 +9951,42 @@ function policy(raw = {}) {
   };
 }
 function estimate(c, pol) {
-  const d = getActiveDecisionSlots(c).length;
-  const e = getActiveExecutionSlots(c).length;
-  let base;
-  if (!c.orchestratorEnabled) base = 1;
-  else if (d === 1) base = 1 + e;
-  else if (c.decisionMode === "compare") base = 2 + 2 * e;
-  else if (c.decisionMode === "collaborate") base = 2 + 3 * c.maxRounds + e;
-  else base = 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
-  if (!pol || !c.orchestratorEnabled) return base;
+  if (!c.orchestratorEnabled) return 1;
+  let minCalls;
+  if (c.orchestratorTopology === "single") {
+    minCalls = 2;
+  } else if (c.dualSelectionMode === "compare") {
+    minCalls = 4;
+  } else if (c.dualSelectionMode === "supervise") {
+    minCalls = 3;
+  } else {
+    minCalls = 6;
+  }
+  if (!pol) return minCalls;
   const q = normalizeQualityPolicy(pol);
-  if (needsFinalOutputReview(c, q)) {
-    base += 2 + e;
-  }
   if (needsUnifiedEditor(c, q)) {
-    base += 1 + (q.factVerification ? 3 : 0);
+    minCalls += 1 + (q.factVerification ? 1 : 0);
   }
-  return base;
+  return minCalls;
 }
 function planRun(config2, calls, pol) {
   const requested = estimate(config2, pol);
   if (requested <= calls) return { config: config2, requested };
-  if (config2.orchestratorEnabled && getActiveDecisionSlots(config2).length === 2 && config2.decisionMode !== "compare") {
-    for (let maxRounds = config2.maxRounds - 1; maxRounds >= 1; maxRounds--) {
-      const adjusted = normalizeConfig({ ...config2, maxRounds });
-      if (estimate(adjusted, pol) <= calls) return {
-        config: adjusted,
-        requested,
-        warning: "Review limit reduced from " + config2.maxRounds + " to " + adjusted.maxRounds + " for this run. Allow " + requested + " calls for the full plan."
-      };
-    }
-  }
   return {
     config: config2,
     requested,
     blocked: true,
-    warning: "Call limit too low. Increase Max calls to " + requested + " or simplify routing."
+    warning: "Call limit too low for minimum relay cycle. Increase Max calls to " + requested + " or simplify routing."
   };
 }
 function routing(c) {
   const {
     normal,
     orchestratorEnabled,
+    orchestratorTopology,
+    dualSelectionMode,
+    singleOrchestrator,
+    dualOrchestrator,
     decisionOrder,
     decisionModels,
     executionModels,
@@ -9710,6 +9997,10 @@ function routing(c) {
   return {
     normal,
     orchestratorEnabled,
+    orchestratorTopology,
+    dualSelectionMode,
+    singleOrchestrator,
+    dualOrchestrator,
     decisionOrder,
     decisionModels,
     executionModels,
@@ -9746,22 +10037,24 @@ var Workspace = class {
       this.store.saveConfig(normalizeConfig({
         ...config2,
         orchestratorEnabled: true,
+        orchestratorTopology: "dual",
+        dualSelectionMode: "auto",
+        dualOrchestrator: {
+          ...config2.dualOrchestrator,
+          supervise: {
+            supervisor: { provider: "gpt", model: "gpt-6.3-astra", effort: "high" },
+            planner: { provider: "gemini", model: "Gemini 4 Neon", effort: "high" },
+            executor: { provider: "gemini", model: "Gemini 4 Hydrogen", effort: "medium" }
+          }
+        },
         decisionOrder: ["gpt", "gemini"],
-        decisionModels: {
-          gpt: { enabled: true, model: "gpt-6.3-astra", effort: "high" },
-          gemini: { enabled: true, model: "Gemini 4 Neon", effort: "high" }
-        },
-        executionModels: {
-          ...config2.executionModels,
-          gpt: { ...config2.executionModels.gpt, enabled: false },
-          gemini: { ...config2.executionModels.gemini, enabled: false }
-        },
         decisionMode: "supervise",
         maxRounds: 2
       }));
       this.limits = policy({
         ...this.limits,
         ...limits,
+        calls: Math.max(this.limits.calls, 24),
         repeatLimit: 2,
         retention: this.limits.retention,
         rolePromptsEnabled: true,
@@ -9885,12 +10178,38 @@ var Session = class {
     this.report = report;
   }
   report;
+  pendingInterjections = [];
+  interject(message) {
+    if (!this.running) throw new Error("Start a run before interjecting.");
+    const trimmed = typeof message === "string" ? message.trim().slice(0, 1200) : "";
+    if (!trimmed) throw new Error("Enter an instruction before interjecting.");
+    this.pendingInterjections.push(trimmed);
+    this.events.push({
+      stage: "User interjection",
+      provider: "user",
+      model: "User",
+      started: Date.now(),
+      elapsed: 0,
+      status: "Queued"
+    });
+  }
+  drainInterjections() {
+    if (this.pendingInterjections.length === 0) return [];
+    const out = this.pendingInterjections.splice(0, this.pendingInterjections.length);
+    for (const ev of this.events) {
+      if (ev.stage === "User interjection" && ev.status === "Queued") {
+        ev.status = "Applied";
+      }
+    }
+    return out;
+  }
   forget() {
     if (this.running) throw new Error("Stop the active run first.");
     this.report = void 0;
     this.events = [];
     this.plan = void 0;
     this.waiting = void 0;
+    this.pendingInterjections = [];
   }
   snapshot() {
     return {
@@ -9900,14 +10219,18 @@ var Session = class {
       events: this.events,
       budget: this.limits.calls,
       running: this.running,
-      hasReport: !!this.report
+      hasReport: !!this.report,
+      queuedInterjections: this.pendingInterjections.length
     };
+  }
+  modelCallCount() {
+    return this.events.filter((e) => e.provider !== "user").length;
   }
   async run(req, config2, ceiling = config2) {
     const signal = this.controller.signal;
     signal.throwIfAborted();
     if (!this.running) throw new Error("Session closed.");
-    if (this.events.length >= this.limits.calls) {
+    if (this.modelCallCount() >= this.limits.calls) {
       this.stop("Call budget reached");
       signal.throwIfAborted();
     }
@@ -9926,7 +10249,7 @@ var Session = class {
     const prepared = await this.prepare(req, config2);
     if (!this.store.loadConfig().active) this.stop("BiMo switched off");
     signal.throwIfAborted();
-    if (this.events.length >= this.limits.calls) {
+    if (this.modelCallCount() >= this.limits.calls) {
       this.stop("Call budget reached");
       signal.throwIfAborted();
     }
@@ -19767,7 +20090,7 @@ function parseDecisionCard(raw) {
     const compact = raw.trim().slice(0, 600);
     return {
       stance: compact.slice(0, 180),
-      plan: [compact],
+      plan: compact ? [compact] : [],
       risks: [],
       gptSubtasks: [],
       geminiSubtasks: [],
@@ -19911,38 +20234,17 @@ ${middleLines.join("\n")}
     tail
   ].join("");
 }
-function splitSubtasks(card, taskContext) {
-  const planLines = card.plan.length > 0 ? card.plan.join("\n- ") : card.stance || taskContext;
-  const gptItems = card.gptSubtasks.length > 0 ? card.gptSubtasks : ["\u8D1F\u8D23\u903B\u8F91\u4E25\u8C28\u6027\u6838\u67E5\u3001\u8FB9\u754C\u6761\u4EF6\u6821\u9A8C\u4E0E\u7ED3\u6784\u5316\u5173\u952E\u6BB5\u843D\u8F93\u51FA"];
-  const geminiItems = card.geminiSubtasks.length > 0 ? card.geminiSubtasks : ["\u8D1F\u8D23\u6574\u4F53\u5185\u5BB9\u6574\u5408\u3001\u8868\u8FBE\u6DA6\u8272\u4E0E\u6613\u8BFB\u6027\u7EC4\u7EC7"];
-  return {
-    gptTask: `${taskContext}
-
-\u65E2\u5B9A\u89C4\u5212\uFF1A
-- ${planLines}
-
-\u4F60\uFF08GPT \u6267\u884C\u8282\u70B9\uFF09\u7684\u5B50\u4EFB\u52A1\uFF1A
-- ${gptItems.join("\n- ")}
-\u8BF7\u76F4\u63A5\u8F93\u51FA\u9AD8\u8D28\u91CF\u6210\u54C1\uFF0C\u4FDD\u6301\u7CBE\u70BC\u3002`,
-    geminiTask: `${taskContext}
-
-\u65E2\u5B9A\u89C4\u5212\uFF1A
-- ${planLines}
-
-\u4F60\uFF08Gemini \u6267\u884C\u8282\u70B9\uFF09\u7684\u5B50\u4EFB\u52A1\uFF1A
-- ${geminiItems.join("\n- ")}
-\u8BF7\u76F4\u63A5\u8F93\u51FA\u9AD8\u8D28\u91CF\u6210\u54C1\uFF0C\u4FDD\u6301\u7CBE\u70BC\u3002`
-  };
-}
 async function runOrchestration(input) {
   const startedAt = Date.now();
   const { task, contextBrief, runner } = input;
   const qualityPolicy = input.quality ? normalizeQualityPolicy(input.quality) : null;
   let config2 = input.config;
   let autoRouteDecision;
+  const maxCycles = Math.max(1, input.maxRelayCycles ?? 20);
+  const repeatLimit = input.repeatLimit ?? 3;
   if (qualityPolicy?.autoRoute === "smart" && config2.orchestratorEnabled) {
     const routed = classifyTaskComplexity(task, contextBrief, config2);
-    if (routed.tier === "simple" || routed.tier === "moderate") {
+    if (routed.tier === "simple") {
       config2 = routed.appliedConfig;
       autoRouteDecision = routed.decision;
     }
@@ -19957,6 +20259,19 @@ async function runOrchestration(input) {
   const compactTask = buildCompactTaskBlock(task, contextBrief);
   const runWarnings = [];
   const advisorySet = /* @__PURE__ */ new Set();
+  let totalRelayTurns = 0;
+  let interjectionsApplied = 0;
+  const sharedUserNotes = [];
+  const pullNotesFor = (cursor) => {
+    const fresh = input.drainInterjections?.() ?? [];
+    if (fresh.length > 0) {
+      interjectionsApplied += fresh.length;
+      sharedUserNotes.push(...fresh);
+    }
+    const slice = sharedUserNotes.slice(cursor.i);
+    cursor.i = sharedUserNotes.length;
+    return slice;
+  };
   const qualityStats = {
     blockers: 0,
     majors: 0,
@@ -19983,20 +20298,27 @@ async function runOrchestration(input) {
   };
   const withQualityMeta = (res) => ({
     ...res,
+    ...totalRelayTurns > 0 ? { relayTurns: totalRelayTurns } : {},
+    ...interjectionsApplied > 0 ? { interjectionsApplied } : {},
     ...runWarnings.length ? { warnings: [...res.warnings ?? [], ...runWarnings] } : {},
     ...advisorySet.size ? { advisories: [...advisorySet] } : {},
     ...autoRouteDecision ? { autoRouteDecision } : {},
     ...qualityPolicy ? { qualityStats } : {}
   });
+  const makeBreaker = (limit) => {
+    const seen = /* @__PURE__ */ new Map();
+    return (key) => {
+      if (limit <= 0) return false;
+      const normalized = key.trim().toLowerCase().slice(0, 300);
+      const count = 1 + (seen.get(normalized) ?? 0);
+      seen.set(normalized, count);
+      return count >= limit;
+    };
+  };
   if (!config2.orchestratorEnabled) {
     const { provider, model, effort } = config2.normal;
     const res = await stage("Direct").run(
-      {
-        provider,
-        model,
-        effort,
-        prompt: compactTask
-      },
+      { provider, model, effort, prompt: compactTask },
       ceilingConfig,
       ceilingConfig
     );
@@ -20005,7 +20327,7 @@ async function runOrchestration(input) {
       provider,
       model,
       effort,
-      role: "\u5355\u6A21\u578B\u76F4\u7B54",
+      role: "Single Model",
       round: 1,
       durationMs: res.durationMs,
       summary: res.text.slice(0, 120)
@@ -20032,873 +20354,748 @@ async function runOrchestration(input) {
       totalDurationMs: Date.now() - startedAt
     });
   }
-  const activeDecisions = getActiveDecisionSlots(config2);
-  const activeExecutors = getActiveExecutionSlots(config2);
-  const hasExecutors = activeExecutors.length > 0;
-  const topology = getTopologyTag(config2);
-  const runExecutorStage = async (approvedCards, revisionFeedback2) => {
-    const revisionSuffix = revisionFeedback2 ? `
-
-\u3010\u6765\u81EA\u5BA1\u67E5\u8005 ${revisionFeedback2.reviewerLabel} \u7684\u8FD4\u5DE5\u4FEE\u6539\u8981\u6C42\u3011\uFF1A
-- ${revisionFeedback2.fixes.join("\n- ")}
-
-\u4E0A\u4E00\u7248\u4EA4\u4ED8\u53C2\u8003\uFF1A
-${buildReworkExcerpt(revisionFeedback2.previousOutput, revisionFeedback2.fixes)}` : "";
-    const execRoundNum = revisionFeedback2?.round ?? 1;
-    if (activeExecutors.length === 0) {
-      return approvedCards.map((item, idx) => ({
-        id: `decision_${idx}`,
-        title: item.sourceTitle,
-        providerLabel: item.sourceTitle,
-        model: "decision-direct",
-        effort: "-",
-        content: item.card.finalAnswer || formatPlanText(item.card)
-      }));
-    }
-    if (activeExecutors.length === 1) {
-      const exec = activeExecutors[0];
-      const execLabel = modelLabel(exec.provider, exec.slot.model);
-      const runSingleExec = async (item, idx) => {
-        const planText = formatPlanText(item.card);
-        const prompt = `${compactTask}
-
-\u5DF2\u6279\u51C6\u7684\u51B3\u7B56\u89C4\u5212\uFF08\u6765\u81EA ${item.sourceTitle}\uFF09\uFF1A
-${planText}${revisionSuffix}
-
-\u8BF7\u6309\u4E0A\u8FF0\u89C4\u5212\u76F4\u63A5\u5B8C\u6210\u6700\u7EC8\u4EA4\u4ED8\u5185\u5BB9\uFF0C\u8BED\u8A00\u81EA\u7136\u4E25\u8C28\u3002`;
-        const res = await stage("Execute").run(
-          {
-            provider: exec.provider,
-            model: exec.slot.model,
-            effort: exec.slot.effort,
-            prompt
-          },
-          ceilingConfig,
-          ceilingConfig
-        );
-        steps.push({
-          stage: "execution",
-          provider: exec.provider,
-          model: exec.slot.model,
-          effort: exec.slot.effort,
-          role: revisionFeedback2 ? `\u8FD4\u5DE5\u6267\u884C (${item.sourceTitle})` : `\u6267\u884C\u8005 (${item.sourceTitle})`,
-          round: execRoundNum,
-          durationMs: res.durationMs,
-          summary: res.text.slice(0, 120)
-        });
-        return {
-          id: `exec_${exec.provider}_${idx}`,
-          title: approvedCards.length > 1 ? `${execLabel} \xB7 \u6267\u884C\u300C${item.sourceTitle}\u300D\u65B9\u6848` : `${execLabel} \u4EA4\u4ED8\u6210\u679C`,
-          providerLabel: providerName(exec.provider),
-          model: exec.slot.model,
-          effort: exec.slot.effort,
-          content: res.text
-        };
-      };
-      if (approvedCards.length > 1 && isWritablePermission(ceilingConfig.permissions)) {
-        const outputs = [];
-        for (let idx = 0; idx < approvedCards.length; idx++) {
-          outputs.push(await runSingleExec(approvedCards[idx], idx));
-        }
-        return outputs;
-      }
-      return Promise.all(approvedCards.map((item, idx) => runSingleExec(item, idx)));
-    }
-    const gptExec = activeExecutors.find((e) => e.provider === "gpt");
-    const geminiExec = activeExecutors.find((e) => e.provider === "gemini");
-    const gptLabel = modelLabel("gpt", gptExec.slot.model);
-    const geminiLabel = modelLabel("gemini", geminiExec.slot.model);
-    const writableWorkspace = isWritablePermission(ceilingConfig.permissions);
-    if (config2.executionStrategy === "compare") {
-      const compareExecConfig = writableWorkspace ? readOnlyConfig : ceilingConfig;
-      const results = [];
-      for (let i = 0; i < approvedCards.length; i++) {
-        const item = approvedCards[i];
-        const planText = formatPlanText(item.card);
-        const prompt = `${compactTask}
-
-\u65E2\u5B9A\u51B3\u7B56\u65B9\u6848\uFF1A
-${planText}${revisionSuffix}
-
-\u8BF7\u72EC\u7ACB\u5B8C\u6210\u6700\u7EC8\u9AD8\u8D28\u91CF\u4EA4\u4ED8\u5185\u5BB9\u3002`;
-        const [gptRes, geminiRes] = await Promise.all([
-          stage("Compare output").run(
-            { provider: "gpt", model: gptExec.slot.model, effort: gptExec.slot.effort, prompt },
-            compareExecConfig,
-            ceilingConfig
-          ),
-          stage("Compare output").run(
-            {
-              provider: "gemini",
-              model: geminiExec.slot.model,
-              effort: geminiExec.slot.effort,
-              prompt
-            },
-            compareExecConfig,
-            ceilingConfig
-          )
-        ]);
-        steps.push(
-          {
-            stage: "execution",
-            provider: "gpt",
-            model: gptExec.slot.model,
-            effort: gptExec.slot.effort,
-            role: "\u53CC\u6267\u884C\u5BF9\u6BD4 \xB7 GPT",
-            round: 1,
-            durationMs: gptRes.durationMs,
-            summary: gptRes.text.slice(0, 100)
-          },
-          {
-            stage: "execution",
-            provider: "gemini",
-            model: geminiExec.slot.model,
-            effort: geminiExec.slot.effort,
-            role: "\u53CC\u6267\u884C\u5BF9\u6BD4 \xB7 Gemini",
-            round: 1,
-            durationMs: geminiRes.durationMs,
-            summary: geminiRes.text.slice(0, 100)
-          }
-        );
-        const suffix = approvedCards.length > 1 ? `\uFF08\u57FA\u4E8E ${item.sourceTitle}\uFF09` : "";
-        results.push(
-          {
-            id: `exec_cmp_gpt_${i}`,
-            title: `${gptLabel}${suffix}`,
-            providerLabel: "GPT",
-            model: gptExec.slot.model,
-            effort: gptExec.slot.effort,
-            content: gptRes.text
-          },
-          {
-            id: `exec_cmp_gemini_${i}`,
-            title: `${geminiLabel}${suffix}`,
-            providerLabel: "Gemini",
-            model: geminiExec.slot.model,
-            effort: geminiExec.slot.effort,
-            content: geminiRes.text
-          }
-        );
-      }
-      return results;
-    }
-    const runSplitItem = async (item, idx) => {
-      const splitBase = splitSubtasks(item.card, compactTask);
-      const gptTask = `${splitBase.gptTask}${revisionSuffix}`;
-      const geminiTask = `${splitBase.geminiTask}${revisionSuffix}`;
-      let gptRes;
-      let geminiRes;
-      if (writableWorkspace) {
-        gptRes = await stage("Split").run(
-          {
-            provider: "gpt",
-            model: gptExec.slot.model,
-            effort: gptExec.slot.effort,
-            prompt: gptTask
-          },
-          ceilingConfig,
-          ceilingConfig
-        );
-        geminiRes = await stage("Split").run(
-          {
-            provider: "gemini",
-            model: geminiExec.slot.model,
-            effort: geminiExec.slot.effort,
-            prompt: geminiTask
-          },
-          ceilingConfig,
-          ceilingConfig
-        );
-      } else {
-        [gptRes, geminiRes] = await Promise.all([
-          stage("Split").run(
-            {
-              provider: "gpt",
-              model: gptExec.slot.model,
-              effort: gptExec.slot.effort,
-              prompt: gptTask
-            },
-            ceilingConfig,
-            ceilingConfig
-          ),
-          stage("Split").run(
-            {
-              provider: "gemini",
-              model: geminiExec.slot.model,
-              effort: geminiExec.slot.effort,
-              prompt: geminiTask
-            },
-            ceilingConfig,
-            ceilingConfig
-          )
-        ]);
-      }
-      steps.push(
-        {
-          stage: "execution",
-          provider: "gpt",
-          model: gptExec.slot.model,
-          effort: gptExec.slot.effort,
-          role: "\u667A\u80FD\u62C6\u5355 \xB7 \u903B\u8F91/\u6838\u67E5\u5206\u652F",
-          round: 1,
-          durationMs: gptRes.durationMs,
-          summary: gptRes.text.slice(0, 100)
-        },
-        {
-          stage: "execution",
-          provider: "gemini",
-          model: geminiExec.slot.model,
-          effort: geminiExec.slot.effort,
-          role: "\u667A\u80FD\u62C6\u5355 \xB7 \u6574\u5408/\u8868\u8FBE\u5206\u652F",
-          round: 1,
-          durationMs: geminiRes.durationMs,
-          summary: geminiRes.text.slice(0, 100)
-        }
-      );
-      const combined = [
-        `### 1. ${gptLabel}\uFF08\u4E25\u8C28\u903B\u8F91\u4E0E\u6838\u5FC3\u5B50\u4EFB\u52A1\uFF09
-${gptRes.text}`,
-        `### 2. ${geminiLabel}\uFF08\u7EFC\u5408\u6574\u5408\u4E0E\u8868\u8FBE\u5B50\u4EFB\u52A1\uFF09
-${geminiRes.text}`
-      ].join("\n\n---\n\n");
-      return {
-        id: `exec_split_${idx}`,
-        title: approvedCards.length > 1 ? `\u53CC\u6267\u884C\u62C6\u5355\u6210\u679C\uFF08${item.sourceTitle}\uFF09` : `\u53CC\u6267\u884C\u62C6\u5355\u6210\u679C\uFF08${gptLabel} + ${geminiLabel}\uFF09`,
-        providerLabel: "GPT + Gemini",
-        model: `${gptExec.slot.model} + ${geminiExec.slot.model}`,
-        effort: `${gptExec.slot.effort}/${geminiExec.slot.effort}`,
-        content: combined
-      };
+  const runRelayPair = async (opts) => {
+    const pLabel = modelLabel(opts.planner.provider, opts.planner.model);
+    const eLabel = modelLabel(opts.executor.provider, opts.executor.model);
+    const cursor = opts.noteCursor ?? { i: 0 };
+    const ledger = {
+      completed: [],
+      lastPlan: [],
+      lastDeliverable: opts.initialDeliverable ?? "",
+      userNotes: []
     };
-    if (writableWorkspace) {
-      const splitOutputs = [];
-      for (let idx = 0; idx < approvedCards.length; idx++) {
-        splitOutputs.push(await runSplitItem(approvedCards[idx], idx));
+    const isStalled = makeBreaker(repeatLimit);
+    let turns = 0;
+    let invalidCount = 0;
+    for (let cycle = 1; cycle <= maxCycles; cycle++) {
+      const freshNotes = pullNotesFor(cursor);
+      if (freshNotes.length > 0) ledger.userNotes.push(...freshNotes);
+      const statusContext = [];
+      if (ledger.completed.length > 0) {
+        statusContext.push(`Completed checkpoints:
+- ${ledger.completed.slice(-6).join("\n- ")}`);
       }
-      return splitOutputs;
-    }
-    return Promise.all(approvedCards.map((item, idx) => runSplitItem(item, idx)));
-  };
-  const pickProviderSlot = (provider) => {
-    const dec = config2.decisionModels[provider];
-    if (dec.enabled) return dec;
-    const exec = config2.executionModels[provider];
-    if (exec.enabled) return exec;
-    return dec;
-  };
-  const applyPostExecQuality = async (initialDeliverables, approvedCards, alreadyReviewed) => {
-    if (!qualityPolicy) {
-      return {
-        deliverables: initialDeliverables,
-        approved: alreadyReviewed ? true : null,
-        factCheckPassed: null,
-        unifiedEdited: false
-      };
-    }
-    let deliverables = initialDeliverables;
-    let approved2 = alreadyReviewed ? true : null;
-    let factCheckPassed = alreadyReviewed ? true : null;
-    let unifiedEdited = false;
-    let reviewerComment2;
-    if (!alreadyReviewed && needsFinalOutputReview(config2, qualityPolicy)) {
-      const reviewerSlot = config2.decisionModels.gpt.enabled ? { provider: "gpt", slot: config2.decisionModels.gpt } : activeDecisions[0] ?? { provider: "gpt", slot: pickProviderSlot("gpt") };
-      const revLabel = modelLabel(reviewerSlot.provider, reviewerSlot.slot.model);
-      const issueLog2 = [];
-      let revApproved = false;
-      const planSummary = approvedCards.map((c) => `${c.sourceTitle}: ${formatPlanText(c.card)}`).join("\n\n");
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const body = deliverables.map((d) => deliverables.length > 1 ? `## ${d.title}
-
-${d.content}` : d.content).join("\n\n---\n\n");
-        const verifyPrompt = `${compactTask}
-
-\u5DF2\u6279\u51C6\u89C4\u5212\u6458\u8981\uFF1A
-${planSummary.slice(0, 1200)}
-
-\u4EE5\u4E0B\u662F\u6267\u884C\u5C42\u4EA4\u4ED8\u7684\u6210\u54C1\u5185\u5BB9\uFF0C\u8BF7\u8FDB\u884C\u6700\u7EC8\u8D28\u91CF\u4E0E\u4E8B\u5B9E\u6838\u9A8C\uFF08\u7B2C ${attempt}/2 \u6B21\uFF09\uFF1A
----
-${body}
----
-\u4E25\u683C\u6838\u67E5\uFF1A1\uFF09\u662F\u5426\u5B8C\u6574\u6EE1\u8DB3\u7528\u6237\u9700\u6C42\uFF1B2\uFF09\u662F\u5426\u5B58\u5728\u4E8B\u5B9E\u9519\u8BEF\u3001\u9057\u6F0F\u7EC6\u8282\u6216\u6267\u884C\u9636\u6BB5\u65B0\u5F15\u5165\u7684\u6F0F\u6D1E\uFF1B3\uFF09\u662F\u5426\u5B58\u5728\u5938\u5927\u7ED3\u679C\uFF08\u5982\u5C06\u672A\u9A8C\u8BC1\u6216\u5C40\u90E8\u6D4B\u8BD5\u5199\u6210\u5168\u9762\u5B8C\u6210\uFF09\u3002
-\u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF1A
-${reviewJsonSpec("\u963B\u585E\u6216\u9057\u6F0F\u95EE\u9898\uFF08PASS\u4E14\u65E0\u963B\u585E\u9879\u5219[]\uFF09", "\u9700\u8981\u4FEE\u590D\u7684\u8981\u70B9\uFF08PASS\u65F6[]\uFF09")}`;
-        const gateRes = await stage("Verify output").run(
-          {
-            provider: reviewerSlot.provider,
-            model: reviewerSlot.slot.model,
-            effort: reviewerSlot.slot.effort,
-            prompt: verifyPrompt
-          },
-          readOnlyConfig,
-          ceilingConfig
+      if (ledger.lastReport) {
+        const rep = ledger.lastReport;
+        statusContext.push(
+          `Executor (${eLabel}) returned status=${rep.status}` + (rep.blocker ? `
+Blocker: ${rep.blocker}` : "") + (rep.decisionNeeded ? `
+Decision needed from Planner: ${rep.decisionNeeded}` : "")
         );
-        const verdict = parseVerdict(gateRes.text);
-        steps.push({
-          stage: "supervise_gate",
-          provider: reviewerSlot.provider,
-          model: reviewerSlot.slot.model,
-          effort: reviewerSlot.slot.effort,
-          role: "\u6700\u7EC8\u6210\u54C1\u6838\u9A8C",
-          round: attempt,
-          durationMs: gateRes.durationMs,
-          summary: `${verdict.verdict}: ${verdict.issues.join("\uFF1B") || "\u6838\u9A8C\u901A\u8FC7"}`
-        });
-        if (verdict.verdict === "PASS") {
-          revApproved = true;
-          reviewerComment2 = verdict.finalSummary || `${revLabel} \u6700\u7EC8\u6210\u54C1\u6838\u9A8C\u901A\u8FC7`;
-          break;
-        }
-        const fixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
-        issueLog2.push(`\u7B2C ${attempt} \u6B21\u6210\u54C1\u6838\u9A8C (${verdict.verdict})\uFF1A${fixes.join("\uFF1B")}`);
-        reviewerComment2 = `${verdict.verdict === "INVALID" ? "\u6210\u54C1\u6838\u9A8C\u8F93\u51FA\u65E0\u6548" : "\u6210\u54C1\u5F85\u4FEE\u6B63"}\uFF1A${fixes.join("\uFF1B")}`;
-        if (attempt === 1) {
-          deliverables = await runExecutorStage(approvedCards, {
-            reviewerLabel: revLabel,
-            previousOutput: body,
-            fixes,
-            round: 2
-          });
-        }
       }
-      approved2 = revApproved;
-      factCheckPassed = revApproved;
-      if (!revApproved) {
-        deliverables = deliverables.map((d) => ({
-          ...d,
-          title: `${d.title}\uFF08\u26A0\uFE0F \u6700\u7EC8\u6210\u54C1\u6838\u9A8C\u672A\u901A\u8FC7 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
-          content: `> \u26A0\uFE0F \u6700\u7EC8\u6210\u54C1\u6838\u9A8C\u672A\u901A\u8FC7\uFF08\u5BA1\u67E5\u8005 **${revLabel}**\uFF09\uFF0C\u8BF7\u52FF\u76F4\u63A5\u91C7\u4FE1\u672A\u89E3\u51B3\u9879\uFF1A
->
-${issueLog2.map((i) => `> - ${i}`).join("\n")}
-
+      if (ledger.lastDeliverable) {
+        statusContext.push(
+          `Current executor output:
 ---
+${buildReworkExcerpt(ledger.lastDeliverable, opts.initialFeedback ?? [], 4e3)}
+---`
+        );
+      }
+      if (opts.initialFeedback && opts.initialFeedback.length > 0 && cycle === 1) {
+        statusContext.push(`Supervisor / reviewer feedback to address:
+- ${opts.initialFeedback.join("\n- ")}`);
+      }
+      if (ledger.userNotes.length > 0) {
+        statusContext.push(`Mid-run user instructions:
+- ${ledger.userNotes.join("\n- ")}`);
+      }
+      const plannerPrompt = `${compactTask}
 
-${d.content}`
-        }));
-        return { deliverables, approved: false, factCheckPassed: false, unifiedEdited: false, reviewerComment: reviewerComment2 };
+Role: Planner (${pLabel}) coordinating Executor (${eLabel}) in a dynamic relay loop (turn ${cycle}).
+${opts.extraInstructions ? `Additional context:
+${opts.extraInstructions}
+` : ""}${statusContext.length > 0 ? `
+${statusContext.join("\n\n")}
+` : ""}
+${invalidCount > 0 ? "\n\u26A0\uFE0F Previous response was not valid JSON. Return STRICT JSON only.\n" : ""}Rules:
+- Unless no execution work is needed at all, issue action="EXECUTE" to delegate execution or revision to ${eLabel}.
+- If ${eLabel} returned HANDBACK requesting a decision, make the decision and issue updated EXECUTE instructions.
+- Only issue action="DONE" after verifying the final deliverable completely satisfies the task (put the final user-ready answer in "finalAnswer", or leave blank to accept Current executor output verbatim).
+- Only issue action="NEED_USER" if blocked on user preference/credentials.
+
+Output strict JSON only:
+{"action":"EXECUTE | DONE | NEED_USER","plan":["step 1"],"acceptanceCriteria":["check 1"],"instructionForExecutor":"concrete directive for ${eLabel}","finalAnswer":"optional complete response when DONE","questionForUser":"question if NEED_USER"}`;
+      const planRes = await stage(`${opts.stagePrefix} plan`).run(
+        {
+          provider: opts.planner.provider,
+          model: opts.planner.model,
+          effort: opts.planner.effort,
+          prompt: plannerPrompt
+        },
+        readOnlyConfig,
+        ceilingConfig
+      );
+      turns++;
+      totalRelayTurns++;
+      const action = parseRelayPlannerAction(planRes.text);
+      steps.push({
+        stage: "decision",
+        provider: opts.planner.provider,
+        model: opts.planner.model,
+        effort: opts.planner.effort,
+        role: `${opts.stagePrefix} Planner (${pLabel})`,
+        round: cycle,
+        durationMs: planRes.durationMs,
+        summary: `${action.action}: ${(action.instructionForExecutor || action.finalAnswer || action.error || "").slice(0, 90)}`
+      });
+      if (!action.valid || action.action === "INVALID") {
+        invalidCount++;
+        if (invalidCount >= 2 || isStalled(`invalid:${action.error ?? "json"}`)) {
+          return {
+            status: "STALLED",
+            deliverable: ledger.lastDeliverable || planRes.text,
+            reason: action.error || "Planner repeatedly failed JSON protocol.",
+            turns
+          };
+        }
+        continue;
+      }
+      invalidCount = 0;
+      if (action.action === "DONE") {
+        const finalText = action.finalAnswer || ledger.lastDeliverable || planRes.text;
+        return { status: "DONE", deliverable: finalText, turns };
+      }
+      if (action.action === "NEED_USER") {
+        return {
+          status: "NEED_USER",
+          deliverable: ledger.lastDeliverable,
+          question: action.questionForUser,
+          turns
+        };
+      }
+      const midNotes = pullNotesFor(cursor);
+      if (midNotes.length > 0) {
+        ledger.userNotes.push(...midNotes);
+        continue;
+      }
+      ledger.lastPlan = action.plan;
+      const execPrompt = `${compactTask}
+
+Assigned by Planner (${pLabel}, relay turn ${cycle}):
+${action.plan.length > 0 ? `Plan:
+- ${action.plan.join("\n- ")}
+` : ""}${action.acceptanceCriteria.length > 0 ? `Acceptance criteria:
+- ${action.acceptanceCriteria.join("\n- ")}
+` : ""}Instruction:
+${action.instructionForExecutor}
+${ledger.lastDeliverable ? `
+Previous deliverable draft (revise/continue as instructed):
+${buildReworkExcerpt(ledger.lastDeliverable, [], 3e3)}` : ""}
+${ledger.userNotes.length > 0 ? `
+User interjection notes:
+- ${ledger.userNotes.join("\n- ")}` : ""}
+
+Execution relay protocol:
+- Deliver your full result (Markdown/code) normally.
+- If you hit an unexpected design fork, missing assumption, or repeated failure and need Planner (${pLabel}) to decide before continuing, stop early and append this trailer with status="HANDBACK".
+- If complete, append this trailer with status="DONE":
+<<<BIMO_HANDOFF>>>{"status":"DONE | HANDBACK | CHECKPOINT","completed":["item"],"blocker":"","decisionNeeded":"","summary":"brief summary"}<<<END_BIMO_HANDOFF>>>`;
+      const execRes = await stage(`${opts.stagePrefix} execute`).run(
+        {
+          provider: opts.executor.provider,
+          model: opts.executor.model,
+          effort: opts.executor.effort,
+          prompt: execPrompt
+        },
+        opts.execConfig,
+        ceilingConfig
+      );
+      turns++;
+      totalRelayTurns++;
+      const report = parseRelayExecutorReport(execRes.text);
+      ledger.lastReport = report;
+      if (report.deliverable) ledger.lastDeliverable = report.deliverable;
+      if (report.completed.length > 0) ledger.completed.push(...report.completed);
+      steps.push({
+        stage: "execution",
+        provider: opts.executor.provider,
+        model: opts.executor.model,
+        effort: opts.executor.effort,
+        role: `${opts.stagePrefix} Executor (${eLabel})`,
+        round: cycle,
+        durationMs: execRes.durationMs,
+        summary: `${report.status}: ${report.summary.slice(0, 90)}`
+      });
+      if (report.status === "HANDBACK") {
+        const key = report.decisionNeeded || report.blocker || report.summary;
+        if (isStalled(`handback:${key}`)) {
+          runWarnings.push(`Circuit breaker stopped repeated executor handback (${eLabel}).`);
+          return {
+            status: "STALLED",
+            deliverable: ledger.lastDeliverable,
+            reason: `Repeated executor handback: ${key}`,
+            turns
+          };
+        }
       }
     }
-    if (needsUnifiedEditor(config2, qualityPolicy)) {
-      const editorSlot = pickProviderSlot("gemini");
-      const checkerSlot = pickProviderSlot("gpt");
-      const preEditContent = deliverables.map((d) => deliverables.length > 1 ? `## ${d.title}
+    runWarnings.push(`Safety relay cycle limit (${maxCycles}) reached before DONE.`);
+    return {
+      status: "STALLED",
+      deliverable: ledger.lastDeliverable,
+      reason: `Safety relay cycle cap (${maxCycles}) reached.`,
+      turns
+    };
+  };
+  const maybeUnifyDeliverable = async (item, effectiveMode) => {
+    if (!qualityPolicy || !needsUnifiedEditor(config2, qualityPolicy, effectiveMode)) {
+      return { item, unifiedEdited: false, factCheckPassed: true };
+    }
+    const candidates = effectiveMode === "supervise" ? [
+      config2.dualOrchestrator.supervise.planner,
+      config2.dualOrchestrator.supervise.supervisor,
+      config2.dualOrchestrator.supervise.executor
+    ] : [
+      config2.dualOrchestrator.collaborate.decisionB,
+      config2.dualOrchestrator.collaborate.decisionA,
+      config2.dualOrchestrator.collaborate.executor
+    ];
+    const gSlot = candidates.find((s) => s.provider === "gemini") ?? { provider: "gemini", model: "Gemini 4 Neon", effort: "high" };
+    const gptSlot = candidates.find((s) => s.provider === "gpt") ?? { provider: "gpt", model: "gpt-6.3-astra", effort: "high" };
+    const preEditContent = item.content;
+    let repairNote = "";
+    for (let pass = 1; pass <= (qualityPolicy.factVerification ? 2 : 1); pass++) {
+      const unifyPrompt = `${compactTask}
 
-${d.content}` : d.content).join("\n\n---\n\n");
-      let repairNote = "";
-      for (let pass = 1; pass <= (qualityPolicy.factVerification ? 2 : 1); pass++) {
-        const unifyPrompt = `${compactTask}
-
-\u8BF7\u4F5C\u4E3A\u6700\u7EC8\u7EDF\u4E00\u7F16\u8F91\uFF0C\u628A\u4E0B\u65B9\u591A\u5206\u652F/\u591A\u9636\u6BB5\u7ED3\u679C\u6574\u5408\u4E3A\u4E00\u7BC7\u7ED3\u6784\u6E05\u6670\u3001\u81EA\u7136\u6613\u61C2\u3001\u53BB\u91CD\u540E\u7684\u5355\u4E00\u6700\u7EC8\u7B54\u590D\uFF1A
-- \u6D88\u9664\u300CGPT \u5206\u652F\u300D\u300CGemini \u5206\u652F\u300D\u7B49\u673A\u68B0\u62FC\u63A5\u6807\u9898\u548C\u91CD\u590D\u5185\u5BB9
-- \u5220\u9664\u5957\u8BDD\u3001\u7A7A\u6D1E\u514D\u8D23\u58F0\u660E\u548C\u8FC7\u5EA6\u9632\u5FA1\u6027\u5197\u4F59\u8868\u8FF0
-- \u4E25\u683C\u4FDD\u7559\u6240\u6709\u5DF2\u6838\u5B9E\u7684\u6570\u636E\u3001\u4E8B\u5B9E\u4F9D\u636E\u3001\u5173\u952E\u7EA6\u675F\u4E0E\u73B0\u5B9E\u98CE\u9669\uFF0C\u7EDD\u4E0D\u5938\u5927\u5B8C\u6210\u5EA6\u6216\u786E\u5B9A\u6027
+\u8BF7\u4F5C\u4E3A\u6700\u7EC8\u7EDF\u4E00\u7F16\u8F91\uFF0C\u5C06\u5DF2\u9A8C\u8BC1\u4EA4\u4ED8\u5185\u5BB9\u6DA6\u8272\u4E3A\u7B80\u6D01\u3001\u6E05\u6670\u3001\u53BB\u5957\u8BDD\u7684\u5355\u4E00\u6700\u7EC8\u6B63\u672C\uFF0C\u4E25\u683C\u4FDD\u7559\u6240\u6709\u5DF2\u6838\u5B9E\u4E8B\u5B9E\u3001\u6570\u5B57\u3001\u8FB9\u754C\u6761\u4EF6\u4E0E\u98CE\u9669\uFF0C\u7EDD\u4E0D\u5938\u5927\uFF1A
 ${repairNote ? `
-\u26A0\uFE0F \u4E0A\u4E00\u7248\u7F16\u8F91\u5B58\u5728\u4E8B\u5B9E\u4E00\u81F4\u6027\u95EE\u9898\uFF0C\u5FC5\u987B\u7CBE\u51C6\u4FEE\u590D\uFF1A
+\u26A0\uFE0F \u4E0A\u4E00\u7248\u7F16\u8F91\u5B58\u5728\u4E8B\u5B9E\u4E00\u81F4\u6027\u504F\u5DEE\uFF0C\u5FC5\u987B\u4FEE\u6B63\uFF1A
 ${repairNote}
 ` : ""}
-\u539F\u59CB\u5DF2\u9A8C\u8BC1\u5185\u5BB9\uFF1A
 ---
 ${preEditContent}
----
-\u8BF7\u76F4\u63A5\u8F93\u51FA\u6574\u5408\u540E\u7684\u6700\u7EC8\u6B63\u672C\u3002`;
-        const editRes = await stage("Unify output").run(
-          {
-            provider: "gemini",
-            model: editorSlot.model,
-            effort: editorSlot.effort,
-            prompt: unifyPrompt
-          },
-          readOnlyConfig,
-          ceilingConfig
-        );
-        steps.push({
-          stage: "execution",
-          provider: "gemini",
-          model: editorSlot.model,
-          effort: editorSlot.effort,
-          role: pass === 1 ? "\u6700\u7EC8\u7EDF\u4E00\u7F16\u8F91" : "\u4E8B\u5B9E\u4E00\u81F4\u6027\u4FEE\u590D\u7F16\u8F91",
-          round: pass,
-          durationMs: editRes.durationMs,
-          summary: editRes.text.slice(0, 120)
-        });
-        if (!qualityPolicy.factVerification) {
-          deliverables = [
-            {
-              id: "unified_final",
-              title: `\u7EDF\u4E00\u6574\u5408\u4EA4\u4ED8\uFF08${modelLabel("gemini", editorSlot.model)} \u7F16\u8F91\uFF09`,
-              providerLabel: "BiMo Unified",
-              model: editorSlot.model,
-              effort: editorSlot.effort,
-              content: editRes.text
-            }
-          ];
-          unifiedEdited = true;
-          break;
-        }
-        const verifyConsPrompt = `\u8BF7\u5BF9\u7167\u201C\u7F16\u8F91\u524D\u5DF2\u9A8C\u8BC1\u6B63\u6587\u201D\u4E0E\u201C\u7F16\u8F91\u540E\u6574\u5408\u7A3F\u201D\uFF0C\u4E25\u683C\u6838\u67E5\u662F\u5426\u5B58\u5728\u4E8B\u5B9E\u4E22\u5931\u3001\u65B0\u589E\u5938\u5927\u6216\u524D\u540E\u77DB\u76FE\u3002
-
-=== \u7F16\u8F91\u524D\u5DF2\u9A8C\u8BC1\u6B63\u6587 ===
-${preEditContent}
-
-=== \u7F16\u8F91\u540E\u6574\u5408\u7A3F ===
-${editRes.text}
-
-\u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF1A
-{"consistent":true,"droppedFacts":["\u7F16\u8F91\u540E\u9057\u6F0F\u7684\u5173\u952E\u4E8B\u5B9E/\u6570\u5B57/\u98CE\u9669\uFF08\u65E0\u5219[]\uFF09"],"addedExaggerations":["\u7F16\u8F91\u540E\u65B0\u589E\u7684\u5938\u5927\u6216\u672A\u7ECF\u8BC1\u5B9E\u65AD\u8A00\uFF08\u65E0\u5219[]\uFF09"],"contradictions":["\u524D\u540E\u77DB\u76FE\u70B9\uFF08\u65E0\u5219[]\uFF09"],"fixes":["\u9700\u8865\u56DE\u6216\u4FEE\u6B63\u7684\u8981\u70B9\uFF08\u65E0\u5219[]\uFF09"]}`;
-        const consRes = await stage("Verify consistency").run(
-          {
-            provider: "gpt",
-            model: checkerSlot.model,
-            effort: checkerSlot.effort,
-            prompt: verifyConsPrompt
-          },
-          readOnlyConfig,
-          ceilingConfig
-        );
-        const check = parseConsistencyCheck(consRes.text);
-        steps.push({
-          stage: "supervise_gate",
-          provider: "gpt",
-          model: checkerSlot.model,
-          effort: checkerSlot.effort,
-          role: "\u7F16\u8F91\u524D\u540E\u4E8B\u5B9E\u4E00\u81F4\u6027\u6838\u67E5",
-          round: pass,
-          durationMs: consRes.durationMs,
-          summary: check.consistent ? "consistent=true" : `consistent=false: ${[...check.droppedFacts, ...check.addedExaggerations, ...check.contradictions].join("\uFF1B")}`
-        });
-        if (check.consistent) {
-          qualityStats.consistencyPassed = true;
-          if (pass === 2) qualityStats.consistencyRepaired = true;
-          factCheckPassed = factCheckPassed === false ? false : true;
-          deliverables = [
-            {
-              id: "unified_final",
-              title: `\u7EDF\u4E00\u6574\u5408\u4EA4\u4ED8\uFF08${modelLabel("gemini", editorSlot.model)} \u7F16\u8F91 \xB7 ${modelLabel("gpt", checkerSlot.model)} \u4E8B\u5B9E\u6838\u5BF9\uFF09`,
-              providerLabel: "GPT \xD7 Gemini",
-              model: `${editorSlot.model} + ${checkerSlot.model}`,
-              effort: `${editorSlot.effort}/${checkerSlot.effort}`,
-              content: editRes.text
-            }
-          ];
-          unifiedEdited = true;
-          break;
-        }
-        if (pass === 1) {
-          const allNotes = [
-            ...check.droppedFacts.map((s) => `\u9057\u6F0F\u4E8B\u5B9E\uFF1A${s}`),
-            ...check.addedExaggerations.map((s) => `\u65B0\u589E\u5938\u5927\uFF1A${s}`),
-            ...check.contradictions.map((s) => `\u77DB\u76FE\uFF1A${s}`),
-            ...check.fixes
-          ];
-          repairNote = allNotes.map((s) => `- ${s}`).join("\n");
-          qualityStats.exaggerationsCaught += check.addedExaggerations.length;
-        } else {
-          qualityStats.consistencyPassed = false;
-          runWarnings.push("Unified edit failed fact-consistency check; returned verified pre-edit deliverable.");
-          unifiedEdited = false;
-        }
-      }
-    }
-    return { deliverables, approved: approved2, factCheckPassed, unifiedEdited, reviewerComment: reviewerComment2 };
-  };
-  if (activeDecisions.length === 1) {
-    const sole = activeDecisions[0];
-    const soleLabel = modelLabel(sole.provider, sole.slot.model);
-    if (!hasExecutors) {
-      const res = await stage("Direct").run(
-        {
-          provider: sole.provider,
-          model: sole.slot.model,
-          effort: sole.slot.effort,
-          prompt: compactTask
-        },
-        ceilingConfig,
+---`;
+      const editRes = await stage("Unify output").run(
+        { provider: gSlot.provider, model: gSlot.model, effort: gSlot.effort, prompt: unifyPrompt },
+        readOnlyConfig,
         ceilingConfig
       );
       steps.push({
-        stage: "decision",
-        provider: sole.provider,
-        model: sole.slot.model,
-        effort: sole.slot.effort,
-        role: "\u5355\u51B3\u7B56\u76F4\u7B54",
-        round: 1,
-        durationMs: res.durationMs,
-        summary: res.text.slice(0, 120)
+        stage: "execution",
+        provider: gSlot.provider,
+        model: gSlot.model,
+        effort: gSlot.effort,
+        role: pass === 1 ? "Unified Editor" : "Consistency Repair Edit",
+        round: pass,
+        durationMs: editRes.durationMs,
+        summary: editRes.text.slice(0, 120)
       });
-      return withQualityMeta({
-        runId,
-        timestamp: Date.now(),
-        topology,
-        orchestratorEnabled: true,
-        decisionMode: "single",
-        executionStrategy: "none",
-        approved: null,
-        deliverables: [
-          {
-            id: `sole_${sole.provider}`,
-            title: soleLabel,
-            providerLabel: providerName(sole.provider),
-            model: sole.slot.model,
-            effort: sole.slot.effort,
-            content: res.text
-          }
-        ],
-        steps,
-        totalDurationMs: Date.now() - startedAt
-      });
-    }
-    const planPrompt = `${compactTask}
+      if (!qualityPolicy.factVerification) {
+        return {
+          item: { ...item, content: editRes.text },
+          unifiedEdited: true,
+          factCheckPassed: true
+        };
+      }
+      const verifyConsPrompt = `Compare the verified pre-edit content and the edited unified output for dropped facts, newly added exaggerations, or contradictions.
 
-\u8BF7\u4F5C\u4E3A\u51B3\u7B56\u89C4\u5212\u8005\uFF0C\u8F93\u51FA\u4E25\u683C JSON\uFF08\u4E0D\u8981\u8F93\u51FA\u591A\u4F59\u5E9F\u8BDD\uFF09\uFF0C\u5C06\u89C4\u5212\u538B\u7F29\u5728 220 \u5B57\u4EE5\u5185\uFF0C\u5E76\u628A\u9002\u5408\u6267\u884C\u5C42\u7684\u5B50\u4EFB\u52A1\u62C6\u7ED9 GPT \u548C Gemini\uFF1A
-{"stance":"\u4E00\u53E5\u8BDD\u6838\u5FC3\u601D\u8DEF","plan":["\u6B65\u9AA41","\u6B65\u9AA42"],"risks":["\u8FB9\u754C/\u98CE\u9669"],"gptSubtasks":["\u9002\u5408\u4E25\u8C28\u903B\u8F91/\u6821\u9A8C\u7684\u5B50\u4EFB\u52A1"],"geminiSubtasks":["\u9002\u5408\u6574\u5408/\u8868\u8FBE\u7684\u5B50\u4EFB\u52A1"]}`;
-    const decRes = await stage("Plan").run(
-      {
-        provider: sole.provider,
-        model: sole.slot.model,
-        effort: sole.slot.effort,
-        prompt: planPrompt
-      },
-      readOnlyConfig,
-      ceilingConfig
-    );
-    const card = parseDecisionCard(decRes.text);
-    steps.push({
-      stage: "decision",
-      provider: sole.provider,
-      model: sole.slot.model,
-      effort: sole.slot.effort,
-      role: "\u5355\u51B3\u7B56\u89C4\u5212",
-      round: 1,
-      durationMs: decRes.durationMs,
-      summary: card.stance || decRes.text.slice(0, 100)
+=== Pre-Edit ===
+${preEditContent}
+
+=== Edited ===
+${editRes.text}
+
+Output strict JSON only:
+{"consistent":true,"droppedFacts":[],"addedExaggerations":[],"contradictions":[],"fixes":[]}`;
+      const consRes = await stage("Verify consistency").run(
+        { provider: gptSlot.provider, model: gptSlot.model, effort: gptSlot.effort, prompt: verifyConsPrompt },
+        readOnlyConfig,
+        ceilingConfig
+      );
+      const check = parseConsistencyCheck(consRes.text);
+      steps.push({
+        stage: "supervise_gate",
+        provider: gptSlot.provider,
+        model: gptSlot.model,
+        effort: gptSlot.effort,
+        role: "Fact Consistency Gate",
+        round: pass,
+        durationMs: consRes.durationMs,
+        summary: check.consistent ? "consistent=true" : `consistent=false: ${[...check.droppedFacts, ...check.addedExaggerations, ...check.contradictions].join("; ")}`
+      });
+      if (check.consistent) {
+        qualityStats.consistencyPassed = true;
+        if (pass === 2) qualityStats.consistencyRepaired = true;
+        return {
+          item: { ...item, content: editRes.text },
+          unifiedEdited: true,
+          factCheckPassed: true
+        };
+      }
+      if (pass === 1) {
+        qualityStats.exaggerationsCaught += check.addedExaggerations.length;
+        repairNote = [
+          ...check.droppedFacts.map((s) => `Dropped fact: ${s}`),
+          ...check.addedExaggerations.map((s) => `Added exaggeration: ${s}`),
+          ...check.contradictions.map((s) => `Contradiction: ${s}`),
+          ...check.fixes
+        ].join("\n- ");
+      } else {
+        qualityStats.consistencyPassed = false;
+        runWarnings.push("Unified edit failed fact-consistency check; returned verified pre-edit deliverable.");
+      }
+    }
+    return { item, unifiedEdited: false, factCheckPassed: true };
+  };
+  if (config2.orchestratorTopology === "single") {
+    const pair = config2.singleOrchestrator;
+    const pLabel = modelLabel(pair.planner.provider, pair.planner.model);
+    const eLabel = modelLabel(pair.executor.provider, pair.executor.model);
+    const relay = await runRelayPair({
+      planner: pair.planner,
+      executor: pair.executor,
+      stagePrefix: "Relay",
+      execConfig: ceilingConfig
     });
-    const singleExecCards = [{ sourceTitle: soleLabel, card }];
-    const rawDeliverables = await runExecutorStage(singleExecCards);
-    const post2 = await applyPostExecQuality(rawDeliverables, singleExecCards, false);
+    const title = relay.status === "DONE" ? `${pLabel} \u2194 ${eLabel}\uFF08\u5DF2\u5B8C\u6210\uFF09` : relay.status === "NEED_USER" ? `${pLabel} \u8BF7\u6C42\u7528\u6237\u786E\u8BA4` : `${pLabel} \u2194 ${eLabel}\uFF08\u5DF2\u7194\u65AD\u4E2D\u6B62\uFF09`;
+    const content = relay.status === "NEED_USER" ? `> \u2753 **\u9700\u8981\u4F60\u8865\u5145\u51B3\u7B56**\uFF1A${relay.question}
+
+${relay.deliverable ? `---
+
+${relay.deliverable}` : ""}` : relay.status === "STALLED" ? `> \u26A0\uFE0F \u63A5\u529B\u4E2D\u6B62\uFF1A${relay.reason}
+
+${relay.deliverable}` : relay.deliverable;
     return withQualityMeta({
       runId,
       timestamp: Date.now(),
-      topology,
+      topology: getTopologyTag(config2),
       orchestratorEnabled: true,
       decisionMode: "single",
-      executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-      approved: post2.approved,
-      factCheckPassed: post2.factCheckPassed,
-      unifiedEdited: post2.unifiedEdited,
-      ...post2.reviewerComment ? { reviewerComment: post2.reviewerComment } : {},
-      deliverables: post2.deliverables,
+      executionStrategy: "single",
+      approved: relay.status === "DONE",
+      reviewerComment: relay.reason,
+      ...relay.status === "NEED_USER" && relay.question ? { needsUserInput: { question: relay.question } } : {},
+      deliverables: [
+        {
+          id: "single_relay",
+          title,
+          providerLabel: `${providerName(pair.planner.provider)} \u2192 ${providerName(pair.executor.provider)}`,
+          model: `${pair.planner.model} \u2192 ${pair.executor.model}`,
+          effort: `${pair.planner.effort}/${pair.executor.effort}`,
+          content
+        }
+      ],
       steps,
       totalDurationMs: Date.now() - startedAt
     });
   }
-  const first = activeDecisions[0];
-  const second = activeDecisions[1];
-  const firstLabel = modelLabel(first.provider, first.slot.model);
-  const secondLabel = modelLabel(second.provider, second.slot.model);
-  if (config2.decisionMode === "compare") {
-    const isolatedPrompt = hasExecutors ? `${compactTask}
-
-\u8BF7\u72EC\u7ACB\u63D0\u51FA\u4F60\u7684\u5B8C\u6574\u6267\u884C\u65B9\u6848\uFF08\u538B\u7F29\u5728 240 \u5B57\u5185\uFF09\uFF0C\u8F93\u51FA JSON\uFF1A
-{"stance":"\u6838\u5FC3\u601D\u8DEF","plan":["\u8981\u70B91","\u8981\u70B92"],"risks":["\u6CE8\u610F\u70B9"],"gptSubtasks":["\u5B50\u4EFB\u52A1"],"geminiSubtasks":["\u5B50\u4EFB\u52A1"]}` : `${compactTask}
-
-\u8BF7\u72EC\u7ACB\u7ED9\u51FA\u4F60\u7684\u5B8C\u6574\u9AD8\u8D28\u91CF\u56DE\u7B54\u3002`;
-    const [resA, resB] = await Promise.all([
-      stage("Compare").run(
-        {
-          provider: first.provider,
-          model: first.slot.model,
-          effort: first.slot.effort,
-          prompt: isolatedPrompt
-        },
-        readOnlyConfig,
-        ceilingConfig
-      ),
-      stage("Compare").run(
-        {
-          provider: second.provider,
-          model: second.slot.model,
-          effort: second.slot.effort,
-          prompt: isolatedPrompt
-        },
-        readOnlyConfig,
-        ceilingConfig
-      )
-    ]);
-    steps.push(
-      {
-        stage: "decision",
-        provider: first.provider,
-        model: first.slot.model,
-        effort: first.slot.effort,
-        role: "\u5BF9\u6BD4\u51B3\u7B56 #1",
-        round: 1,
-        durationMs: resA.durationMs,
-        summary: resA.text.slice(0, 100)
-      },
-      {
-        stage: "decision",
-        provider: second.provider,
-        model: second.slot.model,
-        effort: second.slot.effort,
-        role: "\u5BF9\u6BD4\u51B3\u7B56 #2",
-        round: 1,
-        durationMs: resB.durationMs,
-        summary: resB.text.slice(0, 100)
-      }
-    );
-    if (!hasExecutors) {
-      return {
-        runId,
-        timestamp: Date.now(),
-        topology,
-        orchestratorEnabled: true,
-        decisionMode: "compare",
-        executionStrategy: "none",
-        approved: null,
-        deliverables: [
-          {
-            id: `cmp_${first.provider}`,
-            title: firstLabel,
-            providerLabel: providerName(first.provider),
-            model: first.slot.model,
-            effort: first.slot.effort,
-            content: resA.text
-          },
-          {
-            id: `cmp_${second.provider}`,
-            title: secondLabel,
-            providerLabel: providerName(second.provider),
-            model: second.slot.model,
-            effort: second.slot.effort,
-            content: resB.text
-          }
-        ],
-        steps,
-        totalDurationMs: Date.now() - startedAt
-      };
+  const dualPick = selectDualModeFromPrompt(task, contextBrief, config2);
+  const selectedDualMode = dualPick;
+  if (dualPick.mode === "compare") {
+    const cmp = config2.dualOrchestrator.compare;
+    const writableWorkspace = isWritablePermission(ceilingConfig.permissions);
+    const branchExecConfig = writableWorkspace ? readOnlyConfig : ceilingConfig;
+    if (writableWorkspace) {
+      runWarnings.push("Compare ran both branches in read-only isolation to avoid workspace file conflicts.");
     }
-    const cardA = parseDecisionCard(resA.text);
-    const cardB = parseDecisionCard(resB.text);
-    const deliverables = await runExecutorStage([
-      { sourceTitle: firstLabel, card: cardA },
-      { sourceTitle: secondLabel, card: cardB }
+    const [resA, resB] = await Promise.all([
+      runRelayPair({
+        planner: cmp.branchA.planner,
+        executor: cmp.branchA.executor,
+        stagePrefix: "Branch A",
+        execConfig: branchExecConfig
+      }),
+      runRelayPair({
+        planner: cmp.branchB.planner,
+        executor: cmp.branchB.executor,
+        stagePrefix: "Branch B",
+        execConfig: branchExecConfig
+      })
     ]);
-    return {
+    const titleA = `Branch A \xB7 ${modelLabel(cmp.branchA.planner.provider, cmp.branchA.planner.model)} \u2194 ${modelLabel(cmp.branchA.executor.provider, cmp.branchA.executor.model)}`;
+    const titleB = `Branch B \xB7 ${modelLabel(cmp.branchB.planner.provider, cmp.branchB.planner.model)} \u2194 ${modelLabel(cmp.branchB.executor.provider, cmp.branchB.executor.model)}`;
+    return withQualityMeta({
       runId,
       timestamp: Date.now(),
-      topology,
+      topology: "Dual \xB7 Compare (1\u21921\xD72)",
       orchestratorEnabled: true,
       decisionMode: "compare",
-      executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-      approved: null,
-      deliverables,
+      executionStrategy: "compare",
+      selectedDualMode,
+      approved: resA.status === "DONE" && resB.status === "DONE",
+      deliverables: [
+        {
+          id: "compare_branch_a",
+          title: titleA,
+          providerLabel: `${providerName(cmp.branchA.planner.provider)}\u2192${providerName(cmp.branchA.executor.provider)}`,
+          model: `${cmp.branchA.planner.model}\u2192${cmp.branchA.executor.model}`,
+          effort: `${cmp.branchA.planner.effort}/${cmp.branchA.executor.effort}`,
+          content: resA.status === "DONE" ? resA.deliverable : `> \u26A0\uFE0F ${resA.reason || resA.question || resA.status}
+
+${resA.deliverable}`
+        },
+        {
+          id: "compare_branch_b",
+          title: titleB,
+          providerLabel: `${providerName(cmp.branchB.planner.provider)}\u2192${providerName(cmp.branchB.executor.provider)}`,
+          model: `${cmp.branchB.planner.model}\u2192${cmp.branchB.executor.model}`,
+          effort: `${cmp.branchB.planner.effort}/${cmp.branchB.executor.effort}`,
+          content: resB.status === "DONE" ? resB.deliverable : `> \u26A0\uFE0F ${resB.reason || resB.question || resB.status}
+
+${resB.deliverable}`
+        }
+      ],
       steps,
       totalDurationMs: Date.now() - startedAt
-    };
+    });
   }
-  if (config2.decisionMode === "collaborate") {
-    const r1Prompt = `${compactTask}
+  if (dualPick.mode === "supervise") {
+    const sup = config2.dualOrchestrator.supervise;
+    const supLabel = modelLabel(sup.supervisor.provider, sup.supervisor.model);
+    const planLabel = modelLabel(sup.planner.provider, sup.planner.model);
+    const execLabel = modelLabel(sup.executor.provider, sup.executor.model);
+    const isGateStalled = makeBreaker(repeatLimit);
+    const supCursor = { i: 0 };
+    const supUserNotes = [];
+    const issueLog = [];
+    let feedback;
+    let lastDeliverable2 = "";
+    let reviewerComment = "";
+    let gateCount = 0;
+    let approved = false;
+    for (let cycle = 1; cycle <= maxCycles; cycle++) {
+      const workerRelay = await runRelayPair({
+        planner: sup.planner,
+        executor: sup.executor,
+        stagePrefix: "Worker",
+        execConfig: ceilingConfig,
+        initialDeliverable: lastDeliverable2 || void 0,
+        initialFeedback: feedback,
+        noteCursor: supCursor
+      });
+      if (workerRelay.deliverable) lastDeliverable2 = workerRelay.deliverable;
+      if (workerRelay.status !== "DONE") {
+        return withQualityMeta({
+          runId,
+          timestamp: Date.now(),
+          topology: "Dual \xB7 Supervise (A \u{1F441} B\u2192b)",
+          orchestratorEnabled: true,
+          decisionMode: "supervise",
+          executionStrategy: "single",
+          selectedDualMode,
+          approved: false,
+          factCheckPassed: false,
+          roundsUsed: gateCount,
+          reviewerComment: workerRelay.reason || workerRelay.question,
+          ...workerRelay.status === "NEED_USER" && workerRelay.question ? { needsUserInput: { question: workerRelay.question } } : {},
+          deliverables: [
+            {
+              id: "supervise_worker_stopped",
+              title: `${supLabel} \u{1F441} ${planLabel}\u2192${execLabel}\uFF08Worker \u4E2D\u6B62\uFF09`,
+              providerLabel: `${supLabel} \u76D1\u7763 ${planLabel}\u2192${execLabel}`,
+              model: `${sup.planner.model}\u2192${sup.executor.model}`,
+              effort: `${sup.planner.effort}/${sup.executor.effort}`,
+              content: workerRelay.status === "NEED_USER" ? `> \u2753 Worker \u8BF7\u6C42\u7528\u6237\u786E\u8BA4\uFF1A${workerRelay.question}
 
-\u8BF7\u7528\u6781\u7B80 JSON \u5361\u7247\u8F93\u51FA\u4F60\u7684\u6838\u5FC3\u65B9\u6848\uFF08\u603B\u957F\u5EA6 \u2264 220 \u5B57\uFF0C\u907F\u514D\u5E9F\u8BDD\uFF09\uFF1A
-{"stance":"\u6838\u5FC3\u5224\u65AD","plan":["\u8981\u70B91","\u8981\u70B92"],"risks":["\u5173\u952E\u98CE\u9669"],"gptSubtasks":["\u9002\u5408GPT\u6267\u884C\u7684\u62C6\u5355"],"geminiSubtasks":["\u9002\u5408Gemini\u6267\u884C\u7684\u62C6\u5355"]${hasExecutors ? "" : ',"finalAnswer":"\u82E5\u76F4\u63A5\u4EA4\u4ED8\u7684\u7CBE\u70BC\u521D\u7A3F"'}}`;
-    const [r1A, r1B] = await Promise.all([
-      stage("Draft").run(
-        { provider: first.provider, model: first.slot.model, effort: first.slot.effort, prompt: r1Prompt },
-        readOnlyConfig,
-        ceilingConfig
-      ),
-      stage("Draft").run(
-        { provider: second.provider, model: second.slot.model, effort: second.slot.effort, prompt: r1Prompt },
-        readOnlyConfig,
-        ceilingConfig
-      )
-    ]);
-    const cardA = parseDecisionCard(r1A.text);
-    const cardB = parseDecisionCard(r1B.text);
-    steps.push(
-      {
-        stage: "decision",
-        provider: first.provider,
-        model: first.slot.model,
-        effort: first.slot.effort,
-        role: "\u534F\u4F5C\u521D\u7A3F #1",
-        round: 0,
-        durationMs: r1A.durationMs,
-        summary: cardA.stance || r1A.text.slice(0, 100)
-      },
-      {
-        stage: "decision",
-        provider: second.provider,
-        model: second.slot.model,
-        effort: second.slot.effort,
-        role: "\u534F\u4F5C\u521D\u7A3F #2",
-        round: 0,
-        durationMs: r1B.durationMs,
-        summary: cardB.stance || r1B.text.slice(0, 100)
+${lastDeliverable2}` : `> \u26A0\uFE0F Worker \u63A5\u529B\u4E2D\u6B62\uFF1A${workerRelay.reason}
+
+${lastDeliverable2}`
+            }
+          ],
+          steps,
+          totalDurationMs: Date.now() - startedAt
+        });
       }
-    );
-    let consensusCard = cardA;
-    let approvedProposalId = "";
-    let consensusStatus = "DISAGREEMENT";
-    let consensusApproved = false;
-    let roundsUsed = 0;
-    let lastRoundInvalid = false;
-    const disagreementLog = [];
-    const rejected = /* @__PURE__ */ new Map();
-    for (let reviewRound = 1; reviewRound <= config2.maxRounds; reviewRound++) {
-      const synthesizer = reviewRound % 2 === 1 ? first : second;
-      const synthLabel = reviewRound % 2 === 1 ? firstLabel : secondLabel;
-      const synthPrompt = `${compactTask}
-
-\u8BF7\u6574\u5408\u4EE5\u4E0B\u53CC\u65B9\u63D0\u6848${disagreementLog.length > 0 ? "\u4E0E\u4E0A\u4E00\u8F6E\u5BA1\u6838\u4FEE\u6539\u610F\u89C1" : ""}\uFF0C\u751F\u6210\u5355\u4E00\u7EDF\u4E00\u5019\u9009\u65B9\u6848 V${reviewRound}\uFF08\u4F9B\u53CC\u65B9\u5171\u540C\u5BA1\u6838\uFF09\uFF0C\u4E25\u683C\u8F93\u51FA\u975E\u7A7A JSON\uFF1A
-- ${firstLabel} \u521D\u7A3F\uFF1A${JSON.stringify(cardA)}
-- ${secondLabel} \u521D\u7A3F\uFF1A${JSON.stringify(cardB)}
-${disagreementLog.length > 0 ? `- \u524D\u8F6E\u5BA1\u6838\u53CD\u9988\uFF1A
-${disagreementLog.slice(-3).join("\n")}` : ""}
-
-\u8F93\u51FA JSON\uFF1A
-{"stance":"\u7EDF\u4E00\u7ED3\u8BBA","plan":["\u6B65\u9AA41","\u6B65\u9AA42"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]${hasExecutors ? "" : ',"finalAnswer":"\u7EDF\u4E00\u7684\u5B8C\u6574\u6700\u7EC8\u56DE\u7B54"'}}`;
-      const synthRes = await stage("Synthesize").run(
+      const freshNotes = pullNotesFor(supCursor);
+      if (freshNotes.length > 0) supUserNotes.push(...freshNotes);
+      const noteBlock = supUserNotes.length > 0 ? `
+Mid-run user notes:
+- ${supUserNotes.join("\n- ")}
+` : "";
+      const gatePrompt = `${compactTask}
+${noteBlock}
+\u8BF7\u4F5C\u4E3A\u76D1\u7763\u5BA1\u67E5\u8005\uFF08${supLabel}\uFF09\u8FDB\u884C\u7B2C ${cycle} \u6B21\u6210\u54C1\u9A8C\u6536\uFF0C\u5BA1\u6838 ${planLabel} \u2194 ${execLabel} \u63D0\u4EA4\u7684\u5B8C\u6210\u4EF6\uFF1A
+---
+${lastDeliverable2}
+---
+\u4E25\u683C\u68C0\u67E5\u4E8B\u5B9E\u9519\u8BEF\u3001\u903B\u8F91\u6F0F\u6D1E\u3001\u8FB9\u754C\u6761\u4EF6\u3001\u5938\u5927\u65AD\u8A00\u4E0E\u9700\u6C42\u5B8C\u6574\u6027\u3002\u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF1A
+${reviewJsonSpec("\u963B\u585E\u95EE\u9898\uFF08PASS\u4E14\u65E0\u963B\u585E\u5219[]\uFF09", "\u4FEE\u6539\u8981\u6C42\uFF08PASS\u65F6[]\uFF09")}`;
+      const gateRes = await stage("Supervise gate").run(
         {
-          provider: synthesizer.provider,
-          model: synthesizer.slot.model,
-          effort: synthesizer.slot.effort,
-          prompt: synthPrompt
+          provider: sup.supervisor.provider,
+          model: sup.supervisor.model,
+          effort: sup.supervisor.effort,
+          prompt: gatePrompt
         },
         readOnlyConfig,
         ceilingConfig
       );
-      const candidateCard = parseDecisionCard(synthRes.text);
-      const proposalId = computeProposalId(candidateCard);
-      roundsUsed = reviewRound;
+      gateCount++;
+      const verdict = parseVerdict(gateRes.text);
+      steps.push({
+        stage: "supervise_gate",
+        provider: sup.supervisor.provider,
+        model: sup.supervisor.model,
+        effort: sup.supervisor.effort,
+        role: `Supervisor (${supLabel})`,
+        round: gateCount,
+        durationMs: gateRes.durationMs,
+        summary: `${verdict.verdict}: ${verdict.issues.join("\uFF1B") || "PASS"}`
+      });
+      if (verdict.verdict === "PASS") {
+        approved = true;
+        reviewerComment = verdict.finalSummary || `${supLabel} \u7B2C ${gateCount} \u6B21\u9A8C\u6536\u901A\u8FC7`;
+        break;
+      }
+      feedback = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
+      issueLog.push(`\u7B2C ${gateCount} \u6B21\u5BA1\u67E5 (${verdict.verdict})\uFF1A${(verdict.issues.length ? verdict.issues : feedback).join("\uFF1B")}`);
+      reviewerComment = feedback.join("\uFF1B");
+      if (isGateStalled(`gate:${JSON.stringify([...feedback].sort())}`)) {
+        runWarnings.push("Repeated identical supervisor feedback stopped loop early.");
+        break;
+      }
+    }
+    let outItem2 = {
+      id: "supervise_result",
+      title: approved ? `\u76D1\u7763\u901A\u8FC7\uFF08${gateCount} \u6B21\u9A8C\u6536 \xB7 ${supLabel} \u{1F441} ${planLabel}\u2192${execLabel}\uFF09` : `\u76D1\u7763\u672A\u901A\u8FC7\uFF08\u5DF2\u5B8C\u6210 ${gateCount} \u6B21\u5BA1\u67E5 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
+      providerLabel: `${supLabel} \u76D1\u7763 ${planLabel}\u2192${execLabel}`,
+      model: `${sup.planner.model}\u2192${sup.executor.model}`,
+      effort: `${sup.planner.effort}/${sup.executor.effort}`,
+      content: approved ? lastDeliverable2 : `> \u26A0\uFE0F \u5BA1\u6838\u5DF2\u505C\u6B62\uFF08\u5DF2\u5B8C\u6210 ${gateCount} \u6B21\u9A8C\u6536\uFF09\uFF0C\u5BA1\u67E5\u8005 **${supLabel}** \u672A\u7ED9\u51FA PASS\uFF1A
+>
+${issueLog.map((i) => `> - ${i}`).join("\n")}
+
+---
+
+${lastDeliverable2}`
+    };
+    let unifiedEdited2 = false;
+    let factCheckPassed2 = approved;
+    if (approved) {
+      const unified = await maybeUnifyDeliverable(outItem2, "supervise");
+      outItem2 = unified.item;
+      unifiedEdited2 = unified.unifiedEdited;
+      factCheckPassed2 = unified.factCheckPassed;
+    }
+    return withQualityMeta({
+      runId,
+      timestamp: Date.now(),
+      topology: "Dual \xB7 Supervise (A \u{1F441} B\u2192b)",
+      orchestratorEnabled: true,
+      decisionMode: "supervise",
+      executionStrategy: "single",
+      selectedDualMode,
+      approved,
+      factCheckPassed: factCheckPassed2,
+      unifiedEdited: unifiedEdited2,
+      roundsUsed: gateCount,
+      reviewerComment,
+      deliverables: [outItem2],
+      steps,
+      totalDurationMs: Date.now() - startedAt
+    });
+  }
+  const col = config2.dualOrchestrator.collaborate;
+  const labelA = modelLabel(col.decisionA.provider, col.decisionA.model);
+  const labelB = modelLabel(col.decisionB.provider, col.decisionB.model);
+  const labelC = modelLabel(col.executor.provider, col.executor.model);
+  const jointAgreeBreaker = makeBreaker(repeatLimit);
+  const collabCursor = { i: 0 };
+  const collabUserNotes = [];
+  let consensusStatus = "DISAGREEMENT";
+  let approvedProposalId = "";
+  let consensusCard = { stance: "", plan: [], risks: [], gptSubtasks: [], geminiSubtasks: [] };
+  let lastDeliverable = "";
+  let lastExecReport;
+  let jointCycles = 0;
+  let agreedAndFinal = false;
+  for (let outer = 1; outer <= maxCycles; outer++) {
+    const notesBefore = pullNotesFor(collabCursor);
+    if (notesBefore.length > 0) collabUserNotes.push(...notesBefore);
+    const execContext = lastExecReport ? `
+Executor (${labelC}) last status=${lastExecReport.status}` + (lastExecReport.decisionNeeded ? `
+Decision requested by C: ${lastExecReport.decisionNeeded}` : "") + (lastExecReport.blocker ? `
+Blocker reported by C: ${lastExecReport.blocker}` : "") + (lastDeliverable ? `
+Executor deliverable:
+---
+${buildReworkExcerpt(lastDeliverable, [], 3500)}
+---` : "") : "";
+    const notesBlock = collabUserNotes.length > 0 ? `
+Mid-run user notes:
+- ${collabUserNotes.join("\n- ")}` : "";
+    const isVerifyPhase = Boolean(lastExecReport && lastExecReport.status === "DONE");
+    const promptDraft = `${compactTask}${execContext}${notesBlock}
+
+${isVerifyPhase ? `Executor (${labelC}) finished execution. Propose your compact JSON assessment (set finalAnswer ONLY if deliverable is verified complete and ready to deliver to the user, otherwise put fix steps in "plan" for ${labelC}):` : `Collaborate with your peer to plan/decide for Executor (${labelC}). Output compact JSON card (<= 220 chars):`}
+{"stance":"\u6838\u5FC3\u5224\u65AD","plan":["\u6267\u884C\u8981\u70B9"],"risks":["\u5173\u952E\u8FB9\u754C"],"gptSubtasks":["\u5BF9${labelC}\u7684\u5177\u4F53\u6307\u4EE4"]${isVerifyPhase ? ',"finalAnswer":"\u82E5\u9A8C\u6536\u901A\u8FC7\u5219\u586B\u5199\u4EA4\u4ED8\u7EC8\u7A3F\u6458\u8981\u6216\u7559\u7A7A\u4EE3\u8868\u76F4\u63A5\u91C7\u7528\u6267\u884C\u4EF6"' : ""}}`;
+    const [dA, dB] = await Promise.all([
+      stage("Joint plan").run(
+        { provider: col.decisionA.provider, model: col.decisionA.model, effort: col.decisionA.effort, prompt: promptDraft },
+        readOnlyConfig,
+        ceilingConfig
+      ),
+      stage("Joint plan").run(
+        { provider: col.decisionB.provider, model: col.decisionB.model, effort: col.decisionB.effort, prompt: promptDraft },
+        readOnlyConfig,
+        ceilingConfig
+      )
+    ]);
+    const cardA = parseDecisionCard(dA.text);
+    const cardB = parseDecisionCard(dB.text);
+    steps.push(
+      {
+        stage: "decision",
+        provider: col.decisionA.provider,
+        model: col.decisionA.model,
+        effort: col.decisionA.effort,
+        role: `Collaborate #A (${labelA})`,
+        round: outer,
+        durationMs: dA.durationMs,
+        summary: cardA.stance || dA.text.slice(0, 90)
+      },
+      {
+        stage: "decision",
+        provider: col.decisionB.provider,
+        model: col.decisionB.model,
+        effort: col.decisionB.effort,
+        role: `Collaborate #B (${labelB})`,
+        round: outer,
+        durationMs: dB.durationMs,
+        summary: cardB.stance || dB.text.slice(0, 90)
+      }
+    );
+    const revLog = [];
+    let cycleAgreed = false;
+    let cycleInvalid = false;
+    let approvedCandidateFlag;
+    for (let jCycle = 1; jCycle <= maxCycles; jCycle++) {
+      jointCycles++;
+      const synthSlot = jCycle % 2 === 1 ? col.decisionA : col.decisionB;
+      const synthPrompt = `${compactTask}${execContext}${notesBlock}
+
+\u6574\u5408\u4EE5\u4E0B\u53CC\u65B9\u65B9\u6848${revLog.length ? "\u4E0E\u4E92\u5BA1\u53CD\u9988" : ""}\u4E3A\u5355\u4E00\u5019\u9009\u65B9\u6848 V${outer}.${jCycle}\uFF0C\u4E25\u683C\u8F93\u51FA\u975E\u7A7A JSON\uFF1A
+- #A (${labelA}): ${JSON.stringify(cardA)}
+- #B (${labelB}): ${JSON.stringify(cardB)}
+${revLog.length ? `- Feedback:
+${revLog.slice(-3).join("\n")}` : ""}
+
+Output strict JSON:
+{"stance":"\u7EDF\u4E00\u7ED3\u8BBA","plan":["\u6307\u4EE4/\u6B65\u9AA4"],"risks":["\u8FB9\u754C"],"gptSubtasks":["\u7ED9${labelC}\u7684\u5177\u4F53\u6307\u793A"]${isVerifyPhase ? ',"approved":true,"finalAnswer":"\u82E5\u9A8C\u6536\u901A\u8FC7\u53EF\u586B\u6700\u7EC8\u4EA4\u4ED8\u6587\u672C\u6216ACCEPT\uFF0C\u672A\u901A\u8FC7\u5219\u8BBEapproved\u4E3Afalse\u5E76\u5728plan\u5199\u4FEE\u6539\u8981\u6C42"' : ""}}`;
+      const synthRes = await stage("Synthesize").run(
+        { provider: synthSlot.provider, model: synthSlot.model, effort: synthSlot.effort, prompt: synthPrompt },
+        readOnlyConfig,
+        ceilingConfig
+      );
+      const draftObj = extractJsonObject(synthRes.text);
+      const candidateApproved = isVerifyPhase && typeof draftObj?.approved === "boolean" ? draftObj.approved : void 0;
+      const candidate = parseDecisionCard(synthRes.text);
+      if (isVerifyPhase && candidateApproved === true && !hasSubstantiveProposal(candidate)) {
+        candidate.finalAnswer = "ACCEPT";
+      }
+      const proposalId = computeProposalId(candidate);
       steps.push({
         stage: "decision",
-        provider: synthesizer.provider,
-        model: synthesizer.slot.model,
-        effort: synthesizer.slot.effort,
-        role: `\u5019\u9009\u65B9\u6848 V${reviewRound} (${synthLabel})`,
-        round: reviewRound,
+        provider: synthSlot.provider,
+        model: synthSlot.model,
+        effort: synthSlot.effort,
+        role: `Joint Candidate (${modelLabel(synthSlot.provider, synthSlot.model)})`,
+        round: outer,
         durationMs: synthRes.durationMs,
-        summary: `${proposalId}: ${candidateCard.stance || synthRes.text.slice(0, 80)}`
+        summary: `${proposalId}: ${candidate.stance || synthRes.text.slice(0, 80)}`
       });
-      const draft = extractJsonObject(synthRes.text);
-      if (!draft || draft.plan !== void 0 && !isStringArrayStrict(draft.plan) || !hasSubstantiveProposal(candidateCard)) {
-        lastRoundInvalid = true;
-        disagreementLog.push(`\u7B2C ${reviewRound} \u6B21\u5BA1\u6838\uFF1A\u5019\u9009\u65B9\u6848 ${proposalId} \u5185\u5BB9\u4E3A\u7A7A\uFF0C\u65E0\u6CD5\u786E\u8BA4\u3002`);
+      const validVerifyApproval = isVerifyPhase && candidateApproved === true;
+      if (!draftObj || draftObj.plan !== void 0 && !isStringArrayStrict(draftObj.plan) || !hasSubstantiveProposal(candidate) && !validVerifyApproval) {
+        cycleInvalid = true;
+        if (jointAgreeBreaker(`invalid-candidate:${proposalId}`)) break;
+        revLog.push(`Candidate ${proposalId} empty/invalid JSON.`);
         continue;
       }
-      const candidatePayload = JSON.stringify({
+      const candJson = JSON.stringify({
         proposalId,
-        stance: candidateCard.stance,
-        plan: candidateCard.plan,
-        risks: candidateCard.risks,
-        gptSubtasks: candidateCard.gptSubtasks,
-        geminiSubtasks: candidateCard.geminiSubtasks,
-        ...candidateCard.finalAnswer ? { finalAnswer: candidateCard.finalAnswer } : {}
+        stance: candidate.stance,
+        plan: candidate.plan,
+        risks: candidate.risks,
+        gptSubtasks: candidate.gptSubtasks,
+        ...typeof candidateApproved === "boolean" ? { approved: candidateApproved } : {},
+        ...candidate.finalAnswer ? { finalAnswer: candidate.finalAnswer } : {}
       });
-      const reviewCandidatePrompt = `${compactTask}
+      const reviewPrompt = `${compactTask}${execContext}
 
-\u7B2C ${reviewRound}/${config2.maxRounds} \u6B21\u4E92\u5BA1 \u2014\u2014 \u8BF7\u5BA1\u6838\u4E0B\u65B9\u540C\u4E00\u4EFD\u5019\u9009\u65B9\u6848\uFF08\u7248\u672C ${proposalId}\uFF09\uFF1A
-${candidatePayload}
+\u8BF7\u5BA1\u6838\u540C\u4E00\u5019\u9009\u65B9\u6848\uFF08\u7248\u672C ${proposalId}\uFF09\uFF1A
+${candJson}
 
-\u82E5\u4F60\u5B8C\u5168\u8BA4\u53EF\u8BE5\u7248\u672C\uFF08\u4E0D\u5F97\u518D\u9644\u5E26\u672A\u89E3\u51B3\u4FEE\u6539\uFF09\uFF0C\u5C06 "agreed" \u8BBE\u4E3A true \u4E14 "requiredChanges" \u7F6E\u7A7A\u6570\u7EC4 []\uFF1B\u5426\u5219\u8BBE\u4E3A false \u5E76\u5217\u51FA "requiredChanges"\u3002\u5FC5\u987B\u56DE\u4F20\u5B8C\u5168\u4E00\u81F4\u7684 "proposalId"\uFF1A
-{"proposalId":"${proposalId}","agreed":true,"edits":["\u5BA1\u6838\u610F\u89C1"],"requiredChanges":[]}`;
+\u82E5\u5B8C\u5168\u8BA4\u53EF\u4E14\u65E0\u9700\u4FEE\u6539\uFF08\u5305\u62EC\u5728\u9A8C\u6536\u9636\u6BB5\u6838\u5B9E\u65E0\u4E8B\u5B9E\u9519\u8BEF\u6216\u5938\u5927\uFF09\uFF0C\u8BBE "agreed": true \u4E14 "requiredChanges": []\uFF1B\u5426\u5219\u8BBE false \u5E76\u586B\u5199 "requiredChanges"\u3002\u5FC5\u987B\u56DE\u4F20\u5B8C\u5168\u4E00\u81F4\u7684 "proposalId"\uFF1A
+{"proposalId":"${proposalId}","agreed":true,"edits":[],"requiredChanges":[]}`;
       const [rA, rB] = await Promise.all([
-        stage("Review proposal").run(
-          {
-            provider: first.provider,
-            model: first.slot.model,
-            effort: first.slot.effort,
-            prompt: reviewCandidatePrompt
-          },
+        stage("Joint review").run(
+          { provider: col.decisionA.provider, model: col.decisionA.model, effort: col.decisionA.effort, prompt: reviewPrompt },
           readOnlyConfig,
           ceilingConfig
         ),
-        stage("Review proposal").run(
-          {
-            provider: second.provider,
-            model: second.slot.model,
-            effort: second.slot.effort,
-            prompt: reviewCandidatePrompt
-          },
+        stage("Joint review").run(
+          { provider: col.decisionB.provider, model: col.decisionB.model, effort: col.decisionB.effort, prompt: reviewPrompt },
           readOnlyConfig,
           ceilingConfig
         )
       ]);
-      const parsedA = parseCollaborateReview(rA.text, proposalId, candidateCard.plan);
-      const parsedB = parseCollaborateReview(rB.text, proposalId, candidateCard.plan);
+      const pA = parseCollaborateReview(rA.text, proposalId, candidate.plan);
+      const pB = parseCollaborateReview(rB.text, proposalId, candidate.plan);
       steps.push(
         {
           stage: "decision",
-          provider: first.provider,
-          model: first.slot.model,
-          effort: first.slot.effort,
-          role: "\u534F\u4F5C\u5BA1\u6838 #1",
-          round: reviewRound,
+          provider: col.decisionA.provider,
+          model: col.decisionA.model,
+          effort: col.decisionA.effort,
+          role: `Joint Review #A (${labelA})`,
+          round: outer,
           durationMs: rA.durationMs,
-          summary: `${proposalId} valid=${parsedA.valid}, agreed=${parsedA.agreed}`
+          summary: `${proposalId} valid=${pA.valid} agreed=${pA.agreed}`
         },
         {
           stage: "decision",
-          provider: second.provider,
-          model: second.slot.model,
-          effort: second.slot.effort,
-          role: "\u534F\u4F5C\u5BA1\u6838 #2",
-          round: reviewRound,
+          provider: col.decisionB.provider,
+          model: col.decisionB.model,
+          effort: col.decisionB.effort,
+          role: `Joint Review #B (${labelB})`,
+          round: outer,
           durationMs: rB.durationMs,
-          summary: `${proposalId} valid=${parsedB.valid}, agreed=${parsedB.agreed}`
+          summary: `${proposalId} valid=${pB.valid} agreed=${pB.agreed}`
         }
       );
-      if (parsedA.valid && parsedB.valid && parsedA.agreed && parsedB.agreed) {
+      consensusCard = candidate;
+      approvedProposalId = proposalId;
+      approvedCandidateFlag = candidateApproved;
+      if (pA.valid && pB.valid && pA.agreed && pB.agreed) {
         consensusStatus = "CONSENSUS";
-        consensusApproved = true;
-        consensusCard = candidateCard;
-        approvedProposalId = proposalId;
+        cycleAgreed = true;
         break;
       }
-      lastRoundInvalid = !parsedA.valid || !parsedB.valid;
-      rejected.set(proposalId, (rejected.get(proposalId) ?? 0) + 1);
-      consensusCard = candidateCard;
-      approvedProposalId = proposalId;
-      disagreementLog.push(
-        `\u7B2C ${reviewRound} \u6B21\u5BA1\u6838 (${proposalId})\uFF1A#1(${firstLabel}) agreed=${parsedA.agreed}, valid=${parsedA.valid}${parsedA.requiredChanges.length || parsedA.edits.length ? ` [${[...parsedA.requiredChanges, ...parsedA.edits].join("\uFF1B")}]` : ""}\uFF1B#2(${secondLabel}) agreed=${parsedB.agreed}, valid=${parsedB.valid}${parsedB.requiredChanges.length || parsedB.edits.length ? ` [${[...parsedB.requiredChanges, ...parsedB.edits].join("\uFF1B")}]` : ""}`
+      cycleInvalid = !pA.valid || !pB.valid;
+      const issueSig = [...pA.requiredChanges, ...pB.requiredChanges].sort().join("|") || "disagree";
+      revLog.push(
+        `Review ${proposalId}: #A agreed=${pA.agreed} [${pA.requiredChanges.join("\uFF1B")}]; #B agreed=${pB.agreed} [${pB.requiredChanges.join("\uFF1B")}]`
       );
-      if (input.repeatLimit && rejected.get(proposalId) >= input.repeatLimit) {
-        disagreementLog.push("Identical proposal rejected repeatedly. Stopped early.");
+      if (jointAgreeBreaker(`collab:${outer}:${issueSig}`)) {
+        runWarnings.push("Repeated identical disagreement stopped joint Collaborate consensus loop.");
         break;
       }
     }
-    if (!consensusApproved) {
-      consensusStatus = lastRoundInvalid ? "INVALID" : "DISAGREEMENT";
+    if (!cycleAgreed) {
+      consensusStatus = cycleInvalid ? "INVALID" : "DISAGREEMENT";
       return withQualityMeta({
         runId,
         timestamp: Date.now(),
-        topology,
+        topology: "Dual \xB7 Collaborate (2\u21921)",
         orchestratorEnabled: true,
         decisionMode: "collaborate",
-        executionStrategy: hasExecutors ? activeExecutors.length >= 2 ? config2.executionStrategy : "single" : "none",
+        executionStrategy: "single",
+        selectedDualMode,
         approved: false,
         consensusStatus,
         proposalId: approvedProposalId || void 0,
-        roundsUsed,
-        maxRounds: config2.maxRounds,
+        roundsUsed: jointCycles,
         deliverables: [
           {
             id: "collab_no_consensus",
-            title: `\u534F\u4F5C\u672A\u7EDF\u4E00\u610F\u89C1\uFF08\u5DF2\u5B8C\u6210 ${roundsUsed}/${config2.maxRounds} \u6B21\u5BA1\u6838 \xB7 \u9644\u5206\u6B67\u62A5\u544A\uFF09`,
-            providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
-            model: `${first.slot.model} \xD7 ${second.slot.model}`,
-            effort: `${first.slot.effort}/${second.slot.effort}`,
+            title: `\u534F\u4F5C\u672A\u7EDF\u4E00\u610F\u89C1\uFF08${labelA} \xD7 ${labelB} \xB7 \u5DF2\u963B\u6B62\u6267\u884C\uFF09`,
+            providerLabel: `${providerName(col.decisionA.provider)} \xD7 ${providerName(col.decisionB.provider)}`,
+            model: `${col.decisionA.model} \xD7 ${col.decisionB.model}`,
+            effort: `${col.decisionA.effort}/${col.decisionB.effort}`,
             content: [
-              `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`${consensusStatus}\`\uFF08\u5DF2\u5B8C\u6210 ${roundsUsed}/${config2.maxRounds} \u6B21\u4E92\u5BA1\uFF0C\u53CC\u65B9\u672A\u5BF9\u540C\u4E00\u5019\u9009\u7248\u672C \`${approvedProposalId || "-"}\` \u540C\u65F6\u786E\u8BA4\uFF0C\u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09\u3002
+              `> \u26A0\uFE0F \u72B6\u6001\uFF1A\`${consensusStatus}\`\uFF08\u7248\u672C \`${approvedProposalId || "-"}\`\uFF09\u3002
 >
-> **\u5206\u6B67\u8BB0\u5F55**\uFF1A
-${disagreementLog.map((d) => `> - ${d}`).join("\n")}`,
-              `### \u5019\u9009\u65B9\u6848\u5FEB\u7167
-${consensusCard.finalAnswer || formatPlanText(consensusCard)}`,
-              `### #1 ${firstLabel} \u521D\u7A3F
-${cardA.finalAnswer || formatPlanText(cardA)}`,
-              `### #2 ${secondLabel} \u521D\u7A3F
-${cardB.finalAnswer || formatPlanText(cardB)}`
+${revLog.map((d) => `> - ${d}`).join("\n")}`,
+              lastDeliverable || consensusCard.finalAnswer || formatPlanText(consensusCard)
             ].join("\n\n---\n\n")
           }
         ],
@@ -20906,356 +21103,97 @@ ${cardB.finalAnswer || formatPlanText(cardB)}`
         totalDurationMs: Date.now() - startedAt
       });
     }
-    const collabSource = [{
-      sourceTitle: `${firstLabel} \xD7 ${secondLabel} \u5171\u8BC6 (${approvedProposalId})`,
-      card: consensusCard
-    }];
-    if (!hasExecutors) {
-      const baseItem = {
-        id: "collab_consensus",
-        title: `\u53CC\u6A21\u578B\u5171\u8BC6\u6210\u679C\uFF08${roundsUsed}/${config2.maxRounds} \u6B21\u5BA1\u6838\u786E\u8BA4 ${approvedProposalId} \xB7 ${firstLabel} \xD7 ${secondLabel}\uFF09`,
-        providerLabel: `${providerName(first.provider)} \xD7 ${providerName(second.provider)}`,
-        model: `${first.slot.model} \xD7 ${second.slot.model}`,
-        effort: `${first.slot.effort}/${second.slot.effort}`,
-        content: consensusCard.finalAnswer || formatPlanText(consensusCard)
-      };
-      const post3 = await applyPostExecQuality([baseItem], collabSource, true);
-      return withQualityMeta({
-        runId,
-        timestamp: Date.now(),
-        topology,
-        orchestratorEnabled: true,
-        decisionMode: "collaborate",
-        executionStrategy: "none",
-        approved: post3.approved ?? true,
-        factCheckPassed: post3.factCheckPassed,
-        unifiedEdited: post3.unifiedEdited,
-        consensusStatus: "CONSENSUS",
-        proposalId: approvedProposalId,
-        roundsUsed,
-        maxRounds: config2.maxRounds,
-        deliverables: post3.deliverables,
-        steps,
-        totalDurationMs: Date.now() - startedAt
-      });
+    const midNotes = pullNotesFor(collabCursor);
+    if (midNotes.length > 0) {
+      collabUserNotes.push(...midNotes);
+      continue;
     }
-    const rawDeliverables = await runExecutorStage(collabSource);
-    const post2 = await applyPostExecQuality(rawDeliverables, collabSource, false);
-    return withQualityMeta({
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: "collaborate",
-      executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-      approved: post2.approved ?? true,
-      factCheckPassed: post2.factCheckPassed,
-      unifiedEdited: post2.unifiedEdited,
-      ...post2.reviewerComment ? { reviewerComment: post2.reviewerComment } : {},
-      consensusStatus: "CONSENSUS",
-      proposalId: approvedProposalId,
-      roundsUsed,
-      maxRounds: config2.maxRounds,
-      deliverables: post2.deliverables,
-      steps,
-      totalDurationMs: Date.now() - startedAt
-    });
-  }
-  const reviewer = first;
-  const worker = second;
-  const reviewerLabel = firstLabel;
-  const workerLabel = secondLabel;
-  const effectiveMaxRounds = hasExecutors ? Math.max(MIN_SUPERVISE_EXEC_ROUNDS, config2.maxRounds) : config2.maxRounds;
-  let currentDraft = "";
-  let lastFixes = [];
-  let approved = false;
-  let reviewerComment = "";
-  let reviewsUsed = 0;
-  const issueLog = [];
-  const repeated = /* @__PURE__ */ new Map();
-  function stalled(fixes, phase) {
-    const key = phase + JSON.stringify([...fixes].sort());
-    const count = 1 + (repeated.get(key) ?? 0);
-    repeated.set(key, count);
-    if (input.repeatLimit && count >= input.repeatLimit) {
-      issueLog.push("Repeated review feedback. Stopped early.");
-      return true;
-    }
-    return false;
-  }
-  const preExecMaxRounds = !hasExecutors ? effectiveMaxRounds : Math.max(1, effectiveMaxRounds - 1);
-  for (let round = 1; round <= preExecMaxRounds; round++) {
-    const workerPrompt = round === 1 ? hasExecutors ? `${compactTask}
-
-\u8BF7\u4F5C\u4E3A\u65B9\u6848\u4EA7\u51FA\u8005\u63D0\u51FA\u7D27\u51D1\u7684\u6267\u884C\u65B9\u6848\uFF08\u2264240\u5B57\uFF09\uFF0C\u5C06\u63A5\u53D7 ${reviewerLabel} \u4E25\u683C\u5BA1\u67E5\u3002\u8F93\u51FA JSON\uFF1A
-{"stance":"\u6838\u5FC3\u65B9\u6848","plan":["\u6B65\u9AA41","\u6B65\u9AA42"],"risks":["\u8FB9\u754C"],"gptSubtasks":["GPT\u5B50\u4EFB\u52A1"],"geminiSubtasks":["Gemini\u5B50\u4EFB\u52A1"]}` : `${compactTask}
-
-\u8BF7\u4F5C\u4E3A\u4E3B\u5E72\u4EA7\u51FA\u8005\u76F4\u63A5\u7ED9\u51FA\u5B8C\u6574\u9AD8\u8D28\u91CF\u56DE\u7B54\uFF08\u5C06\u7531 ${reviewerLabel} \u4E25\u683C\u5BA1\u67E5\uFF09\u3002` : `${compactTask}
-
-\u4F60\u4E0A\u4E00\u7248\u4EA7\u51FA\uFF1A
-${currentDraft}
-
-\u5BA1\u67E5\u8005\uFF08${reviewerLabel}\uFF09\u6253\u56DE\u8981\u6C42\uFF1A
-- ${lastFixes.join("\n- ")}
-
-\u8BF7\u7CBE\u51C6\u9488\u5BF9\u4E0A\u8FF0\u95EE\u9898\u4FEE\u6539\u5E76\u7ED9\u51FA\u5B8C\u6574\u66F4\u65B0\u7248\u3002`;
-    const workerRes = await stage("Draft").run(
-      {
-        provider: worker.provider,
-        model: worker.slot.model,
-        effort: worker.slot.effort,
-        prompt: workerPrompt
-      },
-      readOnlyConfig,
-      ceilingConfig
-    );
-    currentDraft = workerRes.text;
-    steps.push({
-      stage: "decision",
-      provider: worker.provider,
-      model: worker.slot.model,
-      effort: worker.slot.effort,
-      role: "\u88AB\u76D1\u7763\u4EA7\u51FA\u8005 #2",
-      round,
-      durationMs: workerRes.durationMs,
-      summary: currentDraft.slice(0, 100)
-    });
-    const auditPrompt = `${compactTask}
-
-\u8BF7\u4F5C\u4E3A\u4E25\u683C\u5BA1\u67E5\u8005\uFF08#1\uFF09\u8FDB\u884C\u7B2C ${reviewsUsed + 1}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\uFF0C\u5BA1\u6838\u4E0B\u9762\u6765\u81EA ${workerLabel} \u7684\u4EA7\u51FA\uFF1A
----
-${currentDraft}
----
-\u8BF7\u4E25\u683C\u68C0\u67E5\u4E8B\u5B9E\u3001\u903B\u8F91\u6F0F\u6D1E\u3001\u8FB9\u754C\u6761\u4EF6\u548C\u5B8C\u6574\u6027\uFF0C\u53EA\u8F93\u51FA JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
-${reviewJsonSpec("\u53D1\u73B0\u7684\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09", "\u9700\u8981\u4FEE\u6539\u7684\u5177\u4F53\u8981\u6C42\uFF08PASS \u65F6\u5FC5\u987B\u662F\u7A7A\u6570\u7EC4\uFF09")}`;
-    const auditRes = await stage("Review plan").run(
-      {
-        provider: reviewer.provider,
-        model: reviewer.slot.model,
-        effort: reviewer.slot.effort,
-        prompt: auditPrompt
-      },
-      readOnlyConfig,
-      ceilingConfig
-    );
-    reviewsUsed++;
-    const verdict = parseVerdict(auditRes.text);
-    steps.push({
-      stage: "supervise_gate",
-      provider: reviewer.provider,
-      model: reviewer.slot.model,
-      effort: reviewer.slot.effort,
-      role: "\u5BA1\u67E5\u8005 #1",
-      round: reviewsUsed,
-      durationMs: auditRes.durationMs,
-      summary: `${verdict.verdict}: ${verdict.issues.join("\uFF1B") || "\u901A\u8FC7"}`
-    });
-    if (verdict.verdict === "PASS") {
-      approved = true;
-      reviewerComment = verdict.finalSummary || `${reviewerLabel} \u7B2C ${reviewsUsed} \u6B21\u5BA1\u67E5\u901A\u8FC7`;
-      break;
-    }
-    approved = false;
-    lastFixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
-    const roundNote = `\u7B2C ${reviewsUsed} \u6B21\u5BA1\u67E5 (${verdict.verdict})\uFF1A${(verdict.issues.length > 0 ? verdict.issues : lastFixes).join("\uFF1B")}`;
-    issueLog.push(roundNote);
-    reviewerComment = `${verdict.verdict === "INVALID" ? "\u5BA1\u67E5\u8F93\u51FA\u65E0\u6548" : "\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
-    if (stalled(lastFixes, "plan")) break;
-  }
-  if (!hasExecutors) {
-    const finalContent = approved ? currentDraft : `> \u26A0\uFE0F \u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u6EE1\u610F\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u6E05\u5355\uFF1A
->
-${issueLog.map((item) => `> - ${item}`).join("\n")}
-
----
-
-${currentDraft}`;
-    let outDeliverables = [
-      {
-        id: "supervise_result",
-        title: approved ? `\u76D1\u7763\u5BA1\u67E5\u901A\u8FC7\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel} \uFF5C \u4EA7\u51FA\uFF1A${workerLabel}\uFF09` : `\u76D1\u7763\u672A\u6EE1\u610F\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5 \xB7 \u9644\u95EE\u9898\u62A5\u544A\uFF09`,
-        providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
-        model: worker.slot.model,
-        effort: worker.slot.effort,
-        content: finalContent
+    const postExecApproved = isVerifyPhase && (approvedCandidateFlag === true || approvedCandidateFlag !== false && (consensusCard.plan.length === 0 || Boolean(consensusCard.finalAnswer)));
+    if (postExecApproved) {
+      agreedAndFinal = true;
+      const fa = consensusCard.finalAnswer?.trim() ?? "";
+      const isAcceptToken = /^(accept|approved|pass|done|同意|通过)\b/i.test(fa) && fa.length <= 80;
+      if (fa && !isAcceptToken && (!lastDeliverable || fa.length >= Math.min(80, lastDeliverable.length * 0.4))) {
+        lastDeliverable = fa;
       }
-    ];
-    let factCheckPassed = approved;
-    let unifiedEdited = false;
-    if (approved && worker.provider === "gpt" && qualityPolicy && needsUnifiedEditor(config2, qualityPolicy)) {
-      const post2 = await applyPostExecQuality(outDeliverables, [{ sourceTitle: workerLabel, card: parseDecisionCard(currentDraft) }], true);
-      outDeliverables = post2.deliverables;
-      factCheckPassed = post2.factCheckPassed ?? true;
-      unifiedEdited = post2.unifiedEdited;
-    }
-    return withQualityMeta({
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: "supervise",
-      executionStrategy: "none",
-      approved,
-      factCheckPassed,
-      unifiedEdited,
-      roundsUsed: reviewsUsed,
-      maxRounds: effectiveMaxRounds,
-      reviewerComment,
-      deliverables: outDeliverables,
-      steps,
-      totalDurationMs: Date.now() - startedAt
-    });
-  }
-  if (!approved) {
-    return withQualityMeta({
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: "supervise",
-      executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-      approved: false,
-      factCheckPassed: false,
-      roundsUsed: reviewsUsed,
-      maxRounds: effectiveMaxRounds,
-      reviewerComment,
-      deliverables: [
-        {
-          id: "supervise_precheck_rejected",
-          title: `\u76D1\u7763\u9884\u5BA1\u672A\u901A\u8FC7\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5DF2\u963B\u6B62\u8FDB\u5165\u6267\u884C\u5C42\uFF09`,
-          providerLabel: `${reviewerLabel} \u76D1\u7763 ${workerLabel}`,
-          model: worker.slot.model,
-          effort: worker.slot.effort,
-          content: `> \u26A0\uFE0F \u6267\u884C\u524D\u65B9\u6848\u5BA1\u67E5\u672A\u901A\u8FC7\uFF08\u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\uFF09\uFF0C\u5DF2\u963B\u65AD\u6267\u884C\u5C42\u3002
->
-${issueLog.map((item) => `> - ${item}`).join("\n")}
-
----
-
-${currentDraft}`
-        }
-      ],
-      steps,
-      totalDurationMs: Date.now() - startedAt
-    });
-  }
-  const planCard = parseDecisionCard(currentDraft);
-  const postExecMaxRounds = Math.max(1, effectiveMaxRounds - reviewsUsed);
-  let execDeliverables = [];
-  let combinedExecBody = "";
-  let revisionFeedback;
-  approved = false;
-  for (let gateRound = 1; gateRound <= postExecMaxRounds; gateRound++) {
-    execDeliverables = await runExecutorStage(
-      [{ sourceTitle: workerLabel, card: planCard }],
-      revisionFeedback
-    );
-    combinedExecBody = execDeliverables.map((d) => execDeliverables.length > 1 ? `## ${d.title}
-
-${d.content}` : d.content).join("\n\n---\n\n");
-    const finalGatePrompt = `${compactTask}
-
-\u4EE5\u4E0B\u662F\u6267\u884C\u5C42\u6839\u636E\u89C4\u5212\u751F\u6210\u7684\u4EA4\u4ED8\u4EF6\uFF0C\u8BF7\u4F5C\u4E3A\u5BA1\u67E5\u8005\uFF08#1\uFF09\u8FDB\u884C\u7B2C ${reviewsUsed + 1}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\u9A8C\u6536\uFF1A
----
-${combinedExecBody}
----
-\u53EA\u8F93\u51FA\u4E25\u683C JSON\uFF08issues \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u6570\u7EC4\uFF09\uFF1A
-${reviewJsonSpec("\u9057\u7559\u95EE\u9898\uFF08\u82E5PASS\u5FC5\u987B\u4E3A\u7A7A\u6570\u7EC4 []\uFF09", "\u4FEE\u6539\u5EFA\u8BAE\uFF08PASS \u65F6\u5FC5\u987B\u662F\u7A7A\u6570\u7EC4\uFF09")}`;
-    const gateRes = await stage("Verify output").run(
-      {
-        provider: reviewer.provider,
-        model: reviewer.slot.model,
-        effort: reviewer.slot.effort,
-        prompt: finalGatePrompt
-      },
-      readOnlyConfig,
-      ceilingConfig
-    );
-    reviewsUsed++;
-    const gateVerdict = parseVerdict(gateRes.text);
-    steps.push({
-      stage: "supervise_gate",
-      provider: reviewer.provider,
-      model: reviewer.slot.model,
-      effort: reviewer.slot.effort,
-      role: "\u6700\u7EC8\u4EA4\u4ED8\u5BA1\u67E5\u8005 #1",
-      round: reviewsUsed,
-      durationMs: gateRes.durationMs,
-      summary: `${gateVerdict.verdict}: ${gateVerdict.issues.join("\uFF1B") || "\u7EC8\u5BA1\u901A\u8FC7"}`
-    });
-    if (gateVerdict.verdict === "PASS") {
-      approved = true;
-      reviewerComment = gateVerdict.finalSummary || `${reviewerLabel} \u7B2C ${reviewsUsed} \u6B21\u7EC8\u5BA1\u901A\u8FC7`;
       break;
     }
-    approved = false;
-    lastFixes = gateVerdict.fixes.length > 0 ? gateVerdict.fixes : gateVerdict.issues;
-    const gateNote = `\u7B2C ${reviewsUsed} \u6B21\u7EC8\u5BA1 (${gateVerdict.verdict})\uFF1A${(gateVerdict.issues.length > 0 ? gateVerdict.issues : lastFixes).join("\uFF1B")}`;
-    issueLog.push(gateNote);
-    reviewerComment = `${gateVerdict.verdict === "INVALID" ? "\u7EC8\u5BA1\u8F93\u51FA\u65E0\u6548" : "\u7EC8\u5BA1\u5F85\u4FEE\u6B63"}\uFF1A${lastFixes.join("\uFF1B")}`;
-    if (stalled(lastFixes, "output")) break;
-    revisionFeedback = {
-      reviewerLabel,
-      previousOutput: combinedExecBody,
-      fixes: lastFixes,
-      round: gateRound + 1
-    };
-  }
-  if (!approved) {
-    const flagged = execDeliverables.map((d) => ({
-      ...d,
-      title: `${d.title}\uFF08\u26A0\uFE0F \u5DF2\u5B8C\u6210 ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u5BA1\u67E5\u4ECD\u672A\u6EE1\u610F\uFF09`,
-      content: `> \u26A0\uFE0F \u5BA1\u6838\u5DF2\u505C\u6B62\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21\uFF09\uFF0C\u5BA1\u67E5\u8005 **${reviewerLabel}** \u4ECD\u672A\u7ED9\u51FA PASS\uFF0C\u73B0\u8F93\u51FA\u7ED3\u679C\u5E76\u9644\u95EE\u9898\u62A5\u544A\uFF1A
->
-${issueLog.map((item) => `> - ${item}`).join("\n")}
+    const directives = [...consensusCard.plan, ...consensusCard.gptSubtasks].filter(Boolean);
+    const cPrompt = `${compactTask}${notesBlock}
 
----
-
-${d.content}`
-    }));
-    return withQualityMeta({
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: "supervise",
-      executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-      approved: false,
-      factCheckPassed: false,
-      roundsUsed: reviewsUsed,
-      maxRounds: effectiveMaxRounds,
-      reviewerComment,
-      deliverables: flagged,
-      steps,
-      totalDurationMs: Date.now() - startedAt
+Approved Joint Decision (${labelA} \xD7 ${labelB}, ${approvedProposalId}):
+${consensusCard.stance ? `Conclusion: ${consensusCard.stance}
+` : ""}${directives.length > 0 ? `Plan / Instructions:
+- ${directives.join("\n- ")}
+` : ""}${consensusCard.risks.length > 0 ? `Constraints & risks:
+- ${consensusCard.risks.join("\n- ")}
+` : ""}${lastDeliverable ? `
+Previous deliverable:
+${buildReworkExcerpt(lastDeliverable, [], 3e3)}
+` : ""}
+Execution relay protocol:
+- Execute cleanly and output your deliverable.
+- If a blocking question or design decision arises requiring ${labelA} \xD7 ${labelB} to decide, append trailer status="HANDBACK".
+- If complete, append trailer status="DONE":
+<<<BIMO_HANDOFF>>>{"status":"DONE | HANDBACK | CHECKPOINT","completed":["item"],"blocker":"","decisionNeeded":"","summary":"brief summary"}<<<END_BIMO_HANDOFF>>>`;
+    const cRes = await stage("Relay execute").run(
+      { provider: col.executor.provider, model: col.executor.model, effort: col.executor.effort, prompt: cPrompt },
+      ceilingConfig,
+      ceilingConfig
+    );
+    totalRelayTurns++;
+    const cRep = parseRelayExecutorReport(cRes.text);
+    lastExecReport = cRep;
+    if (cRep.deliverable) lastDeliverable = cRep.deliverable;
+    steps.push({
+      stage: "execution",
+      provider: col.executor.provider,
+      model: col.executor.model,
+      effort: col.executor.effort,
+      role: `Executor C (${labelC})`,
+      round: outer,
+      durationMs: cRes.durationMs,
+      summary: `${cRep.status}: ${cRep.summary.slice(0, 90)}`
     });
+    if (cRep.status === "HANDBACK") {
+      const hKey = cRep.decisionNeeded || cRep.blocker || cRep.summary;
+      if (jointAgreeBreaker(`c-handback:${hKey}`)) {
+        runWarnings.push(`Circuit breaker stopped repeated executor handback (${labelC}).`);
+        break;
+      }
+    }
   }
-  const gatedDeliverable = execDeliverables.length === 1 ? {
-    ...execDeliverables[0],
-    title: `${execDeliverables[0].title}\uFF08\u7B2C ${reviewsUsed}/${effectiveMaxRounds} \u6B21\u901A\u8FC7 ${reviewerLabel} \u7EC8\u5BA1\uFF09`
-  } : {
-    id: "supervise_gated_exec",
-    title: `\u7EC8\u5BA1\u901A\u8FC7\u4EA4\u4ED8\uFF08${reviewsUsed}/${effectiveMaxRounds} \u6B21 \xB7 \u5BA1\u67E5\uFF1A${reviewerLabel}\uFF09`,
-    providerLabel: execDeliverables.map((d) => d.providerLabel).join(" + "),
-    model: execDeliverables.map((d) => d.model).join(" + "),
-    effort: execDeliverables.map((d) => d.effort).join("/"),
-    content: combinedExecBody
+  let outItem = {
+    id: agreedAndFinal ? "collab_consensus_final" : "collab_stalled",
+    title: agreedAndFinal ? `\u534F\u4F5C\u5B8C\u6210\uFF08${labelA} \xD7 ${labelB} \u2192 ${labelC} \xB7 \u5DF2\u786E\u8BA4 ${approvedProposalId}\uFF09` : `\u534F\u4F5C\u672A\u6700\u7EC8\u786E\u8BA4\uFF08${labelA} \xD7 ${labelB} \u2192 ${labelC}\uFF09`,
+    providerLabel: `${providerName(col.decisionA.provider)} \xD7 ${providerName(col.decisionB.provider)} \u2192 ${providerName(col.executor.provider)}`,
+    model: `${col.decisionA.model} \xD7 ${col.decisionB.model} \u2192 ${col.executor.model}`,
+    effort: `${col.decisionA.effort}/${col.decisionB.effort}/${col.executor.effort}`,
+    content: lastDeliverable || consensusCard.finalAnswer || formatPlanText(consensusCard)
   };
-  const post = await applyPostExecQuality([gatedDeliverable], [{ sourceTitle: workerLabel, card: planCard }], true);
+  let unifiedEdited = false;
+  let factCheckPassed = agreedAndFinal;
+  if (agreedAndFinal) {
+    const unified = await maybeUnifyDeliverable(outItem, "collaborate");
+    outItem = unified.item;
+    unifiedEdited = unified.unifiedEdited;
+    factCheckPassed = unified.factCheckPassed;
+  }
   return withQualityMeta({
     runId,
     timestamp: Date.now(),
-    topology,
+    topology: "Dual \xB7 Collaborate (2\u21921)",
     orchestratorEnabled: true,
-    decisionMode: "supervise",
-    executionStrategy: activeExecutors.length >= 2 ? config2.executionStrategy : "single",
-    approved: post.approved ?? true,
-    factCheckPassed: post.factCheckPassed ?? true,
-    unifiedEdited: post.unifiedEdited,
-    roundsUsed: reviewsUsed,
-    maxRounds: effectiveMaxRounds,
-    reviewerComment,
-    deliverables: post.deliverables,
+    decisionMode: "collaborate",
+    executionStrategy: "single",
+    selectedDualMode,
+    approved: agreedAndFinal,
+    factCheckPassed,
+    unifiedEdited,
+    consensusStatus,
+    proposalId: approvedProposalId || void 0,
+    roundsUsed: jointCycles,
+    deliverables: [outItem],
     steps,
     totalDurationMs: Date.now() - startedAt
   });
@@ -21305,6 +21243,22 @@ function formatResultMarkdown(res) {
   } else if (res.decisionMode === "collaborate" && res.consensusStatus) {
     const badge = res.consensusStatus === "CONSENSUS" ? "\u2705 CONSENSUS" : `\u26A0\uFE0F ${res.consensusStatus}`;
     headerLines.push(`> \u534F\u4F5C\u72B6\u6001\uFF1A${badge}${roundInfo}`);
+  }
+  if (res.selectedDualMode) {
+    headerLines.push(
+      `> \u53CC\u6A21\u9009\u62E9\uFF1A\`${res.selectedDualMode.mode}\`\uFF08${res.selectedDualMode.source === "prompt_auto" ? "\u63D0\u793A\u8BCD\u81EA\u52A8\u5224\u5B9A" : "\u624B\u52A8\u9501\u5B9A"} \xB7 ${res.selectedDualMode.reason}\uFF09`
+    );
+  }
+  const relayBadges = [];
+  if (typeof res.relayTurns === "number" && res.relayTurns > 0) relayBadges.push(`\u63A5\u529B\u56DE\u5408:${res.relayTurns}`);
+  if (typeof res.interjectionsApplied === "number" && res.interjectionsApplied > 0) {
+    relayBadges.push(`\u5DF2\u5E94\u7528\u4E2D\u9014\u63D2\u8BDD:${res.interjectionsApplied}`);
+  }
+  if (relayBadges.length > 0) {
+    headerLines.push(`> \u52A8\u6001\u7F16\u6392\uFF1A${relayBadges.join(" \xB7 ")}`);
+  }
+  if (res.needsUserInput?.question) {
+    headerLines.push(`> \u2753 \u7B49\u5F85\u7528\u6237\u786E\u8BA4\uFF1A${res.needsUserInput.question}`);
   }
   if (res.autoRouteDecision) {
     headerLines.push(
@@ -21357,6 +21311,32 @@ function mergeConfig(base, override) {
     lockOrchestration: base.lockOrchestration,
     saveHistory: base.saveHistory,
     normal: { ...base.normal, ...override.normal ?? {} },
+    singleOrchestrator: {
+      planner: { ...base.singleOrchestrator.planner, ...override.singleOrchestrator?.planner ?? {} },
+      executor: { ...base.singleOrchestrator.executor, ...override.singleOrchestrator?.executor ?? {} }
+    },
+    dualOrchestrator: {
+      collaborate: {
+        decisionA: { ...base.dualOrchestrator.collaborate.decisionA, ...override.dualOrchestrator?.collaborate?.decisionA ?? {} },
+        decisionB: { ...base.dualOrchestrator.collaborate.decisionB, ...override.dualOrchestrator?.collaborate?.decisionB ?? {} },
+        executor: { ...base.dualOrchestrator.collaborate.executor, ...override.dualOrchestrator?.collaborate?.executor ?? {} }
+      },
+      compare: {
+        branchA: {
+          planner: { ...base.dualOrchestrator.compare.branchA.planner, ...override.dualOrchestrator?.compare?.branchA?.planner ?? {} },
+          executor: { ...base.dualOrchestrator.compare.branchA.executor, ...override.dualOrchestrator?.compare?.branchA?.executor ?? {} }
+        },
+        branchB: {
+          planner: { ...base.dualOrchestrator.compare.branchB.planner, ...override.dualOrchestrator?.compare?.branchB?.planner ?? {} },
+          executor: { ...base.dualOrchestrator.compare.branchB.executor, ...override.dualOrchestrator?.compare?.branchB?.executor ?? {} }
+        }
+      },
+      supervise: {
+        supervisor: { ...base.dualOrchestrator.supervise.supervisor, ...override.dualOrchestrator?.supervise?.supervisor ?? {} },
+        planner: { ...base.dualOrchestrator.supervise.planner, ...override.dualOrchestrator?.supervise?.planner ?? {} },
+        executor: { ...base.dualOrchestrator.supervise.executor, ...override.dualOrchestrator?.supervise?.executor ?? {} }
+      }
+    },
     decisionModels: {
       gpt: { ...base.decisionModels.gpt, ...override.decisionModels?.gpt ?? {} },
       gemini: { ...base.decisionModels.gemini, ...override.decisionModels?.gemini ?? {} }
@@ -21436,9 +21416,10 @@ async function runWithLimits(session, config2, task, contextBrief) {
       config: plan.config,
       repeatLimit: session.limits.repeatLimit,
       quality: session.limits,
+      drainInterjections: () => session.drainInterjections(),
       runner: { async run(req, cfg, cap) {
         const reply = await session.run(req, cfg, cap);
-        if (!/Review|Verify|Unify/.test(req.stage ?? "")) {
+        if (!/review|verify|unify|gate|plan|synthesize/i.test(req.stage ?? "")) {
           checkpoint = {
             id: "incomplete",
             title: "Incomplete draft (unapproved)",
@@ -21517,7 +21498,7 @@ function createBiMoServer(store) {
   const server = new Server(
     {
       name: "bimo",
-      version: "1.5.0"
+      version: "2.0.0"
     },
     {
       capabilities: {
@@ -21581,7 +21562,7 @@ function createBiMoServer(store) {
       tools: [
         {
           name: "app_controls",
-          description: "Workspace limits, routing presets, run status, stop and report. Panel only.",
+          description: "Workspace limits, routing presets, run status, stop, interject and report. Panel only.",
           inputSchema: { type: "object", properties: {
             action: { type: "string" },
             id: { type: "string" },
@@ -21589,7 +21570,8 @@ function createBiMoServer(store) {
             limits: { type: "object" },
             token: { type: "string" },
             digest: { type: "string" },
-            key: { type: "string" }
+            key: { type: "string" },
+            message: { type: "string" }
           }, required: ["action"] },
           _meta: { ui: { visibility: ["app"] }, "openai/widgetAccessible": true }
         },
@@ -21781,6 +21763,9 @@ function createBiMoServer(store) {
           await store.maintainHistory(scope, workspace.limits.retention, true);
         } else if (action === "reset_metrics") {
           metricsStore.reset();
+        } else if (action === "interject") {
+          if (!active || active.id !== args.id) throw new Error("Run changed. Refresh the panel.");
+          active.interject(args.message);
         } else if (action !== "status" && action !== "stop") {
           if (!active || active.id !== args.id) throw new Error("Run changed. Refresh the panel.");
           if (action === "approve") active.approve(args.token);

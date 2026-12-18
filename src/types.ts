@@ -168,12 +168,71 @@ export interface SlotConfig {
 
 export type DecisionOrder = ['gpt', 'gemini'] | ['gemini', 'gpt'];
 
+export type OrchestratorTopology = 'single' | 'dual';
+
+export type DualSelectionMode = 'auto' | DecisionMode;
+
+export interface ModelSlot {
+  provider: ProviderId;
+  model: string;
+  effort: string;
+}
+
+export interface RelayPairConfig {
+  planner: ModelSlot;
+  executor: ModelSlot;
+}
+
+export interface CollaborateConfig {
+  decisionA: ModelSlot;
+  decisionB: ModelSlot;
+  executor: ModelSlot;
+}
+
+export interface CompareConfig {
+  branchA: RelayPairConfig;
+  branchB: RelayPairConfig;
+}
+
+export interface SuperviseConfig {
+  supervisor: ModelSlot;
+  planner: ModelSlot;
+  executor: ModelSlot;
+}
+
+export interface DualOrchestratorConfig {
+  collaborate: CollaborateConfig;
+  compare: CompareConfig;
+  supervise: SuperviseConfig;
+}
+
+export const ALL_DECISION_MODEL_IDS: string[] = [
+  'gpt-6.3-astra',
+  'gpt-6.2-sol',
+  'Gemini 4 Neon',
+  'Gemini 4 Carbon',
+];
+
+export const ALL_EXECUTION_MODEL_IDS: string[] = [
+  'gpt-6.3-astra',
+  'gpt-6.2-sol',
+  'gpt-6.1-terra',
+  'gpt-6-luna',
+  'Gemini 4 Neon',
+  'Gemini 4 Carbon',
+  'Gemini 4 Hydrogen',
+];
+
 export interface OrchestratorConfig {
   active: boolean;
   orchestratorEnabled: boolean;
+  orchestratorTopology: OrchestratorTopology;
+  dualSelectionMode: DualSelectionMode;
   lockOrchestration: boolean;
   saveHistory: boolean;
   normal: NormalSelection;
+  singleOrchestrator: RelayPairConfig;
+  dualOrchestrator: DualOrchestratorConfig;
   decisionOrder: DecisionOrder;
   decisionModels: Record<ProviderId, SlotConfig>;
   decisionMode: DecisionMode;
@@ -194,12 +253,40 @@ export const MIN_SUPERVISE_EXEC_ROUNDS = 2;
 export const DEFAULT_CONFIG: OrchestratorConfig = {
   active: true,
   orchestratorEnabled: false,
+  orchestratorTopology: 'dual',
+  dualSelectionMode: 'auto',
   lockOrchestration: true,
   saveHistory: false,
   normal: {
     provider: 'gpt',
     model: 'gpt-6.3-astra',
     effort: 'medium',
+  },
+  singleOrchestrator: {
+    planner: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'medium' },
+    executor: { provider: 'gpt', model: 'gpt-6.2-sol', effort: 'high' },
+  },
+  dualOrchestrator: {
+    collaborate: {
+      decisionA: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+      decisionB: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+      executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
+    compare: {
+      branchA: {
+        planner: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+        executor: { provider: 'gpt', model: 'gpt-6.2-sol', effort: 'medium' },
+      },
+      branchB: {
+        planner: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+        executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+      },
+    },
+    supervise: {
+      supervisor: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+      planner: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+      executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    },
   },
   decisionOrder: ['gpt', 'gemini'],
   decisionModels: {
@@ -329,6 +416,16 @@ export interface OrchestrationResult {
     consistencyPassed: boolean | null;
     consistencyRepaired?: boolean;
   };
+  relayTurns?: number;
+  selectedDualMode?: {
+    mode: DecisionMode;
+    source: 'prompt_auto' | 'manual';
+    reason: string;
+  };
+  needsUserInput?: {
+    question: string;
+  };
+  interjectionsApplied?: number;
 }
 
 export interface RunRecord {
@@ -422,8 +519,117 @@ export function normalizePermissions(raw?: Partial<PermissionConfig> | null): Pe
   };
 }
 
+export function normalizeModelSlot(
+  raw: Partial<ModelSlot> | undefined | null,
+  fallback: ModelSlot,
+  role: 'decision' | 'execution',
+): ModelSlot {
+  const allowed = role === 'decision' ? ALL_DECISION_MODEL_IDS : ALL_EXECUTION_MODEL_IDS;
+  const candidateModel = typeof raw?.model === 'string' ? raw.model.trim() : '';
+  const spec = candidateModel ? MODEL_CATALOG[candidateModel] : undefined;
+  if (spec && allowed.includes(spec.id)) {
+    return {
+      provider: spec.provider,
+      model: spec.id,
+      effort: normalizeEffort(spec.id, raw?.effort ?? fallback.effort, spec.provider),
+    };
+  }
+  const fallbackSpec = MODEL_CATALOG[fallback.model] ?? getModelSpec(fallback.model, fallback.provider);
+  return {
+    provider: fallbackSpec.provider,
+    model: fallbackSpec.id,
+    effort: normalizeEffort(fallbackSpec.id, raw?.effort ?? fallback.effort, fallbackSpec.provider),
+  };
+}
+
 export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): OrchestratorConfig {
   const raw = input ?? {};
+
+  const orchestratorTopology: OrchestratorTopology =
+    raw.orchestratorTopology === 'single' ? 'single' : 'dual';
+
+  const dualSelectionMode: DualSelectionMode =
+    raw.dualSelectionMode === 'collaborate' ||
+    raw.dualSelectionMode === 'compare' ||
+    raw.dualSelectionMode === 'supervise'
+      ? raw.dualSelectionMode
+      : 'auto';
+
+  const singleOrchestrator: RelayPairConfig = {
+    planner: normalizeModelSlot(
+      raw.singleOrchestrator?.planner,
+      DEFAULT_CONFIG.singleOrchestrator.planner,
+      'decision',
+    ),
+    executor: normalizeModelSlot(
+      raw.singleOrchestrator?.executor,
+      DEFAULT_CONFIG.singleOrchestrator.executor,
+      'execution',
+    ),
+  };
+
+  const dualOrchestrator: DualOrchestratorConfig = {
+    collaborate: {
+      decisionA: normalizeModelSlot(
+        raw.dualOrchestrator?.collaborate?.decisionA,
+        DEFAULT_CONFIG.dualOrchestrator.collaborate.decisionA,
+        'decision',
+      ),
+      decisionB: normalizeModelSlot(
+        raw.dualOrchestrator?.collaborate?.decisionB,
+        DEFAULT_CONFIG.dualOrchestrator.collaborate.decisionB,
+        'decision',
+      ),
+      executor: normalizeModelSlot(
+        raw.dualOrchestrator?.collaborate?.executor,
+        DEFAULT_CONFIG.dualOrchestrator.collaborate.executor,
+        'execution',
+      ),
+    },
+    compare: {
+      branchA: {
+        planner: normalizeModelSlot(
+          raw.dualOrchestrator?.compare?.branchA?.planner,
+          DEFAULT_CONFIG.dualOrchestrator.compare.branchA.planner,
+          'decision',
+        ),
+        executor: normalizeModelSlot(
+          raw.dualOrchestrator?.compare?.branchA?.executor,
+          DEFAULT_CONFIG.dualOrchestrator.compare.branchA.executor,
+          'execution',
+        ),
+      },
+      branchB: {
+        planner: normalizeModelSlot(
+          raw.dualOrchestrator?.compare?.branchB?.planner,
+          DEFAULT_CONFIG.dualOrchestrator.compare.branchB.planner,
+          'decision',
+        ),
+        executor: normalizeModelSlot(
+          raw.dualOrchestrator?.compare?.branchB?.executor,
+          DEFAULT_CONFIG.dualOrchestrator.compare.branchB.executor,
+          'execution',
+        ),
+      },
+    },
+    supervise: {
+      supervisor: normalizeModelSlot(
+        raw.dualOrchestrator?.supervise?.supervisor,
+        DEFAULT_CONFIG.dualOrchestrator.supervise.supervisor,
+        'decision',
+      ),
+      planner: normalizeModelSlot(
+        raw.dualOrchestrator?.supervise?.planner,
+        DEFAULT_CONFIG.dualOrchestrator.supervise.planner,
+        'decision',
+      ),
+      executor: normalizeModelSlot(
+        raw.dualOrchestrator?.supervise?.executor,
+        DEFAULT_CONFIG.dualOrchestrator.supervise.executor,
+        'execution',
+      ),
+    },
+  };
 
   const normalProvider: ProviderId = raw.normal?.provider === 'gemini' ? 'gemini' : 'gpt';
   const rawNormalModel =
@@ -526,6 +732,8 @@ export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): Orc
   return {
     active,
     orchestratorEnabled,
+    orchestratorTopology,
+    dualSelectionMode,
     lockOrchestration,
     saveHistory,
     normal: {
@@ -533,6 +741,8 @@ export function normalizeConfig(input?: Partial<OrchestratorConfig> | null): Orc
       model: normalModel,
       effort: normalEffort,
     },
+    singleOrchestrator,
+    dualOrchestrator,
     decisionOrder,
     decisionModels,
     decisionMode,
@@ -641,9 +851,13 @@ export function sanitizeConfigForModel(config: OrchestratorConfig): ModelSafeCon
   return {
     active: config.active,
     orchestratorEnabled: config.orchestratorEnabled,
+    orchestratorTopology: config.orchestratorTopology,
+    dualSelectionMode: config.dualSelectionMode,
     lockOrchestration: config.lockOrchestration,
     saveHistory: config.saveHistory,
     normal: config.normal,
+    singleOrchestrator: config.singleOrchestrator,
+    dualOrchestrator: config.dualOrchestrator,
     decisionOrder: config.decisionOrder,
     decisionModels: config.decisionModels,
     decisionMode: config.decisionMode,
@@ -724,10 +938,18 @@ export function getTopologyTag(config: OrchestratorConfig): string {
     const spec = getModelSpec(config.normal.model, config.normal.provider);
     return `${spec.label} · ${config.normal.effort}`;
   }
-  const dCount = getActiveDecisionSlots(config).length;
-  const eCount = getActiveExecutionSlots(config).length;
-  const modeText = dCount >= 2 ? ` · ${MODE_LABELS[config.decisionMode]}` : '';
-  return `${dCount}→${eCount}${modeText}`;
+  if (config.orchestratorTopology === 'single') {
+    return 'Single · 1→1';
+  }
+  if (config.dualSelectionMode === 'auto') {
+    return 'Dual · Auto';
+  }
+  const topologyByMode: Record<DecisionMode, string> = {
+    collaborate: 'Dual · Collaborate (2→1)',
+    compare: 'Dual · Compare (1→1×2)',
+    supervise: 'Dual · Supervise (A 👁 B→b)',
+  };
+  return topologyByMode[config.dualSelectionMode];
 }
 
 export function summarizePermissions(
@@ -745,6 +967,10 @@ export function summarizePermissions(
   return `Perm: ${PERMISSION_LABELS[perms.preset]}${dirSuffix}`;
 }
 
+function fmtSlot(s: ModelSlot): string {
+  return `${getModelSpec(s.model, s.provider).label}(${s.effort})`;
+}
+
 export function summarizeConfig(
   config: OrchestratorConfig,
   opts?: { includeWorkingDir?: boolean },
@@ -755,33 +981,21 @@ export function summarizeConfig(
   const permDesc = summarizePermissions(config.permissions, opts);
   if (!config.orchestratorEnabled) {
     const spec = getModelSpec(config.normal.model, config.normal.provider);
-    return `Single: ${spec.label} (${config.normal.effort}) | ${permDesc}`;
+    return `Single Model: ${spec.label} (${config.normal.effort}) | ${permDesc}`;
   }
 
-  const decisions = getActiveDecisionSlots(config).map((d, idx) => {
-    const label = getModelSpec(d.slot.model, d.provider).label;
-    const roleTag =
-      config.decisionMode === 'supervise' && getActiveDecisionSlots(config).length >= 2
-        ? idx === 0
-          ? '[Review]'
-          : '[Draft]'
-        : '';
-    return `${roleTag}${label}(${d.slot.effort})`;
-  });
+  if (config.orchestratorTopology === 'single') {
+    const s = config.singleOrchestrator;
+    return `[Single · 1→1] Planner: ${fmtSlot(s.planner)} ↔ Exec: ${fmtSlot(s.executor)} | ${permDesc}`;
+  }
 
-  const executors = getActiveExecutionSlots(config).map((e) => {
-    const label = getModelSpec(e.slot.model, e.provider).label;
-    return `${label}(${e.slot.effort})`;
-  });
-
-  const modeDesc =
-    decisions.length >= 2 ? ` | ${MODE_LABELS[config.decisionMode]}(${config.maxRounds}r)` : '';
-  const execDesc =
-    executors.length === 0
-      ? ' | Exec: none'
-      : executors.length === 1
-        ? ` | Exec: ${executors[0]}`
-        : ` | Exec: ${executors.join(' + ')} (${config.executionStrategy === 'compare' ? 'Compare' : 'Split'})`;
-
-  return `[${getTopologyTag(config)}] Decision: ${decisions.join(' -> ')}${modeDesc}${execDesc} | ${permDesc}`;
+  const d = config.dualOrchestrator;
+  const routeLabel =
+    config.dualSelectionMode === 'auto'
+      ? 'Auto (prompt-routed)'
+      : MODE_LABELS[config.dualSelectionMode];
+  const col = `Collab: ${fmtSlot(d.collaborate.decisionA)} + ${fmtSlot(d.collaborate.decisionB)} → ${fmtSlot(d.collaborate.executor)}`;
+  const cmp = `Compare: (${fmtSlot(d.compare.branchA.planner)}→${fmtSlot(d.compare.branchA.executor)}) vs (${fmtSlot(d.compare.branchB.planner)}→${fmtSlot(d.compare.branchB.executor)})`;
+  const sup = `Supervise: ${fmtSlot(d.supervise.supervisor)} 👁 (${fmtSlot(d.supervise.planner)}→${fmtSlot(d.supervise.executor)})`;
+  return `[${getTopologyTag(config)}] Route: ${routeLabel} | ${col} | ${cmp} | ${sup} | ${permDesc}`;
 }

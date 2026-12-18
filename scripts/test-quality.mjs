@@ -97,34 +97,31 @@ try {
   assert.equal(exagBlocked.verdict, 'REVISE', 'unverifiedClaims must force REVISE even when verdict is PASS');
   console.log('[PASS] Severity gating & unverifiedClaims anti-exaggeration gate');
 
-  // 3. Collaborate + Split catches exaggeration in Final Output Review and rejects if unresolved
-  const collabSplitCfg = B.normalizeConfig({
+  // 3. Dual Supervise catches exaggeration in Supervise gate and halts on repeated identical blocker
+  const superviseCfg = B.normalizeConfig({
     orchestratorEnabled: true,
-    decisionMode: 'collaborate',
-    maxRounds: 2,
-    decisionOrder: ['gpt', 'gemini'],
-    executionStrategy: 'split',
-    executionModels: {
-      gpt: { enabled: true, model: 'gpt-6.1-terra', effort: 'medium' },
-      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    orchestratorTopology: 'dual',
+    dualSelectionMode: 'supervise',
+    dualOrchestrator: {
+      supervise: {
+        supervisor: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+        planner: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+        executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+      },
     },
   });
-  const exagSplitRunner = {
+  const exagSupRunner = {
     async run(req) {
-      if (req.stage === 'Draft') {
-        return { text: JSON.stringify({ stance: 's', plan: ['step1'], risks: [], gptSubtasks: ['g1'], geminiSubtasks: ['m1'] }), durationMs: 3, resolvedModel: req.model };
+      if (req.stage === 'Worker plan') {
+        if (req.prompt.includes('Current executor output:') && !req.prompt.includes('Supervisor / reviewer feedback')) {
+          return { text: JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' }), durationMs: 3, resolvedModel: req.model };
+        }
+        return { text: JSON.stringify({ action: 'EXECUTE', plan: ['draft report'], acceptanceCriteria: [], instructionForExecutor: 'summarize' }), durationMs: 3, resolvedModel: req.model };
       }
-      if (req.stage === 'Synthesize') {
-        return { text: JSON.stringify({ stance: 's', plan: ['step1'], risks: ['caveat'], gptSubtasks: ['g1'], geminiSubtasks: ['m1'] }), durationMs: 3, resolvedModel: req.model };
+      if (req.stage === 'Worker execute') {
+        return { text: 'Verified on all OSes with 100% pass.\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["draft"],"summary":"done"}<<<END_BIMO_HANDOFF>>>', durationMs: 4, resolvedModel: req.model };
       }
-      if (req.stage === 'Review proposal') {
-        const pid = req.prompt.match(/"proposalId":"([^"]+)"/)[1];
-        return { text: JSON.stringify({ proposalId: pid, agreed: true, edits: [], requiredChanges: [] }), durationMs: 3, resolvedModel: req.model };
-      }
-      if (req.stage === 'Split') {
-        return { text: req.provider === 'gemini' ? 'Verified on all OSes with 100% pass.' : 'Fact: single local smoke test only.', durationMs: 4, resolvedModel: req.model };
-      }
-      if (req.stage === 'Verify output') {
+      if (req.stage === 'Supervise gate') {
         return {
           text: JSON.stringify({
             verdict: 'REVISE',
@@ -144,39 +141,58 @@ try {
   };
   const exagRes = await B.runOrchestration({
     task: 'Summarize local plugin check',
-    config: collabSplitCfg,
-    runner: exagSplitRunner,
+    config: superviseCfg,
+    runner: exagSupRunner,
+    repeatLimit: 2,
     quality: { finalOutputReview: true, unifiedEditor: true, factVerification: true },
   });
   assert.equal(exagRes.approved, false);
   assert.equal(exagRes.factCheckPassed, false);
   assert.equal(exagRes.unifiedEdited, false);
   assert.ok(exagRes.qualityStats.exaggerationsCaught >= 2);
-  console.log('[PASS] Collaborate + Split final output review blocks overstated execution');
+  console.log('[PASS] Dual Supervise gate blocks overstated execution');
 
-  // 4. Unified Editor merges Split cleanly + Verify consistency repairs dropped facts & falls back on repeat failure
+  // 4. Dual Collaborate + Unified Editor repairs dropped facts & falls back on repeat failure
+  const collabUnifyCfg = B.normalizeConfig({
+    orchestratorEnabled: true,
+    orchestratorTopology: 'dual',
+    dualSelectionMode: 'collaborate',
+    dualOrchestrator: {
+      collaborate: {
+        decisionA: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+        decisionB: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+        executor: { provider: 'gpt', model: 'gpt-6.1-terra', effort: 'medium' },
+      },
+    },
+  });
   let repairVerifyAttempt = 0;
   const repairRunner = {
     async run(req) {
-      if (req.stage === 'Draft') {
-        return { text: JSON.stringify({ stance: 's', plan: ['step1'], risks: [], gptSubtasks: ['g1'], geminiSubtasks: ['m1'] }), durationMs: 2, resolvedModel: req.model };
+      if (req.stage === 'Relay execute') {
+        return { text: 'Clean workflow. Constraint: Windows build >= 26100 required.\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["c"],"summary":"ok"}<<<END_BIMO_HANDOFF>>>', durationMs: 2, resolvedModel: req.model };
+      }
+      const verifying = req.prompt.includes('last status=DONE');
+      if (req.stage === 'Joint plan') {
+        return {
+          text: JSON.stringify(verifying ? { stance: 'accept', plan: [], risks: [], gptSubtasks: [], finalAnswer: 'ACCEPT' } : { stance: 's', plan: ['step1'], risks: [], gptSubtasks: ['g1'] }),
+          durationMs: 2,
+          resolvedModel: req.model,
+        };
       }
       if (req.stage === 'Synthesize') {
-        return { text: JSON.stringify({ stance: 's', plan: ['step1'], risks: [], gptSubtasks: ['g1'], geminiSubtasks: ['m1'] }), durationMs: 2, resolvedModel: req.model };
+        return {
+          text: JSON.stringify(verifying ? { stance: 'verified', plan: [], gptSubtasks: [], approved: true, finalAnswer: 'ACCEPT' } : { stance: 's', plan: ['step1'], risks: [], gptSubtasks: ['g1'] }),
+          durationMs: 2,
+          resolvedModel: req.model,
+        };
       }
-      if (req.stage === 'Review proposal') {
-        const pid = req.prompt.match(/"proposalId":"([^"]+)"/)[1];
+      if (req.stage === 'Joint review') {
+        const pid = req.prompt.match(/（版本 (prop_[a-f0-9]+)）/)[1];
         return { text: JSON.stringify({ proposalId: pid, agreed: true, edits: [], requiredChanges: [] }), durationMs: 2, resolvedModel: req.model };
-      }
-      if (req.stage === 'Split') {
-        return { text: req.provider === 'gpt' ? 'Constraint: Windows build >= 26100 required.' : 'Clean summary of workflow.', durationMs: 2, resolvedModel: req.model };
-      }
-      if (req.stage === 'Verify output') {
-        return { text: JSON.stringify({ verdict: 'PASS', blockers: [], majors: [], minors: [], unverifiedClaims: [], issues: [], fixes: [] }), durationMs: 2, resolvedModel: req.model };
       }
       if (req.stage === 'Unify output') {
         return {
-          text: req.prompt.includes('遗漏事实')
+          text: req.prompt.includes('Dropped fact:')
             ? 'Unified final: Clean workflow (Constraint: Windows build >= 26100 required).'
             : 'Unified draft missing build number.',
           durationMs: 2,
@@ -209,7 +225,7 @@ try {
   };
   const unifiedRes = await B.runOrchestration({
     task: 'Explain sandbox setup',
-    config: collabSplitCfg,
+    config: collabUnifyCfg,
     runner: repairRunner,
     quality: { finalOutputReview: true, unifiedEditor: true, factVerification: true },
   });
@@ -221,7 +237,7 @@ try {
   assert.equal(unifiedRes.qualityStats.consistencyPassed, true);
   assert.equal(unifiedRes.qualityStats.consistencyRepaired, true);
 
-  // Now force Verify consistency to ALWAYS fail -> must fail safe to verified pre-edit Split content
+  // Now force Verify consistency to ALWAYS fail -> must fail safe to verified pre-edit content
   const alwaysFailConsRunner = {
     async run(req) {
       if (req.stage === 'Verify consistency') {
@@ -236,7 +252,7 @@ try {
   };
   const fallbackRes = await B.runOrchestration({
     task: 'Explain sandbox setup',
-    config: collabSplitCfg,
+    config: collabUnifyCfg,
     runner: alwaysFailConsRunner,
     quality: { finalOutputReview: true, unifiedEditor: true, factVerification: true },
   });
@@ -246,11 +262,11 @@ try {
   assert.ok((fallbackRes.warnings ?? []).some((w) => w.includes('fact-consistency check')));
   console.log('[PASS] Unified Editor merge, consistency repair, and fail-safe rollback');
 
-  // 5. Smart Auto-route (simple -> 1 call, moderate -> <=2r, complex/writable -> unchanged)
+  // 5. Smart Auto-route (simple -> 1 call, complex/writable -> unchanged)
   let autoCalls = 0;
   const autoSimple = await B.runOrchestration({
     task: '17 + 26 等于几？只返回数字',
-    config: collabSplitCfg,
+    config: collabUnifyCfg,
     runner: {
       async run(req) {
         autoCalls++;
@@ -263,8 +279,8 @@ try {
   assert.equal(autoSimple.autoRouteDecision.tier, 'simple');
   assert.ok(autoSimple.autoRouteDecision.savedCalls > 0);
   const writableCheck = B.classifyTaskComplexity('hi', undefined, {
-    ...collabSplitCfg,
-    permissions: { ...collabSplitCfg.permissions, preset: 'workspace-write', gptSandbox: 'workspace-write' },
+    ...collabUnifyCfg,
+    permissions: { ...collabUnifyCfg.permissions, preset: 'workspace-write', gptSandbox: 'workspace-write' },
   });
   assert.equal(writableCheck.tier, 'complex');
   console.log('[PASS] Smart auto-route skips redundant calls on simple Q&A and protects writable tasks');
@@ -288,15 +304,17 @@ try {
   store.saveConfig({
     active: true,
     orchestratorEnabled: true,
-    decisionMode: 'collaborate',
+    orchestratorTopology: 'dual',
+    dualSelectionMode: 'collaborate',
     permissions: { preset: 'read-only', customOverride: false, gptSandbox: 'read-only', geminiMode: 'plan-sandbox', workingDir: scopeDir },
   });
   ws.change('balanced', '', {});
   const afterBalanced = store.loadConfig();
-  assert.equal(afterBalanced.decisionMode, 'supervise');
-  assert.deepEqual(afterBalanced.decisionOrder, ['gpt', 'gemini']);
-  assert.equal(afterBalanced.executionModels.gpt.enabled, false);
-  assert.equal(afterBalanced.executionModels.gemini.enabled, false);
+  assert.equal(afterBalanced.orchestratorTopology, 'dual');
+  assert.equal(afterBalanced.dualSelectionMode, 'auto');
+  assert.equal(afterBalanced.dualOrchestrator.supervise.supervisor.provider, 'gpt');
+  assert.equal(afterBalanced.dualOrchestrator.supervise.planner.provider, 'gemini');
+  assert.equal(afterBalanced.dualOrchestrator.supervise.executor.model, 'Gemini 4 Hydrogen');
   assert.equal(afterBalanced.permissions.workingDir, scopeDir, 'Balanced preset must keep workingDir untouched');
   assert.equal(ws.limits.repeatLimit, 2);
   assert.ok(ws.limits.rubric.includes('Never exaggerate'));
@@ -314,14 +332,29 @@ try {
   assert.equal(metrics.load().runs, 0);
   console.log('[PASS] Legacy v1.4.1 Workspace compat, Balanced preset, and privacy-safe QualityMetricsStore');
 
-  // 7. Built UI HTML quality controls & 100% English check
+  // 7. Built UI HTML quality controls, v2.0.0 Native Relay controls, & 100% English check
   const appHtmlPath = path.join(process.cwd(), 'plugins', 'bimo', 'dist', 'app.html');
   const html = fs.readFileSync(appHtmlPath, 'utf8');
   assert.ok(!/[\u4e00-\u9fff]/.test(html), 'app.html must stay 100% English');
-  for (const id of ['conciseness', 'severityGate', 'autoRoute', 'gptRolePrompt', 'geminiRolePrompt', 'data-control="balanced"', 'data-control="reset_metrics"']) {
-    assert.ok(html.includes(id), `app.html missing v1.5.0 control: ${id}`);
+  for (const id of [
+    'conciseness',
+    'severityGate',
+    'autoRoute',
+    'gptRolePrompt',
+    'geminiRolePrompt',
+    'data-control="balanced"',
+    'data-control="reset_metrics"',
+    'set-orch-topology',
+    'set-dual-selection',
+    'interject-input',
+    'Unlimited (0%)',
+    'Single (1',
+    'Dual Route',
+  ]) {
+    assert.ok(html.includes(id), `app.html missing expected UI control: ${id}`);
   }
-  console.log('[PASS] app.html contains all v1.5.0 quality controls and 0 CJK characters');
+  assert.ok(/Single \(1(?:→|\\u2192)1\)/.test(html), 'app.html missing Single (1->1) label');
+  console.log('[PASS] app.html contains all v2.0.0 quality & relay controls and 0 CJK characters');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
