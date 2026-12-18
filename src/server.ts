@@ -90,6 +90,22 @@ function formatResultMarkdown(res: OrchestrationResult): string {
         : `⚠️ ${res.consensusStatus}`;
     headerLines.push(`> 协作状态：${badge}${roundInfo}`);
   }
+  if (res.selectedDualMode) {
+    headerLines.push(
+      `> 双模选择：\`${res.selectedDualMode.mode}\`（${res.selectedDualMode.source === 'prompt_auto' ? '提示词自动判定' : '手动锁定'} · ${res.selectedDualMode.reason}）`,
+    );
+  }
+  const relayBadges: string[] = [];
+  if (typeof res.relayTurns === 'number' && res.relayTurns > 0) relayBadges.push(`接力回合:${res.relayTurns}`);
+  if (typeof res.interjectionsApplied === 'number' && res.interjectionsApplied > 0) {
+    relayBadges.push(`已应用中途插话:${res.interjectionsApplied}`);
+  }
+  if (relayBadges.length > 0) {
+    headerLines.push(`> 动态编排：${relayBadges.join(' · ')}`);
+  }
+  if (res.needsUserInput?.question) {
+    headerLines.push(`> ❓ 等待用户确认：${res.needsUserInput.question}`);
+  }
   if (res.autoRouteDecision) {
     headerLines.push(
       `> 智能分流：\`${res.autoRouteDecision.tier}\` → ${res.autoRouteDecision.appliedMode}（节省约 ${res.autoRouteDecision.savedCalls} 次调用 · ${res.autoRouteDecision.reason}）`,
@@ -147,6 +163,32 @@ export function mergeConfig(
     lockOrchestration: base.lockOrchestration,
     saveHistory: base.saveHistory,
     normal: { ...base.normal, ...(override.normal ?? {}) },
+    singleOrchestrator: {
+      planner: { ...base.singleOrchestrator.planner, ...(override.singleOrchestrator?.planner ?? {}) },
+      executor: { ...base.singleOrchestrator.executor, ...(override.singleOrchestrator?.executor ?? {}) },
+    },
+    dualOrchestrator: {
+      collaborate: {
+        decisionA: { ...base.dualOrchestrator.collaborate.decisionA, ...(override.dualOrchestrator?.collaborate?.decisionA ?? {}) },
+        decisionB: { ...base.dualOrchestrator.collaborate.decisionB, ...(override.dualOrchestrator?.collaborate?.decisionB ?? {}) },
+        executor: { ...base.dualOrchestrator.collaborate.executor, ...(override.dualOrchestrator?.collaborate?.executor ?? {}) },
+      },
+      compare: {
+        branchA: {
+          planner: { ...base.dualOrchestrator.compare.branchA.planner, ...(override.dualOrchestrator?.compare?.branchA?.planner ?? {}) },
+          executor: { ...base.dualOrchestrator.compare.branchA.executor, ...(override.dualOrchestrator?.compare?.branchA?.executor ?? {}) },
+        },
+        branchB: {
+          planner: { ...base.dualOrchestrator.compare.branchB.planner, ...(override.dualOrchestrator?.compare?.branchB?.planner ?? {}) },
+          executor: { ...base.dualOrchestrator.compare.branchB.executor, ...(override.dualOrchestrator?.compare?.branchB?.executor ?? {}) },
+        },
+      },
+      supervise: {
+        supervisor: { ...base.dualOrchestrator.supervise.supervisor, ...(override.dualOrchestrator?.supervise?.supervisor ?? {}) },
+        planner: { ...base.dualOrchestrator.supervise.planner, ...(override.dualOrchestrator?.supervise?.planner ?? {}) },
+        executor: { ...base.dualOrchestrator.supervise.executor, ...(override.dualOrchestrator?.supervise?.executor ?? {}) },
+      },
+    },
     decisionModels: {
       gpt: { ...base.decisionModels.gpt, ...(override.decisionModels?.gpt ?? {}) },
       gemini: { ...base.decisionModels.gemini, ...(override.decisionModels?.gemini ?? {}) },
@@ -236,9 +278,10 @@ async function runWithLimits(session: Session, config: OrchestratorConfig, task:
       config: plan.config,
       repeatLimit: session.limits.repeatLimit,
       quality: session.limits,
+      drainInterjections: () => session.drainInterjections(),
       runner: { async run(req, cfg, cap) {
         const reply = await session.run(req, cfg, cap);
-        if (!/Review|Verify|Unify/.test(req.stage ?? '')) {
+        if (!/review|verify|unify|gate|plan|synthesize/i.test(req.stage ?? '')) {
           checkpoint = {id:'incomplete', title:'Incomplete draft (unapproved)', providerLabel:req.provider,
             model:reply.resolvedModel, effort:req.effort, content:reply.text.slice(0,16000)};
         }
@@ -311,7 +354,7 @@ export function createBiMoServer(store: ConfigStore) {
   const server = new Server(
     {
       name: 'bimo',
-      version: '1.5.0',
+      version: '2.0.0',
     },
     {
       capabilities: {
@@ -378,10 +421,11 @@ export function createBiMoServer(store: ConfigStore) {
       tools: [
         {
           name: 'app_controls',
-          description: 'Workspace limits, routing presets, run status, stop and report. Panel only.',
+          description: 'Workspace limits, routing presets, run status, stop, interject and report. Panel only.',
           inputSchema: { type: 'object', properties: {
             action: { type: 'string' }, id: { type: 'string' }, name: { type: 'string' },
             limits: { type: 'object' }, token: {type:'string'}, digest:{type:'string'}, key:{type:'string'},
+            message: { type: 'string' },
           }, required: ['action'] },
           _meta: { ui: { visibility: ['app'] }, 'openai/widgetAccessible': true },
         },
@@ -580,6 +624,9 @@ export function createBiMoServer(store: ConfigStore) {
           await store.maintainHistory(scope, workspace.limits.retention, true);
         } else if (action === 'reset_metrics') {
           metricsStore.reset();
+        } else if (action === 'interject') {
+          if (!active || active.id !== args.id) throw new Error('Run changed. Refresh the panel.');
+          active.interject(args.message);
         } else if (action !== 'status' && action !== 'stop') {
           if (!active || active.id !== args.id) throw new Error('Run changed. Refresh the panel.');
           if (action === 'approve') active.approve(args.token);

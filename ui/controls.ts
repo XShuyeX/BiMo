@@ -19,6 +19,10 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
       <span role="status" id="run-state">Ready</span>
       <button type="button" data-control="stop" hidden>Stop</button>
     </div>
+    <div id="interject-bar" class="interject-bar" hidden>
+      <input id="interject-input" maxlength="1200" placeholder="Steer active run (routed to planner)...">
+      <button type="button" data-control="interject">Interject</button>
+    </div>
     <div id="run-body" hidden>
       <progress max="1" value="0" aria-label="Call budget used"></progress>
       <div id="run-events"></div>
@@ -29,11 +33,18 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
       </div>
       <fieldset><legend>Workspace limits</legend>
         <div class="limits-grid">
-          <label>Max calls<input type="number" min="1" max="60" id="calls" required></label>
+          <label>Max calls<input type="number" min="1" max="100" id="calls" required></label>
           <label>Minutes<input type="number" min="1" max="120" id="minutes" required></label>
           <label>Quota floor %<input type="number" min="0" max="99" id="quotaFloor" required></label>
           <label>Repeated reviews<input type="number" min="0" max="10" id="repeatLimit" required></label>
           <label>Keep history (days)<input type="number" min="0" max="365" id="retention" required></label>
+        </div>
+        <div class="quota-chips">
+          <span>Quota limit:</span>
+          <button type="button" data-quota-floor="0">Unlimited (0%)</button>
+          <button type="button" data-quota-floor="10">10%</button>
+          <button type="button" data-quota-floor="20">20%</button>
+          <button type="button" data-quota-floor="30">30%</button>
         </div>
         <small>Zero days keeps the last 50 runs. A shorter retention deletes older entries on save or access. Windows protects new history for your account.</small>
         <button data-control="encrypt">Encrypt existing workspace history</button>
@@ -73,7 +84,7 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
         <label>Routing presets for this workspace</label>
         <div class="run-actions"><input id="profile-name" placeholder="New preset" maxlength="48"><button data-control="preset">Save preset</button></div>
         <div class="run-actions"><select id="profiles" aria-label="Saved presets"></select><button data-control="load">Load</button><button data-control="delete">Delete</button></div>
-        <small>Balanced sets Supervise (#1 GPT -&gt; #2 Gemini, no extra executors), 2r gate, and anti-exaggeration criteria while keeping permissions &amp; history unchanged.</small>
+        <small>Balanced enables Dual Auto-routing + Supervise (#1 GPT Astra -&gt; #2 Gemini Neon -&gt; Hydrogen) and anti-exaggeration criteria while keeping permissions &amp; history unchanged.</small>
       </fieldset>
       <div id="quality-stats">
         <div class="q-stats-head">
@@ -142,6 +153,7 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
     $('#run-state').textContent = job ? job.status + ' / ' + events.length + ' of ' + budget + ' calls' :
       'Up to ' + data.estimate + ' calls / limit ' + budget;
     $('[data-control=stop]').hidden = !job?.running;
+    $('#interject-bar').hidden = !job?.running;
     const progress = $<HTMLProgressElement>('progress');
     progress.max = budget;
     progress.value = events.length;
@@ -202,6 +214,12 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
       const args: Record<string, unknown> = { action, id: info?.session?.id, key: info?.key };
       if (action === 'approve') args.token = info?.approval?.token;
       if (action === 'apply' || action === 'undo') args.digest = info?.patch?.digest;
+      if (action === 'interject') {
+        const inp = $<HTMLInputElement>('#interject-input');
+        const message = inp.value.trim();
+        if (!message) throw new Error('Enter an instruction before interjecting.');
+        args.message = message;
+      }
       if (action === 'preset' || action === 'save') {
         args.action = 'save';
         if (action === 'preset') {
@@ -234,6 +252,7 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
       }
       delete data.report;
       paint(data, reload);
+      if (action === 'interject') $<HTMLInputElement>('#interject-input').value = '';
       if (action === 'load' || action === 'balanced') await refresh();
       if (action !== 'status') msg.textContent = action === 'stop' ? 'Stopped' : 'Done';
     } catch (e) {
@@ -244,6 +263,11 @@ export function createControls(call: Call, refresh: () => Promise<void>) {
   }
 
   box.addEventListener('click', e => {
+    const qBtn = (e.target as Element).closest<HTMLButtonElement>('[data-quota-floor]');
+    if (qBtn) {
+      $<HTMLInputElement>('#quotaFloor').value = qBtn.dataset.quotaFloor!;
+      return;
+    }
     const btn = (e.target as Element).closest<HTMLButtonElement>('[data-control]');
     if (!btn) return;
     const action = btn.dataset.control!;

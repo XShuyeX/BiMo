@@ -7,6 +7,8 @@ import {
 
 type ProviderId = 'gpt' | 'gemini';
 type DecisionMode = 'collaborate' | 'compare' | 'supervise';
+type OrchestratorTopology = 'single' | 'dual';
+type DualSelectionMode = 'auto' | DecisionMode;
 type ExecutionStrategy = 'split' | 'compare';
 type PermissionPreset = 'read-only' | 'workspace-write' | 'auto-sandbox' | 'full-access';
 type GptPermissionMode = 'read-only' | 'workspace-write' | 'approve-for-me' | 'danger-full-access';
@@ -76,15 +78,16 @@ const MODELS: Record<string, ModelSpec> = {
   },
 };
 
-const DECISION_MODEL_IDS: Record<ProviderId, string[]> = {
-  gpt: ['gpt-6.3-astra', 'gpt-6.2-sol'],
-  gemini: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
-};
-
-const EXECUTION_MODEL_IDS: Record<ProviderId, string[]> = {
-  gpt: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'],
-  gemini: ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen'],
-};
+const ALL_DECISION_IDS: string[] = ['gpt-6.3-astra', 'gpt-6.2-sol', 'Gemini 4 Neon', 'Gemini 4 Carbon'];
+const ALL_EXECUTION_IDS: string[] = [
+  'gpt-6.3-astra',
+  'gpt-6.2-sol',
+  'gpt-6.1-terra',
+  'gpt-6-luna',
+  'Gemini 4 Neon',
+  'Gemini 4 Carbon',
+  'Gemini 4 Hydrogen',
+];
 
 const PRESET_LABEL: Record<PermissionPreset, string> = {
   'read-only': 'Read-only',
@@ -92,6 +95,23 @@ const PRESET_LABEL: Record<PermissionPreset, string> = {
   'auto-sandbox': 'Auto',
   'full-access': 'Full',
 };
+
+interface ModelSlot {
+  provider: ProviderId;
+  model: string;
+  effort: string;
+}
+
+interface RelayPairConfig {
+  planner: ModelSlot;
+  executor: ModelSlot;
+}
+
+interface DualOrchestratorConfig {
+  collaborate: { decisionA: ModelSlot; decisionB: ModelSlot; executor: ModelSlot };
+  compare: { branchA: RelayPairConfig; branchB: RelayPairConfig };
+  supervise: { supervisor: ModelSlot; planner: ModelSlot; executor: ModelSlot };
+}
 
 interface SlotConfig {
   enabled: boolean;
@@ -110,9 +130,13 @@ interface PermissionConfig {
 interface OrchestratorConfig {
   active: boolean;
   orchestratorEnabled: boolean;
+  orchestratorTopology: OrchestratorTopology;
+  dualSelectionMode: DualSelectionMode;
   lockOrchestration: boolean;
   saveHistory: boolean;
   normal: { provider: ProviderId; model: string; effort: string };
+  singleOrchestrator: RelayPairConfig;
+  dualOrchestrator: DualOrchestratorConfig;
   decisionOrder: ['gpt', 'gemini'] | ['gemini', 'gpt'];
   decisionModels: Record<ProviderId, SlotConfig>;
   decisionMode: DecisionMode;
@@ -200,9 +224,37 @@ let state: PanelState = {
   config: {
     active: true,
     orchestratorEnabled: false,
+    orchestratorTopology: 'dual',
+    dualSelectionMode: 'auto',
     lockOrchestration: true,
     saveHistory: false,
     normal: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'medium' },
+    singleOrchestrator: {
+      planner: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'medium' },
+      executor: { provider: 'gpt', model: 'gpt-6.2-sol', effort: 'high' },
+    },
+    dualOrchestrator: {
+      collaborate: {
+        decisionA: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+        decisionB: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+        executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+      },
+      compare: {
+        branchA: {
+          planner: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+          executor: { provider: 'gpt', model: 'gpt-6.2-sol', effort: 'medium' },
+        },
+        branchB: {
+          planner: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+          executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+        },
+      },
+      supervise: {
+        supervisor: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+        planner: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+        executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+      },
+    },
     decisionOrder: ['gpt', 'gemini'],
     decisionModels: {
       gpt: { enabled: true, model: 'gpt-6.3-astra', effort: 'medium' },
@@ -256,7 +308,7 @@ function getSkybridge(): OpenAISkybridge | undefined {
 
 let bridgeMode: 'mcp-app' | 'skybridge' = 'mcp-app';
 
-const app = new App({ name: 'bimo', version: '1.5.0' });
+const app = new App({ name: 'bimo', version: '2.0.0' });
 
 async function callHostTool(name: string, args: Record<string, unknown>): Promise<unknown> {
   if (bridgeMode === 'skybridge') {
@@ -572,8 +624,8 @@ function renderNormalSurface(cfg: OrchestratorConfig): string {
     'normal-model',
     cfg.normal.model,
     [
-      { title: 'GPT', provider: 'gpt', modelIds: EXECUTION_MODEL_IDS.gpt },
-      { title: 'Gemini', provider: 'gemini', modelIds: EXECUTION_MODEL_IDS.gemini },
+      { title: 'GPT', provider: 'gpt', modelIds: ALL_EXECUTION_IDS.filter((id) => MODELS[id]?.provider === 'gpt') },
+      { title: 'Gemini', provider: 'gemini', modelIds: ALL_EXECUTION_IDS.filter((id) => MODELS[id]?.provider === 'gemini') },
     ],
     'select-normal-model',
   );
@@ -592,144 +644,136 @@ function renderNormalSurface(cfg: OrchestratorConfig): string {
   `;
 }
 
-function renderSlotBox(
-  group: 'decision' | 'execution',
-  provider: ProviderId,
-  slot: SlotConfig,
-  index: number,
-  cfg: OrchestratorConfig,
-): string {
-  const allowedIds =
-    group === 'decision' ? DECISION_MODEL_IDS[provider] : EXECUTION_MODEL_IDS[provider];
-  const activeDecisions = cfg.decisionOrder.filter((p) => cfg.decisionModels[p].enabled).length;
-  const isSupervise = group === 'decision' && cfg.decisionMode === 'supervise' && activeDecisions >= 2;
-  const roleTag = isSupervise ? (index === 0 ? 'Review' : 'Draft') : provider === 'gpt' ? 'GPT' : 'Gemini';
-  const targetKey = `${group}:${provider}`;
-  const menuId = `${group}-${provider}`;
+function getSlotByPath(cfg: OrchestratorConfig, slotPath: string): ModelSlot | null {
+  if (slotPath === 'single.planner') return cfg.singleOrchestrator.planner;
+  if (slotPath === 'single.executor') return cfg.singleOrchestrator.executor;
+  if (slotPath === 'dual.collaborate.decisionA') return cfg.dualOrchestrator.collaborate.decisionA;
+  if (slotPath === 'dual.collaborate.decisionB') return cfg.dualOrchestrator.collaborate.decisionB;
+  if (slotPath === 'dual.collaborate.executor') return cfg.dualOrchestrator.collaborate.executor;
+  if (slotPath === 'dual.compare.branchA.planner') return cfg.dualOrchestrator.compare.branchA.planner;
+  if (slotPath === 'dual.compare.branchA.executor') return cfg.dualOrchestrator.compare.branchA.executor;
+  if (slotPath === 'dual.compare.branchB.planner') return cfg.dualOrchestrator.compare.branchB.planner;
+  if (slotPath === 'dual.compare.branchB.executor') return cfg.dualOrchestrator.compare.branchB.executor;
+  if (slotPath === 'dual.supervise.supervisor') return cfg.dualOrchestrator.supervise.supervisor;
+  if (slotPath === 'dual.supervise.planner') return cfg.dualOrchestrator.supervise.planner;
+  if (slotPath === 'dual.supervise.executor') return cfg.dualOrchestrator.supervise.executor;
+  return null;
+}
 
+function renderRelaySlot(
+  slotPath: string,
+  roleTag: string,
+  roleType: 'decision' | 'execution',
+  slot: ModelSlot,
+): string {
+  const allowedIds = roleType === 'decision' ? ALL_DECISION_IDS : ALL_EXECUTION_IDS;
+  const groups: Array<{ title: string; provider: ProviderId; modelIds: string[] }> = [
+    {
+      title: 'GPT',
+      provider: 'gpt',
+      modelIds: allowedIds.filter((id) => MODELS[id]?.provider === 'gpt'),
+    },
+    {
+      title: 'Gemini',
+      provider: 'gemini',
+      modelIds: allowedIds.filter((id) => MODELS[id]?.provider === 'gemini'),
+    },
+  ];
   const dropdown = renderModelDropdown(
-    menuId,
+    `slot-${slotPath}`,
     slot.model,
-    [{ title: provider === 'gpt' ? 'GPT' : 'Gemini', provider, modelIds: allowedIds }],
-    'select-slot-model',
-    `data-group="${group}"`,
-    !slot.enabled,
+    groups,
+    'select-relay-model',
+    `data-slot-path="${esc(slotPath)}"`,
   );
 
   return `
-    <div class="slot-box ${slot.enabled ? '' : 'is-disabled'}">
+    <div class="slot-box">
       <div class="bar-row">
         <div class="bar-left">
-          <label class="switch" title="Enable / Disable">
-            <input
-              type="checkbox"
-              data-action="toggle-slot"
-              data-group="${group}"
-              data-provider="${provider}"
-              ${slot.enabled ? 'checked' : ''}
-            />
-            <span class="switch-track"><span class="switch-thumb"></span></span>
-          </label>
           <span class="micro-tag">${esc(roleTag)}</span>
           ${dropdown}
         </div>
-        <span class="effort-badge" data-effort-label="${esc(targetKey)}">${esc(slot.effort)}</span>
+        <span class="effort-badge" data-effort-label="${esc(slotPath)}">${esc(slot.effort)}</span>
       </div>
-      ${renderEffortSlider(targetKey, slot.model, slot.effort, !slot.enabled)}
+      ${renderEffortSlider(slotPath, slot.model, slot.effort)}
     </div>
   `;
 }
 
 function renderOrchestratorSurfaces(cfg: OrchestratorConfig): string {
-  const activeDecisions = cfg.decisionOrder.filter((p) => cfg.decisionModels[p].enabled).length;
-  const activeExecutors = (['gpt', 'gemini'] as ProviderId[]).filter(
-    (p) => cfg.executionModels[p].enabled,
-  ).length;
-  const bothExecutors = activeExecutors >= 2;
   const dimmed = cfg.active ? '' : 'dimmed';
+  const isSingle = cfg.orchestratorTopology === 'single';
 
-  return `
+  const headerBar = `
     <div class="surface ${dimmed}">
       <div class="section-top">
-        <span class="section-label">Decision</span>
-        <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
-          ${
-            activeDecisions >= 2
-              ? `
-            <div class="seg-mono">
-              <button type="button" class="seg-mono-btn ${cfg.decisionMode === 'collaborate' ? 'is-active' : ''}" data-action="set-decision-mode" data-mode="collaborate" title="Collaborate">${ICONS.collab}<span>Collaborate</span></button>
-              <button type="button" class="seg-mono-btn ${cfg.decisionMode === 'compare' ? 'is-active' : ''}" data-action="set-decision-mode" data-mode="compare" title="Compare">${ICONS.compare}<span>Compare</span></button>
-              <button type="button" class="seg-mono-btn ${cfg.decisionMode === 'supervise' ? 'is-active' : ''}" data-action="set-decision-mode" data-mode="supervise" title="Supervise">${ICONS.supervise}<span>Supervise</span></button>
-            </div>
-            ${
-              cfg.decisionMode !== 'compare'
-                ? (() => {
-                    const minRounds = cfg.decisionMode === 'supervise' && activeExecutors > 0 ? 2 : 1;
-                    const presets = minRounds === 2 ? [2, 3, 5] : [1, 2, 3, 5];
-                    const shownRounds = Math.max(minRounds, cfg.maxRounds);
-                    return `
-              <div class="seg-mono" title="Review rounds (${minRounds}-10)">
-                ${presets
-                  .map(
-                    (n) =>
-                      `<button type="button" class="seg-mono-btn ${shownRounds === n ? 'is-active' : ''}" data-action="set-max-rounds" data-rounds="${n}">${n}r</button>`,
-                  )
-                  .join('')}
-                <label class="rounds-custom ${!presets.includes(shownRounds) ? 'is-active' : ''}" title="Custom review rounds (${minRounds}-10)">
-                  <input
-                    type="number"
-                    class="rounds-input"
-                    min="${minRounds}"
-                    max="10"
-                    step="1"
-                    value="${shownRounds}"
-                    data-action="set-custom-rounds"
-                    aria-label="Custom review rounds"
-                  />
-                  <span>r</span>
-                </label>
-              </div>
-            `;
-                  })()
-                : ''
-            }
-          `
-              : ''
-          }
-          <button type="button" class="icon-btn" data-action="swap-decision-order" title="Swap decision order">${ICONS.swap}</button>
+        <span class="section-label">Orchestrator Topology</span>
+        <div class="seg-mono">
+          <button type="button" class="seg-mono-btn ${isSingle ? 'is-active' : ''}" data-action="set-orch-topology" data-topology="single">Single (1→1)</button>
+          <button type="button" class="seg-mono-btn ${!isSingle ? 'is-active' : ''}" data-action="set-orch-topology" data-topology="dual">Dual</button>
         </div>
       </div>
-      <div class="slot-stack">
-        ${cfg.decisionOrder
-          .map((p, idx) => renderSlotBox('decision', p, cfg.decisionModels[p], idx, cfg))
-          .join('')}
-      </div>
-    </div>
-
-    <div class="surface ${dimmed}">
-      <div class="section-top">
-        <div style="display:flex;align-items:center;gap:6px;">
-          <span class="section-label">Execution</span>
-          <span class="micro-tag">${activeDecisions}→${activeExecutors}</span>
-        </div>
-        ${
-          bothExecutors
-            ? `
-          <div class="seg-mono">
-            <button type="button" class="seg-mono-btn ${cfg.executionStrategy === 'split' ? 'is-active' : ''}" data-action="set-exec-strategy" data-strategy="split">Split</button>
-            <button type="button" class="seg-mono-btn ${cfg.executionStrategy === 'compare' ? 'is-active' : ''}" data-action="set-exec-strategy" data-strategy="compare">Compare</button>
+      ${
+        isSingle
+          ? `
+        <div class="relay-pair-grid">
+          <div class="dual-subhead">
+            <span>Native Relay (unbounded Planner ↔ Executor handback)</span>
+            <span class="micro-tag">Any model calls any model</span>
           </div>
-        `
-            : ''
-        }
-      </div>
-      <div class="slot-stack">
-        ${(['gpt', 'gemini'] as ProviderId[])
-          .map((p, idx) => renderSlotBox('execution', p, cfg.executionModels[p], idx, cfg))
-          .join('')}
-      </div>
+          ${renderRelaySlot('single.planner', 'Planner', 'decision', cfg.singleOrchestrator.planner)}
+          ${renderRelaySlot('single.executor', 'Executor', 'execution', cfg.singleOrchestrator.executor)}
+        </div>
+      `
+          : `
+        <div class="section-top" style="margin-top:4px;">
+          <span class="section-label">Dual Route</span>
+          <div class="seg-mono">
+            <button type="button" class="seg-mono-btn ${cfg.dualSelectionMode === 'auto' ? 'is-active' : ''}" data-action="set-dual-selection" data-selection="auto" title="Pick Collaborate, Compare, or Supervise automatically from prompt">Auto</button>
+            <button type="button" class="seg-mono-btn ${cfg.dualSelectionMode === 'collaborate' ? 'is-active' : ''}" data-action="set-dual-selection" data-selection="collaborate">${ICONS.collab}<span>Collaborate</span></button>
+            <button type="button" class="seg-mono-btn ${cfg.dualSelectionMode === 'compare' ? 'is-active' : ''}" data-action="set-dual-selection" data-selection="compare">${ICONS.compare}<span>Compare</span></button>
+            <button type="button" class="seg-mono-btn ${cfg.dualSelectionMode === 'supervise' ? 'is-active' : ''}" data-action="set-dual-selection" data-selection="supervise">${ICONS.supervise}<span>Supervise</span></button>
+          </div>
+        </div>
+        <div class="slot-stack" style="margin-top:6px;">
+          <div class="dual-mode-card ${cfg.dualSelectionMode === 'collaborate' ? 'is-focused' : ''}">
+            <div class="dual-subhead">
+              <span>${ICONS.collab} Collaborate (A + B ↔ C · no round limit)</span>
+              <span class="micro-tag">2→1 Relay</span>
+            </div>
+            ${renderRelaySlot('dual.collaborate.decisionA', 'Decision A', 'decision', cfg.dualOrchestrator.collaborate.decisionA)}
+            ${renderRelaySlot('dual.collaborate.decisionB', 'Decision B', 'decision', cfg.dualOrchestrator.collaborate.decisionB)}
+            ${renderRelaySlot('dual.collaborate.executor', 'Executor C', 'execution', cfg.dualOrchestrator.collaborate.executor)}
+          </div>
+
+          <div class="dual-mode-card ${cfg.dualSelectionMode === 'compare' ? 'is-focused' : ''}">
+            <div class="dual-subhead">
+              <span>${ICONS.compare} Compare (A→a vs B→b · isolated · no round limit)</span>
+              <span class="micro-tag">2 Outputs</span>
+            </div>
+            ${renderRelaySlot('dual.compare.branchA.planner', 'Branch A Plan', 'decision', cfg.dualOrchestrator.compare.branchA.planner)}
+            ${renderRelaySlot('dual.compare.branchA.executor', 'Branch A Exec', 'execution', cfg.dualOrchestrator.compare.branchA.executor)}
+            ${renderRelaySlot('dual.compare.branchB.planner', 'Branch B Plan', 'decision', cfg.dualOrchestrator.compare.branchB.planner)}
+            ${renderRelaySlot('dual.compare.branchB.executor', 'Branch B Exec', 'execution', cfg.dualOrchestrator.compare.branchB.executor)}
+          </div>
+
+          <div class="dual-mode-card ${cfg.dualSelectionMode === 'supervise' ? 'is-focused' : ''}">
+            <div class="dual-subhead">
+              <span>${ICONS.supervise} Supervise (A audits B→b · no round limit)</span>
+              <span class="micro-tag">1 Audited Output</span>
+            </div>
+            ${renderRelaySlot('dual.supervise.supervisor', 'Supervisor A', 'decision', cfg.dualOrchestrator.supervise.supervisor)}
+            ${renderRelaySlot('dual.supervise.planner', 'Planner B', 'decision', cfg.dualOrchestrator.supervise.planner)}
+            ${renderRelaySlot('dual.supervise.executor', 'Executor b', 'execution', cfg.dualOrchestrator.supervise.executor)}
+          </div>
+        </div>
+      `
+      }
     </div>
   `;
+
+  return headerBar;
 }
 
 function renderRunnerAndHistory(): string {
@@ -949,7 +993,9 @@ async function syncHostContext(): Promise<void> {
     }
     const safeDirFlag = state.config.permissions.workingDir ? ' (custom workspace)' : '';
     const modeLabel = state.config.orchestratorEnabled
-      ? `${state.config.decisionMode}`
+      ? state.config.orchestratorTopology === 'single'
+        ? `Single (${state.config.singleOrchestrator.planner.model} -> ${state.config.singleOrchestrator.executor.model})`
+        : `Dual (${state.config.dualSelectionMode})`
       : `${state.config.normal.model} (${state.config.normal.effort})`;
     const directive = `BiMo routing: ${modeLabel} | Perm: ${state.config.permissions.preset}${safeDirFlag}\nRun via bimo run_orchestration (pass concise brief <=300 chars only, never full history).`;
     await app.updateModelContext({
@@ -1071,13 +1117,18 @@ function getMinAllowedRounds(cfg: OrchestratorConfig): number {
 function setEffortInState(target: string, effort: string): void {
   if (target === 'normal') {
     state.config.normal.effort = effort;
-  } else {
-    const [group, provider] = target.split(':') as ['decision' | 'execution', ProviderId];
-    if (group === 'decision') {
-      state.config.decisionModels[provider].effort = effort;
-    } else {
-      state.config.executionModels[provider].effort = effort;
-    }
+    return;
+  }
+  const relaySlot = getSlotByPath(state.config, target);
+  if (relaySlot) {
+    relaySlot.effort = effort;
+    return;
+  }
+  const [group, provider] = target.split(':') as ['decision' | 'execution', ProviderId];
+  if (group === 'decision') {
+    state.config.decisionModels[provider].effort = effort;
+  } else if (group === 'execution') {
+    state.config.executionModels[provider].effort = effort;
   }
 }
 
@@ -1275,19 +1326,33 @@ function bindEvents(): void {
       return;
     }
 
-    if (action === 'select-slot-model') {
-      const group = btn.dataset.group as 'decision' | 'execution';
+    if (action === 'select-relay-model') {
+      const slotPath = btn.dataset.slotPath!;
       const provider = btn.dataset.provider as ProviderId;
       const newModel = btn.dataset.model!;
       const spec = MODELS[newModel];
-      const slot =
-        group === 'decision'
-          ? state.config.decisionModels[provider]
-          : state.config.executionModels[provider];
-      slot.model = newModel;
-      if (spec && !spec.efforts.includes(slot.effort)) {
-        slot.effort = spec.defaultEffort;
+      const slot = getSlotByPath(state.config, slotPath);
+      if (slot) {
+        slot.provider = provider;
+        slot.model = newModel;
+        if (spec && !spec.efforts.includes(slot.effort)) {
+          slot.effort = spec.defaultEffort;
+        }
       }
+      openMenuId = null;
+      await persistAndSync();
+      return;
+    }
+
+    if (action === 'set-orch-topology') {
+      state.config.orchestratorTopology = btn.dataset.topology as OrchestratorTopology;
+      openMenuId = null;
+      await persistAndSync();
+      return;
+    }
+
+    if (action === 'set-dual-selection') {
+      state.config.dualSelectionMode = btn.dataset.selection as DualSelectionMode;
       openMenuId = null;
       await persistAndSync();
       return;

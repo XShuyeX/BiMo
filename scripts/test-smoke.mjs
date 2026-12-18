@@ -189,41 +189,65 @@ async function testOrchestratorModes() {
   assert.equal(outNormal.deliverables.length, 1);
   assert.equal(outNormal.deliverables[0].content, 'normal:gpt-6.3-astra:ultra');
 
-  // 1.5 Review round bounds (1..10)
-  assert.equal(normalizeConfig({ maxRounds: 0 }).maxRounds, 1);
-  assert.equal(normalizeConfig({ maxRounds: 5 }).maxRounds, 5);
-  assert.equal(normalizeConfig({ maxRounds: 99 }).maxRounds, 10);
-
-  // 2. Collaborate (2 decisions -> 1 executor, agreed on review round 1)
-  const collabCfg = normalizeConfig({
+  // 1.5 Native Relay topology tags & single 1->1 relay
+  const singleCfg = normalizeConfig({
     orchestratorEnabled: true,
-    decisionOrder: ['gpt', 'gemini'],
-    decisionModels: {
-      gpt: { enabled: true, model: 'gpt-6.3-astra', effort: 'medium' },
-      gemini: { enabled: true, model: 'Gemini 4 Carbon', effort: 'high' },
-    },
-    decisionMode: 'collaborate',
-    maxRounds: 2,
-    executionModels: {
-      gpt: { enabled: false, model: 'gpt-6.1-terra', effort: 'medium' },
-      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    orchestratorTopology: 'single',
+    singleOrchestrator: {
+      planner: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'medium' },
+      executor: { provider: 'gpt', model: 'gpt-6.2-sol', effort: 'high' },
     },
   });
-  assert.equal(getTopologyTag(collabCfg), '2→1 · Collaborate');
+  assert.equal(getTopologyTag(singleCfg), 'Single · 1→1');
+  let singleTurns = 0;
+  const rSingle = createMockRunner((req) => {
+    singleTurns++;
+    if (req.stage === 'Relay plan') {
+      if (req.prompt.includes('Current executor output:')) {
+        return JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' });
+      }
+      return JSON.stringify({ action: 'EXECUTE', plan: ['implement step'], acceptanceCriteria: [], instructionForExecutor: 'run sol high' });
+    }
+    if (req.stage === 'Relay execute') {
+      assert.equal(req.model, 'gpt-6.2-sol');
+      assert.equal(req.effort, 'high');
+      return 'single-sol-deliverable\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["step"],"summary":"ok"}<<<END_BIMO_HANDOFF>>>';
+    }
+    throw new Error(`Unexpected single stage ${req.stage}`);
+  });
+  const outSingle = await runOrchestration({ task: 'single relay check', config: singleCfg, runner: rSingle });
+  assert.equal(outSingle.approved, true);
+  assert.equal(outSingle.deliverables.length, 1);
+  assert.equal(outSingle.deliverables[0].content, 'single-sol-deliverable');
+  assert.equal(singleTurns, 3);
+
+  // 2. Dual Collaborate (A+B jointly plan <-> C single executor, unbounded)
+  const collabCfg = normalizeConfig({
+    orchestratorEnabled: true,
+    orchestratorTopology: 'dual',
+    dualSelectionMode: 'collaborate',
+    dualOrchestrator: {
+      collaborate: {
+        decisionA: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'medium' },
+        decisionB: { provider: 'gemini', model: 'Gemini 4 Carbon', effort: 'high' },
+        executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+      },
+    },
+  });
+  assert.equal(getTopologyTag(collabCfg), 'Dual · Collaborate (2→1)');
   const rCollab = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') {
-      return 'exec-hydrogen-final';
+    if (req.stage === 'Relay execute') {
+      return 'exec-hydrogen-final\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["all"],"summary":"done"}<<<END_BIMO_HANDOFF>>>';
     }
-    if (req.prompt.includes('生成单一统一候选方案')) {
-      return JSON.stringify({
-        stance: 'unified-candidate',
-        mergedPlan: ['stepA', 'stepB'],
-        gptSubtasks: ['g1'],
-        geminiSubtasks: ['m1'],
-        finalAnswer: 'candidate-summary',
-      });
+    const verifying = req.prompt.includes('last status=DONE');
+    if (req.stage === 'Synthesize') {
+      return JSON.stringify(
+        verifying
+          ? { stance: 'verified', plan: [], gptSubtasks: [], approved: true, finalAnswer: 'ACCEPT' }
+          : { stance: 'unified-candidate', plan: ['stepA', 'stepB'], gptSubtasks: ['g1'] },
+      );
     }
-    if (req.prompt.includes('请审核下方同一份候选方案')) {
+    if (req.stage === 'Joint review') {
       const pidMatch = req.prompt.match(/（版本 (prop_[a-f0-9]+)）/);
       return JSON.stringify({
         proposalId: pidMatch ? pidMatch[1] : '',
@@ -232,13 +256,11 @@ async function testOrchestratorModes() {
         requiredChanges: [],
       });
     }
-    return JSON.stringify({
-      stance: `${req.provider}-stance`,
-      plan: ['p1'],
-      risks: ['r1'],
-      gptSubtasks: ['g1'],
-      geminiSubtasks: ['m1'],
-    });
+    return JSON.stringify(
+      verifying
+        ? { stance: 'accept', plan: [], risks: [], gptSubtasks: [], finalAnswer: 'ACCEPT' }
+        : { stance: `${req.provider}-stance`, plan: ['p1'], risks: ['r1'], gptSubtasks: ['g1'] },
+    );
   });
   const outCollab = await runOrchestration({
     task: '设计旅行清单',
@@ -246,32 +268,44 @@ async function testOrchestratorModes() {
     config: collabCfg,
     runner: rCollab,
   });
+  assert.equal(outCollab.approved, true);
   assert.equal(outCollab.deliverables.length, 1);
   assert.equal(outCollab.deliverables[0].content, 'exec-hydrogen-final');
 
-  // 3. Supervise (#1 Reviewer, #2 Worker) + order swap + REVISE -> PASS
+  // 3. Dual Supervise (A audits B<->b) with REVISE -> rework -> PASS
   const supCfg = normalizeConfig({
     orchestratorEnabled: true,
-    decisionOrder: ['gemini', 'gpt'],
-    decisionMode: 'supervise',
-    maxRounds: 2,
-    executionModels: {
-      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
-      gemini: { enabled: false, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    orchestratorTopology: 'dual',
+    dualSelectionMode: 'supervise',
+    dualOrchestrator: {
+      supervise: {
+        supervisor: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+        planner: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'medium' },
+        executor: { provider: 'gpt', model: 'gpt-6.2-sol', effort: 'high' },
+      },
     },
   });
   let workerDraftCount = 0;
   let auditCount = 0;
   const rSup = createMockRunner((req) => {
-    if (req.provider === 'gpt') {
+    if (req.stage === 'Worker plan') {
+      if (req.prompt.includes('Current executor output:') && !req.prompt.includes('Supervisor / reviewer feedback')) {
+        return JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' });
+      }
+      return JSON.stringify({ action: 'EXECUTE', plan: ['draft clause'], acceptanceCriteria: [], instructionForExecutor: 'write clause' });
+    }
+    if (req.stage === 'Worker execute') {
       workerDraftCount++;
-      return `gpt-draft-v${workerDraftCount}`;
+      return `gpt-draft-v${workerDraftCount}\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["draft"],"summary":"v"}<<<END_BIMO_HANDOFF>>>`;
     }
-    auditCount++;
-    if (auditCount === 1) {
-      return JSON.stringify({ verdict: 'REVISE', issues: ['缺边界'], fixes: ['补边界'] });
+    if (req.stage === 'Supervise gate') {
+      auditCount++;
+      if (auditCount === 1) {
+        return JSON.stringify({ verdict: 'REVISE', issues: ['缺边界'], fixes: ['补边界'] });
+      }
+      return JSON.stringify({ verdict: 'PASS', issues: [], fixes: [], finalSummary: '已补全边界' });
     }
-    return JSON.stringify({ verdict: 'PASS', issues: [], fixes: [], finalSummary: '已补全边界' });
+    throw new Error(`Unexpected sup stage ${req.stage}`);
   });
   const outSup = await runOrchestration({ task: '写严谨条款', config: supCfg, runner: rSup });
   assert.equal(outSup.approved, true);
@@ -511,285 +545,214 @@ async function testSecurityAndPrivacyHardening() {
   assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true, edits: [] })).valid, false, 'Empty agreed without mergedPlan/finalAnswer must fail');
   assert.equal(parseCollaborateRound2(JSON.stringify({ agreed: true, edits: [], mergedPlan: ['step1'] })).agreed, true);
 
-  // P0-3: Collaborate shared-proposal review rounds (1..10 rounds)
+  // P0-3: Collaborate shared-proposal consensus & circuit-breaker tests
   const extractPid = (prompt) => (prompt.match(/（版本 (prop_[a-f0-9]+)）/)?.[1] ?? '');
 
-  // 1-round agree -> CONSENSUS, approved=true, executor runs
-  const collab1AgreeCfg = normalizeConfig({
+  // Collaborate agree -> C executes -> A+B verify PASS -> CONSENSUS, approved=true
+  const collabDualCfg = normalizeConfig({
     orchestratorEnabled: true,
-    decisionOrder: ['gpt', 'gemini'],
-    decisionMode: 'collaborate',
-    maxRounds: 1,
-    executionModels: {
-      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
-      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    orchestratorTopology: 'dual',
+    dualSelectionMode: 'collaborate',
+    dualOrchestrator: {
+      collaborate: {
+        decisionA: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'medium' },
+        decisionB: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+        executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+      },
     },
   });
-  let collab1AgreeExecRan = false;
-  const rCollab1Agree = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') {
-      collab1AgreeExecRan = true;
-      return 'exec-r1-agreed';
+  let collabAgreeExecRan = false;
+  const rCollabAgree = createMockRunner((req) => {
+    if (req.stage === 'Relay execute') {
+      collabAgreeExecRan = true;
+      return 'exec-r1-agreed\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["c1"],"summary":"ok"}<<<END_BIMO_HANDOFF>>>';
     }
-    if (req.prompt.includes('生成单一统一候选方案')) {
-      return JSON.stringify({ stance: 'merged', mergedPlan: ['p1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    const verifying = req.prompt.includes('last status=DONE');
+    if (req.stage === 'Synthesize') {
+      return JSON.stringify(
+        verifying
+          ? { stance: 'verified', plan: [], gptSubtasks: [], approved: true, finalAnswer: 'ACCEPT' }
+          : { stance: 'merged', plan: ['p1'], gptSubtasks: ['x'] },
+      );
     }
-    if (req.prompt.includes('请审核下方同一份候选方案')) {
+    if (req.stage === 'Joint review') {
       return JSON.stringify({ proposalId: extractPid(req.prompt), agreed: true, edits: [], requiredChanges: [] });
     }
-    return JSON.stringify({ stance: `${req.provider}-r1`, plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+    return JSON.stringify(
+      verifying
+        ? { stance: 'ok', plan: [], risks: [], gptSubtasks: [], finalAnswer: 'ACCEPT' }
+        : { stance: `${req.provider}-r1`, plan: ['step1'], risks: [], gptSubtasks: ['x'] },
+    );
   });
-  const outCollab1Agree = await runOrchestration({ task: 'r1 agree test', config: collab1AgreeCfg, runner: rCollab1Agree });
-  assert.equal(outCollab1Agree.consensusStatus, 'CONSENSUS');
-  assert.equal(outCollab1Agree.approved, true);
-  assert.ok(outCollab1Agree.proposalId && outCollab1Agree.proposalId.startsWith('prop_'));
-  assert.equal(outCollab1Agree.roundsUsed, 1);
-  assert.equal(outCollab1Agree.maxRounds, 1);
-  assert.equal(collab1AgreeExecRan, true);
+  const outCollabAgree = await runOrchestration({ task: 'collab agree test', config: collabDualCfg, runner: rCollabAgree });
+  assert.equal(outCollabAgree.consensusStatus, 'CONSENSUS');
+  assert.equal(outCollabAgree.approved, true);
+  assert.ok(outCollabAgree.proposalId && outCollabAgree.proposalId.startsWith('prop_'));
+  assert.equal(collabAgreeExecRan, true);
 
-  // 1-round disagree -> DISAGREEMENT & halts execution
-  let collab1DisagreeExecRan = false;
-  const rCollab1Disagree = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') collab1DisagreeExecRan = true;
-    if (req.prompt.includes('生成单一统一候选方案')) {
-      return JSON.stringify({ stance: 'merged', mergedPlan: ['step1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+  // Repeated disagreement -> repeatLimit stops consensus loop -> DISAGREEMENT & halts Executor C
+  let collabDisagreeExecRan = false;
+  const rCollabDisagree = createMockRunner((req) => {
+    if (req.stage === 'Relay execute') collabDisagreeExecRan = true;
+    if (req.stage === 'Synthesize') {
+      return JSON.stringify({ stance: 'merged', plan: ['step1'], gptSubtasks: ['x'] });
     }
-    if (req.prompt.includes('请审核下方同一份候选方案')) {
+    if (req.stage === 'Joint review') {
       return JSON.stringify({ proposalId: extractPid(req.prompt), agreed: false, edits: ['not ready'], requiredChanges: ['missing rollback'] });
     }
-    return JSON.stringify({ stance: `${req.provider}-r1`, plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+    return JSON.stringify({ stance: `${req.provider}-r1`, plan: ['step1'], risks: [], gptSubtasks: ['x'] });
   });
-  const outCollab1Disagree = await runOrchestration({ task: 'r1 disagree test', config: collab1AgreeCfg, runner: rCollab1Disagree });
-  assert.equal(outCollab1Disagree.consensusStatus, 'DISAGREEMENT');
-  assert.equal(outCollab1Disagree.approved, false);
-  assert.equal(outCollab1Disagree.roundsUsed, 1);
-  assert.equal(collab1DisagreeExecRan, false, 'Collaborate disagreement must not invoke executor');
+  const outCollabDisagree = await runOrchestration({
+    task: 'disagree breaker test',
+    config: collabDualCfg,
+    runner: rCollabDisagree,
+    repeatLimit: 2,
+  });
+  assert.equal(outCollabDisagree.consensusStatus, 'DISAGREEMENT');
+  assert.equal(outCollabDisagree.approved, false);
+  assert.equal(outCollabDisagree.roundsUsed, 2);
+  assert.equal(collabDisagreeExecRan, false, 'Collaborate disagreement must not invoke executor');
 
-  // 5-round early convergence on review round 3 -> roundsUsed=3, CONSENSUS, approved=true
-  const collab5Cfg = normalizeConfig({
-    orchestratorEnabled: true,
-    decisionOrder: ['gpt', 'gemini'],
-    decisionMode: 'collaborate',
-    maxRounds: 5,
-    executionModels: {
-      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
-      gemini: { enabled: false, model: 'Gemini 4 Hydrogen', effort: 'medium' },
-    },
-  });
-  let collab5RoundCounter = 0;
-  const rCollab5Early = createMockRunner((req) => {
-    if (req.prompt.includes('生成单一统一候选方案')) {
-      const rm = req.prompt.match(/生成单一统一候选方案 V(\d+)/);
-      const rNum = rm ? Number(rm[1]) : 1;
-      return JSON.stringify({ stance: `merged-r${rNum}`, mergedPlan: [`plan-r${rNum}`], gptSubtasks: [], geminiSubtasks: [], finalAnswer: `consensus-at-round-${rNum}` });
+  // Unbounded Collaborate resolves when agreement arrives on joint synthesis 3 -> CONSENSUS, approved=true
+  let synthCount = 0;
+  let reviewAttempt = 0;
+  const rCollabConverge3 = createMockRunner((req) => {
+    if (req.stage === 'Relay execute') {
+      return 'exec-converged-v3\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["c"],"summary":"done"}<<<END_BIMO_HANDOFF>>>';
     }
-    const m = req.prompt.match(/第 (\d+)\/5 次互审/);
-    if (m) {
-      const round = Number(m[1]);
-      collab5RoundCounter = Math.max(collab5RoundCounter, round);
-      const agreed = round >= 3;
+    const verifying = req.prompt.includes('last status=DONE');
+    if (req.stage === 'Synthesize') {
+      synthCount++;
+      return JSON.stringify(
+        verifying
+          ? { stance: 'verified', plan: [], gptSubtasks: [], approved: true, finalAnswer: 'ACCEPT' }
+          : { stance: `merged-v${synthCount}`, plan: [`plan-v${synthCount}`], gptSubtasks: ['exec'] },
+      );
+    }
+    if (req.stage === 'Joint review') {
+      if (verifying) {
+        return JSON.stringify({ proposalId: extractPid(req.prompt), agreed: true, edits: [], requiredChanges: [] });
+      }
+      const attempt = Math.ceil(++reviewAttempt / 2);
+      const agreed = attempt >= 3;
       return JSON.stringify({
         proposalId: extractPid(req.prompt),
         agreed,
-        edits: agreed ? [] : [`diff-r${round}`],
-        requiredChanges: agreed ? [] : [`fix-r${round}`],
+        edits: agreed ? [] : [`diff-r${attempt}`],
+        requiredChanges: agreed ? [] : [`fix-r${attempt}`],
       });
     }
-    return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: [], finalAnswer: 'draft' });
+    return JSON.stringify(
+      verifying
+        ? { stance: 'ok', plan: [], risks: [], gptSubtasks: [], finalAnswer: 'ACCEPT' }
+        : { stance: 's', plan: ['p'], risks: [], gptSubtasks: ['exec'] },
+    );
   });
-  const outCollab5Early = await runOrchestration({ task: '5r early exit', config: collab5Cfg, runner: rCollab5Early });
-  assert.equal(outCollab5Early.consensusStatus, 'CONSENSUS');
-  assert.equal(outCollab5Early.approved, true);
-  assert.equal(outCollab5Early.roundsUsed, 3);
-  assert.equal(outCollab5Early.maxRounds, 5);
-  assert.equal(collab5RoundCounter, 3, 'Must stop early at review round 3 instead of running 5 rounds');
-
-  // 5-round exhausted disagreement -> roundsUsed=5, DISAGREEMENT, approved=false, reports divergence & halts writable exec
-  const collab5ExecCfg = normalizeConfig({
-    orchestratorEnabled: true,
-    decisionOrder: ['gpt', 'gemini'],
-    decisionMode: 'collaborate',
-    maxRounds: 5,
-    executionModels: {
-      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
-      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
-    },
+  const outCollabConverge3 = await runOrchestration({
+    task: 'converge on 3rd review',
+    config: collabDualCfg,
+    runner: rCollabConverge3,
+    repeatLimit: 5,
   });
-  let collab5ExecRan = false;
-  const rCollab5Exhaust = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') collab5ExecRan = true;
-    if (req.prompt.includes('生成单一统一候选方案')) {
-      return JSON.stringify({ stance: 'merged', mergedPlan: ['p-candidate'], gptSubtasks: [], geminiSubtasks: ['x'] });
-    }
-    const m = req.prompt.match(/第 (\d+)\/5 次互审/);
-    if (m) {
-      return JSON.stringify({
-        proposalId: extractPid(req.prompt),
-        agreed: req.provider === 'gpt',
-        edits: req.provider === 'gpt' ? [] : [`issue-${req.provider}-r${m[1]}`],
-        requiredChanges: req.provider === 'gpt' ? [] : [`change-${m[1]}`],
-      });
-    }
-    return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
-  });
-  const outCollab5Exhaust = await runOrchestration({ task: '5r exhaust', config: collab5ExecCfg, runner: rCollab5Exhaust });
-  assert.equal(outCollab5Exhaust.consensusStatus, 'DISAGREEMENT');
-  assert.equal(outCollab5Exhaust.approved, false);
-  assert.equal(outCollab5Exhaust.roundsUsed, 5);
-  assert.equal(collab5ExecRan, false, 'Unresolved 5-round disagreement must not invoke executor');
-  assert.ok(outCollab5Exhaust.deliverables[0].content.includes('分歧记录'));
+  assert.equal(outCollabConverge3.consensusStatus, 'CONSENSUS');
+  assert.equal(outCollabConverge3.approved, true);
+  assert.equal(outCollabConverge3.deliverables[0].content, 'exec-converged-v3');
 
   // Collaborate invalid JSON in review -> INVALID, approved=false, executor NOT called
   let collabInvalidExecRan = false;
   const rCollabInvalid = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') collabInvalidExecRan = true;
-    if (req.prompt.includes('生成单一统一候选方案')) {
-      return JSON.stringify({ stance: 'merged', mergedPlan: ['p1'], gptSubtasks: [], geminiSubtasks: ['x'] });
+    if (req.stage === 'Relay execute') collabInvalidExecRan = true;
+    if (req.stage === 'Synthesize') {
+      return JSON.stringify({ stance: 'merged', plan: ['p1'], gptSubtasks: ['x'] });
     }
-    if (req.prompt.includes('请审核下方同一份候选方案')) return 'not-json-round';
-    return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+    if (req.stage === 'Joint review') return 'not-json-round';
+    return JSON.stringify({ stance: 's', plan: ['p'], risks: [], gptSubtasks: ['x'] });
   });
-  const outCollabInvalid = await runOrchestration({ task: 'invalid review', config: collab1AgreeCfg, runner: rCollabInvalid });
+  const outCollabInvalid = await runOrchestration({
+    task: 'invalid review',
+    config: collabDualCfg,
+    runner: rCollabInvalid,
+    repeatLimit: 2,
+  });
   assert.equal(outCollabInvalid.consensusStatus, 'INVALID');
   assert.equal(outCollabInvalid.approved, false);
   assert.equal(collabInvalidExecRan, false);
 
-  // Supervise 5-round without executors: early PASS on round 3 & 5-round exhaustion with issue report
-  const sup5NoExecCfg = normalizeConfig({
+  // Dual Supervise: PASS on 3rd audit after rework; repeatLimit stops repeated identical REVISE; ERROR fails closed
+  const supDualCfg = normalizeConfig({
     orchestratorEnabled: true,
-    decisionOrder: ['gpt', 'gemini'],
-    decisionMode: 'supervise',
-    maxRounds: 5,
-    executionModels: {
-      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
-      gemini: { enabled: false, model: 'Gemini 4 Hydrogen', effort: 'medium' },
+    orchestratorTopology: 'dual',
+    dualSelectionMode: 'supervise',
+    dualOrchestrator: {
+      supervise: {
+        supervisor: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+        planner: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+        executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+      },
     },
   });
-  let sup5Count = 0;
-  const rSup5Early = createMockRunner((req) => {
-    if (req.provider === 'gemini') return 'worker-draft';
-    sup5Count++;
-    if (sup5Count < 3) {
-      return JSON.stringify({ verdict: 'REVISE', issues: [`gap-${sup5Count}`], fixes: [`fix-${sup5Count}`] });
+  let supGateCount = 0;
+  let workerExecCalls = 0;
+  const rSupEarly = createMockRunner((req) => {
+    if (req.stage === 'Worker plan') {
+      if (req.prompt.includes('Current executor output:') && !req.prompt.includes('Supervisor / reviewer feedback')) {
+        return JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' });
+      }
+      return JSON.stringify({ action: 'EXECUTE', plan: ['step1'], acceptanceCriteria: [], instructionForExecutor: 'build' });
+    }
+    if (req.stage === 'Worker execute') {
+      workerExecCalls++;
+      return `worker-output-v${workerExecCalls}\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["x"],"summary":"ok"}<<<END_BIMO_HANDOFF>>>`;
+    }
+    supGateCount++;
+    if (supGateCount < 3) {
+      return JSON.stringify({ verdict: 'REVISE', issues: [`gap-${supGateCount}`], fixes: [`fix-${supGateCount}`] });
     }
     return JSON.stringify({ verdict: 'PASS', issues: [], fixes: [], finalSummary: 'passed on 3rd review' });
   });
-  const outSup5Early = await runOrchestration({ task: 'sup 5r early', config: sup5NoExecCfg, runner: rSup5Early });
-  assert.equal(outSup5Early.approved, true);
-  assert.equal(outSup5Early.roundsUsed, 3);
-  assert.equal(outSup5Early.maxRounds, 5);
+  const outSupEarly = await runOrchestration({ task: 'sup 3r early', config: supDualCfg, runner: rSupEarly });
+  assert.equal(outSupEarly.approved, true);
+  assert.equal(outSupEarly.roundsUsed, 3);
+  assert.equal(workerExecCalls, 3);
+  assert.equal(outSupEarly.deliverables[0].content, 'worker-output-v3');
 
-  const rSup5Exhaust = createMockRunner((req) => {
-    if (req.provider === 'gemini') return 'worker-final-attempt';
+  const rSupExhaust = createMockRunner((req) => {
+    if (req.stage === 'Worker plan') {
+      if (req.prompt.includes('Current executor output:') && !req.prompt.includes('Supervisor / reviewer feedback')) {
+        return JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' });
+      }
+      return JSON.stringify({ action: 'EXECUTE', plan: ['step1'], acceptanceCriteria: [], instructionForExecutor: 'build' });
+    }
+    if (req.stage === 'Worker execute') {
+      return 'worker-final-attempt\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["x"],"summary":"ok"}<<<END_BIMO_HANDOFF>>>';
+    }
     return JSON.stringify({ verdict: 'REVISE', issues: ['unresolved-risk'], fixes: ['fix-it'] });
   });
-  const outSup5Exhaust = await runOrchestration({ task: 'sup 5r exhaust', config: sup5NoExecCfg, runner: rSup5Exhaust });
-  assert.equal(outSup5Exhaust.approved, false);
-  assert.equal(outSup5Exhaust.roundsUsed, 5);
-  assert.ok(outSup5Exhaust.deliverables[0].content.includes('unresolved-risk'));
+  const outSupExhaust = await runOrchestration({
+    task: 'sup breaker',
+    config: supDualCfg,
+    runner: rSupExhaust,
+    repeatLimit: 3,
+  });
+  assert.equal(outSupExhaust.approved, false);
+  assert.equal(outSupExhaust.roundsUsed, 3);
+  assert.ok(outSupExhaust.deliverables[0].content.includes('unresolved-risk'));
 
-  // Supervise 5-round WITH Hydrogen executor: pre-exec REVISE->PASS (2 checks), Hydrogen runs, post-exec REVISE->rework->PASS (4 total checks)
-  const sup5WithExecCfg = normalizeConfig({
-    orchestratorEnabled: true,
-    decisionOrder: ['gpt', 'gemini'],
-    decisionMode: 'supervise',
-    maxRounds: 5,
-    executionModels: {
-      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
-      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
-    },
-  });
-  let sup5ExecReviews = 0;
-  let hydrogenCalls = 0;
-  const rSup5Exec = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') {
-      hydrogenCalls++;
-      return `hydrogen-output-v${hydrogenCalls}`;
-    }
-    if (req.provider === 'gemini') {
-      return JSON.stringify({ stance: 'plan', plan: ['step1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
-    }
-    sup5ExecReviews++;
-    if (sup5ExecReviews === 1 || sup5ExecReviews === 3) {
-      return JSON.stringify({ verdict: 'REVISE', issues: [`issue-${sup5ExecReviews}`], fixes: [`fix-${sup5ExecReviews}`] });
-    }
-    return JSON.stringify({ verdict: 'PASS', issues: [], fixes: [], finalSummary: `pass-${sup5ExecReviews}` });
-  });
-  const outSup5WithExec = await runOrchestration({ task: 'sup 5r rework', config: sup5WithExecCfg, runner: rSup5Exec });
-  assert.equal(outSup5WithExec.approved, true);
-  assert.equal(outSup5WithExec.roundsUsed, 4);
-  assert.equal(hydrogenCalls, 2, 'Hydrogen must run rework once after post-exec REVISE');
-  assert.equal(outSup5WithExec.deliverables[0].content, 'hydrogen-output-v2');
-
-  // P1-1: Supervise with executor enforces minimum 2 rounds (pre-exec + post-exec) so reviewsUsed <= maxRounds (never 2/1r)
-  const sup1Cfg = normalizeConfig({
-    orchestratorEnabled: true,
-    decisionOrder: ['gpt', 'gemini'],
-    decisionMode: 'supervise',
-    maxRounds: 1,
-    executionModels: {
-      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
-      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
-    },
-  });
-  assert.equal(sup1Cfg.maxRounds, MIN_SUPERVISE_EXEC_ROUNDS, 'Supervise with executors must clamp maxRounds >= 2');
-  let sup1ExecRan = false;
-  const rSup1Reject = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') {
-      sup1ExecRan = true;
-      return 'exec-should-never-run';
-    }
-    if (req.provider === 'gemini') {
-      return JSON.stringify({ stance: 'draft', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
-    }
-    return JSON.stringify({ verdict: 'REVISE', issues: ['missing rollback check'], fixes: ['add check'] });
-  });
-  const outSup1 = await runOrchestration({ task: 'sup min-2r gate', config: sup1Cfg, runner: rSup1Reject });
-  assert.equal(outSup1.approved, false);
-  assert.equal(outSup1.maxRounds, 2);
-  assert.ok(outSup1.roundsUsed <= outSup1.maxRounds, 'reviewsUsed must never exceed maxRounds');
-  assert.equal(outSup1.deliverables[0].id, 'supervise_precheck_rejected');
-  assert.equal(sup1ExecRan, false, 'Supervise must block executor when pre-exec review fails');
-
-  // Verify 2r Supervise with executor PASS uses exact 2/2 budget (pre + post)
-  const rSup2Pass = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') return 'exec-ok';
-    if (req.provider === 'gemini') {
-      return JSON.stringify({ stance: 'draft', plan: ['p'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
-    }
-    return JSON.stringify({ verdict: 'PASS', issues: [], fixes: [], finalSummary: 'approved' });
-  });
-  const outSup2Pass = await runOrchestration({ task: 'sup 2/2r pass', config: sup1Cfg, runner: rSup2Pass });
-  assert.equal(outSup2Pass.approved, true);
-  assert.equal(outSup2Pass.roundsUsed, 2);
-  assert.equal(outSup2Pass.maxRounds, 2);
-
-  // P0-4: Pre-execution supervision gate halts execution when reviewer returns ERROR/invalid
-  const haltCfg = normalizeConfig({
-    orchestratorEnabled: true,
-    decisionOrder: ['gpt', 'gemini'],
-    decisionMode: 'supervise',
-    maxRounds: 2,
-    executionModels: {
-      gpt: { enabled: false, model: 'gpt-6.2-sol', effort: 'medium' },
-      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
-    },
-  });
-  let executorRan = false;
+  // P0-4: Supervisor ERROR fails closed (never auto-approves)
   const rHalt = createMockRunner((req) => {
-    if (req.model === 'Gemini 4 Hydrogen') {
-      executorRan = true;
-      return 'should-not-run';
+    if (req.stage === 'Worker plan') {
+      if (req.prompt.includes('Current executor output:')) {
+        return JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' });
+      }
+      return JSON.stringify({ action: 'EXECUTE', plan: ['s1'], acceptanceCriteria: [], instructionForExecutor: 'run' });
     }
-    if (req.provider === 'gemini') {
-      return JSON.stringify({ stance: 'plan', plan: ['s1'], risks: [], gptSubtasks: [], geminiSubtasks: ['x'] });
+    if (req.stage === 'Worker execute') {
+      return 'worker-draft\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["s1"],"summary":"done"}<<<END_BIMO_HANDOFF>>>';
     }
     return 'ERROR';
   });
-  const haltOut = await runOrchestration({ task: 'gated task', config: haltCfg, runner: rHalt });
+  const haltOut = await runOrchestration({ task: 'gated task', config: supDualCfg, runner: rHalt, repeatLimit: 2 });
   assert.equal(haltOut.approved, false);
-  assert.equal(executorRan, false, 'Executor ran even though pre-exec review returned ERROR!');
-  assert.equal(haltOut.deliverables[0].id, 'supervise_precheck_rejected');
 
   // P1-1 / P1-3 / P1-4: CliModelRunner blocks when Off & fails closed on AGY error JSON
   const cliRunner = new CliModelRunner();
@@ -806,17 +769,11 @@ async function testSecurityAndPrivacyHardening() {
   const agyPlainErr = parseAgyJsonResult('Error: unknown flag --sandbox-broken');
   assert.equal(agyPlainErr.isError, true, 'Plain-text CLI error output must fail closed');
 
-  // P1-5: Decision & compare stages forced read-only; writable split executes sequentially
-  const writableSplitCfg = normalizeConfig({
+  // P1-5: Decision stages stay read-only; writable Compare runs both branches in read-only isolation; C keeps contextBrief
+  const writableCompareCfg = normalizeConfig({
     orchestratorEnabled: true,
-    decisionOrder: ['gpt', 'gemini'],
-    decisionMode: 'collaborate',
-    maxRounds: 2,
-    executionModels: {
-      gpt: { enabled: true, model: 'gpt-6.2-sol', effort: 'medium' },
-      gemini: { enabled: true, model: 'Gemini 4 Hydrogen', effort: 'medium' },
-    },
-    executionStrategy: 'split',
+    orchestratorTopology: 'dual',
+    dualSelectionMode: 'compare',
     permissions: {
       preset: 'workspace-write',
       customOverride: false,
@@ -825,59 +782,31 @@ async function testSecurityAndPrivacyHardening() {
       workingDir: 'C:\\Work\\Project',
     },
   });
-  let inFlightExec = 0;
-  let maxConcurrentExec = 0;
-  let sawSplitContextBrief = false;
-  const seqRunner = {
+  let sawCompareContextBrief = false;
+  const isoRunner = {
     async run(req, config) {
       const eff = resolveEffectivePermissions(config.permissions);
-      if (req.model === 'gpt-6.3-astra' || req.model === 'Gemini 4 Neon') {
-        assert.equal(eff.gptSandbox, 'read-only', 'Decision model must run read-only');
-        assert.equal(eff.geminiMode, 'plan-sandbox', 'Decision model must run read-only');
-      } else {
-        if (req.prompt.includes('KEEP_BRIEF_TOKEN')) {
-          sawSplitContextBrief = true;
+      assert.equal(eff.gptSandbox, 'read-only', 'Compare isolated branch must stay read-only');
+      assert.equal(eff.geminiMode, 'plan-sandbox', 'Compare isolated branch must stay plan-sandbox');
+      if (req.prompt.includes('KEEP_BRIEF_TOKEN')) sawCompareContextBrief = true;
+      if (req.stage?.endsWith('plan')) {
+        if (req.prompt.includes('Current executor output:')) {
+          return { text: JSON.stringify({ action: 'DONE', plan: [], acceptanceCriteria: [], instructionForExecutor: '' }), durationMs: 5, resolvedModel: req.model };
         }
-        inFlightExec++;
-        maxConcurrentExec = Math.max(maxConcurrentExec, inFlightExec);
-        await new Promise((r) => setTimeout(r, 15));
-        inFlightExec--;
-        return { text: `ok-${req.provider}`, durationMs: 15, resolvedModel: req.model };
+        return { text: JSON.stringify({ action: 'EXECUTE', plan: ['p'], acceptanceCriteria: [], instructionForExecutor: 'go' }), durationMs: 5, resolvedModel: req.model };
       }
-      if (req.prompt.includes('生成单一统一候选方案')) {
-        return {
-          text: JSON.stringify({ stance: 'merged', mergedPlan: ['p1'], gptSubtasks: ['g1'], geminiSubtasks: ['m1'] }),
-          durationMs: 5,
-          resolvedModel: req.model,
-        };
-      }
-      if (req.prompt.includes('请审核下方同一份候选方案')) {
-        return {
-          text: JSON.stringify({
-            proposalId: extractPid(req.prompt),
-            agreed: true,
-            edits: [],
-            requiredChanges: [],
-          }),
-          durationMs: 5,
-          resolvedModel: req.model,
-        };
-      }
-      return {
-        text: JSON.stringify({ stance: 's', plan: ['p1'], risks: [], gptSubtasks: ['g1'], geminiSubtasks: ['m1'] }),
-        durationMs: 5,
-        resolvedModel: req.model,
-      };
+      return { text: `ok-${req.stage}\n<<<BIMO_HANDOFF>>>{"status":"DONE","completed":["c"],"summary":"ok"}<<<END_BIMO_HANDOFF>>>`, durationMs: 5, resolvedModel: req.model };
     },
   };
-  await runOrchestration({
-    task: 'sequential split',
+  const isoRes = await runOrchestration({
+    task: 'compare isolated',
     contextBrief: 'KEEP_BRIEF_TOKEN',
-    config: writableSplitCfg,
-    runner: seqRunner,
+    config: writableCompareCfg,
+    runner: isoRunner,
   });
-  assert.equal(maxConcurrentExec, 1, 'Writable 2-executor split must execute sequentially');
-  assert.equal(sawSplitContextBrief, true, 'Split execution must preserve full contextBrief');
+  assert.equal(isoRes.deliverables.length, 2);
+  assert.equal(sawCompareContextBrief, true);
+  assert.ok((isoRes.warnings ?? []).some((w) => w.includes('read-only isolation')));
 
   console.log('[PASS] Security, privacy, permission-ceiling, and supervise fail-closed unit tests');
 }
@@ -892,7 +821,7 @@ async function testSessions() {
     assert.equal(new Workspace(store, 'first').limits.calls, 1);
     assert.equal(new Workspace(store, 'second').profiles.length, 0);
     const c = normalizeConfig({orchestratorEnabled:true, decisionMode:'collaborate', maxRounds:3});
-    assert.equal(estimate(c), 12);
+    assert.equal(estimate(c), 6);
     const req = { stage:'Review plan', model:'demo', provider:'gpt', prompt:'test' };
     let hits = 0;
     const session = new Session(store, ws.limits, createMockRunner(r => {
@@ -1116,7 +1045,7 @@ async function testMcpServerEndToEnd() {
     assert.equal(oldClear.structuredContent.clearedCurrent,false);
     const control = (action,args={}) => rpc('tools/call',{ name:'app_controls',arguments:{action,...args} });
     const info = (await control('status')).structuredContent;
-    assert.equal(info.limits.calls,20);
+    assert.equal(info.limits.calls,24);
     assert.equal((await control('save',{key:'stale',limits:{calls:3}})).isError,true);
     const profile = await control('save',{key:info.key,name:'Demo',limits:{calls:9}});
     assert.equal(profile.structuredContent.limits.calls,9);

@@ -1,29 +1,30 @@
 import crypto from 'node:crypto';
 import {
   AutoRouteDecision,
+  DualModeSelection,
   QualityPolicy,
+  RelayExecutorReport,
   StructuredReviewVerdict,
   classifyTaskComplexity,
   extractJsonObject,
   isStringArrayStrict,
-  needsFinalOutputReview,
   needsUnifiedEditor,
   normalizeQualityPolicy,
   parseConsistencyCheck,
+  parseRelayExecutorReport,
+  parseRelayPlannerAction,
   parseStructuredReviewVerdict,
+  selectDualModeFromPrompt,
 } from './quality.js';
 import { ModelRunner } from './runners.js';
 import {
   ConsensusStatus,
   DeliverableItem,
   ExecutionStepTrace,
-  MIN_SUPERVISE_EXEC_ROUNDS,
+  ModelSlot,
   OrchestrationResult,
   OrchestratorConfig,
   ProviderId,
-  SlotConfig,
-  getActiveDecisionSlots,
-  getActiveExecutionSlots,
   getModelSpec,
   getTopologyTag,
   isWritablePermission,
@@ -37,6 +38,8 @@ export interface OrchestrateInput {
   runner: ModelRunner;
   repeatLimit?: number;
   quality?: Partial<QualityPolicy>;
+  drainInterjections?: () => string[];
+  maxRelayCycles?: number;
 }
 
 interface DecisionCard {
@@ -65,6 +68,14 @@ export interface ReviewVerdict {
   finalSummary?: string;
 }
 
+export interface CollaborateReviewResult {
+  valid: boolean;
+  agreed: boolean;
+  proposalId: string;
+  edits: string[];
+  requiredChanges: string[];
+}
+
 function makeRunId(): string {
   return `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -90,7 +101,7 @@ function parseDecisionCard(raw: string): DecisionCard {
     const compact = raw.trim().slice(0, 600);
     return {
       stance: compact.slice(0, 180),
-      plan: [compact],
+      plan: compact ? [compact] : [],
       risks: [],
       gptSubtasks: [],
       geminiSubtasks: [],
@@ -98,7 +109,12 @@ function parseDecisionCard(raw: string): DecisionCard {
     };
   }
   return {
-    stance: typeof obj.stance === 'string' ? obj.stance.trim() : typeof obj.summary === 'string' ? obj.summary.trim() : '',
+    stance:
+      typeof obj.stance === 'string'
+        ? obj.stance.trim()
+        : typeof obj.summary === 'string'
+          ? obj.summary.trim()
+          : '',
     plan: toStringArray(obj.plan ?? obj.mergedPlan),
     risks: toStringArray(obj.risks),
     gptSubtasks: toStringArray(obj.gptSubtasks),
@@ -110,14 +126,6 @@ function parseDecisionCard(raw: string): DecisionCard {
           ? obj.directAnswer.trim()
           : undefined,
   };
-}
-
-export interface CollaborateReviewResult {
-  valid: boolean;
-  agreed: boolean;
-  proposalId: string;
-  edits: string[];
-  requiredChanges: string[];
 }
 
 export function computeProposalId(card: DecisionCard): string {
@@ -188,7 +196,6 @@ export function parseCollaborateReview(
     };
   }
 
-  // Claiming agreed=true while requesting changes or submitting a modified plan is not agreement.
   const suppliedPlan =
     obj.mergedPlan !== undefined
       ? toStringArray(obj.mergedPlan)
@@ -196,8 +203,7 @@ export function parseCollaborateReview(
         ? toStringArray(obj.plan)
         : null;
   const planChanged =
-    suppliedPlan !== null &&
-    JSON.stringify(suppliedPlan) !== JSON.stringify(expectedPlan);
+    suppliedPlan !== null && JSON.stringify(suppliedPlan) !== JSON.stringify(expectedPlan);
 
   if (obj.agreed && (requiredChanges.length > 0 || planChanged)) {
     return {
@@ -311,24 +317,12 @@ function buildReworkExcerpt(previousOutput: string, fixes: string[], maxLen = 40
   ].join('');
 }
 
-function splitSubtasks(
-  card: DecisionCard,
-  taskContext: string,
-): { gptTask: string; geminiTask: string } {
-  const planLines = card.plan.length > 0 ? card.plan.join('\n- ') : card.stance || taskContext;
-  const gptItems =
-    card.gptSubtasks.length > 0
-      ? card.gptSubtasks
-      : ['负责逻辑严谨性核查、边界条件校验与结构化关键段落输出'];
-  const geminiItems =
-    card.geminiSubtasks.length > 0
-      ? card.geminiSubtasks
-      : ['负责整体内容整合、表达润色与易读性组织'];
-
-  return {
-    gptTask: `${taskContext}\n\n既定规划：\n- ${planLines}\n\n你（GPT 执行节点）的子任务：\n- ${gptItems.join('\n- ')}\n请直接输出高质量成品，保持精炼。`,
-    geminiTask: `${taskContext}\n\n既定规划：\n- ${planLines}\n\n你（Gemini 执行节点）的子任务：\n- ${geminiItems.join('\n- ')}\n请直接输出高质量成品，保持精炼。`,
-  };
+interface RelayLedger {
+  completed: string[];
+  lastPlan: string[];
+  lastDeliverable: string;
+  lastReport?: RelayExecutorReport;
+  userNotes: string[];
 }
 
 export async function runOrchestration(input: OrchestrateInput): Promise<OrchestrationResult> {
@@ -337,9 +331,12 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
   const qualityPolicy = input.quality ? normalizeQualityPolicy(input.quality) : null;
   let config = input.config;
   let autoRouteDecision: AutoRouteDecision | undefined;
+  const maxCycles = Math.max(1, input.maxRelayCycles ?? 20);
+  const repeatLimit = input.repeatLimit ?? 3;
+
   if (qualityPolicy?.autoRoute === 'smart' && config.orchestratorEnabled) {
     const routed = classifyTaskComplexity(task, contextBrief, config);
-    if (routed.tier === 'simple' || routed.tier === 'moderate') {
+    if (routed.tier === 'simple') {
       config = routed.appliedConfig;
       autoRouteDecision = routed.decision;
     }
@@ -355,6 +352,20 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
   const compactTask = buildCompactTaskBlock(task, contextBrief);
   const runWarnings: string[] = [];
   const advisorySet = new Set<string>();
+  let totalRelayTurns = 0;
+  let interjectionsApplied = 0;
+  const sharedUserNotes: string[] = [];
+  const pullNotesFor = (cursor: { i: number }): string[] => {
+    const fresh = input.drainInterjections?.() ?? [];
+    if (fresh.length > 0) {
+      interjectionsApplied += fresh.length;
+      sharedUserNotes.push(...fresh);
+    }
+    const slice = sharedUserNotes.slice(cursor.i);
+    cursor.i = sharedUserNotes.length;
+    return slice;
+  };
+
   const qualityStats = {
     blockers: 0,
     majors: 0,
@@ -382,24 +393,34 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     if (qualityPolicy) recordVerdictStats(parsed);
     return parsed;
   };
+
   const withQualityMeta = (res: OrchestrationResult): OrchestrationResult => ({
     ...res,
+    ...(totalRelayTurns > 0 ? { relayTurns: totalRelayTurns } : {}),
+    ...(interjectionsApplied > 0 ? { interjectionsApplied } : {}),
     ...(runWarnings.length ? { warnings: [...(res.warnings ?? []), ...runWarnings] } : {}),
     ...(advisorySet.size ? { advisories: [...advisorySet] } : {}),
     ...(autoRouteDecision ? { autoRouteDecision } : {}),
     ...(qualityPolicy ? { qualityStats } : {}),
   });
 
+  // Circuit breaker tracker for identical blockers / rejections
+  const makeBreaker = (limit: number) => {
+    const seen = new Map<string, number>();
+    return (key: string): boolean => {
+      if (limit <= 0) return false;
+      const normalized = key.trim().toLowerCase().slice(0, 300);
+      const count = 1 + (seen.get(normalized) ?? 0);
+      seen.set(normalized, count);
+      return count >= limit;
+    };
+  };
+
   // Branch 1: Normal single-model mode
   if (!config.orchestratorEnabled) {
     const { provider, model, effort } = config.normal;
     const res = await stage('Direct').run(
-      {
-        provider,
-        model,
-        effort,
-        prompt: compactTask,
-      },
+      { provider, model, effort, prompt: compactTask },
       ceilingConfig,
       ceilingConfig,
     );
@@ -408,12 +429,11 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
       provider,
       model,
       effort,
-      role: '单模型直答',
+      role: 'Single Model',
       round: 1,
       durationMs: res.durationMs,
       summary: res.text.slice(0, 120),
     });
-
     return withQualityMeta({
       runId,
       timestamp: Date.now(),
@@ -437,951 +457,813 @@ export async function runOrchestration(input: OrchestrateInput): Promise<Orchest
     });
   }
 
-  // Branch 2: Orchestrator mode
-  const activeDecisions = getActiveDecisionSlots(config);
-  const activeExecutors = getActiveExecutionSlots(config);
-  const hasExecutors = activeExecutors.length > 0;
-  const topology = getTopologyTag(config);
-
-  interface RevisionFeedback {
-    reviewerLabel: string;
-    previousOutput: string;
-    fixes: string[];
-    round?: number;
-  }
-
-  const runExecutorStage = async (
-    approvedCards: Array<{ sourceTitle: string; card: DecisionCard }>,
-    revisionFeedback?: RevisionFeedback,
-  ): Promise<DeliverableItem[]> => {
-    const revisionSuffix = revisionFeedback
-      ? `\n\n【来自审查者 ${revisionFeedback.reviewerLabel} 的返工修改要求】：\n- ${revisionFeedback.fixes.join('\n- ')}\n\n上一版交付参考：\n${buildReworkExcerpt(revisionFeedback.previousOutput, revisionFeedback.fixes)}`
-      : '';
-    const execRoundNum = revisionFeedback?.round ?? 1;
-
-    // 0 executors -> return decision results directly
-    if (activeExecutors.length === 0) {
-      return approvedCards.map((item, idx) => ({
-        id: `decision_${idx}`,
-        title: item.sourceTitle,
-        providerLabel: item.sourceTitle,
-        model: 'decision-direct',
-        effort: '-',
-        content: item.card.finalAnswer || formatPlanText(item.card),
-      }));
-    }
-
-    // 1 executor enabled
-    if (activeExecutors.length === 1) {
-      const exec = activeExecutors[0];
-      const execLabel = modelLabel(exec.provider, exec.slot.model);
-      const runSingleExec = async (item: { sourceTitle: string; card: DecisionCard }, idx: number) => {
-        const planText = formatPlanText(item.card);
-        const prompt = `${compactTask}\n\n已批准的决策规划（来自 ${item.sourceTitle}）：\n${planText}${revisionSuffix}\n\n请按上述规划直接完成最终交付内容，语言自然严谨。`;
-        const res = await stage('Execute').run(
-          {
-            provider: exec.provider,
-            model: exec.slot.model,
-            effort: exec.slot.effort,
-            prompt,
-          },
-          ceilingConfig,
-          ceilingConfig,
-        );
-        steps.push({
-          stage: 'execution',
-          provider: exec.provider,
-          model: exec.slot.model,
-          effort: exec.slot.effort,
-          role: revisionFeedback ? `返工执行 (${item.sourceTitle})` : `执行者 (${item.sourceTitle})`,
-          round: execRoundNum,
-          durationMs: res.durationMs,
-          summary: res.text.slice(0, 120),
-        });
-        return {
-          id: `exec_${exec.provider}_${idx}`,
-          title:
-            approvedCards.length > 1
-              ? `${execLabel} · 执行「${item.sourceTitle}」方案`
-              : `${execLabel} 交付成果`,
-          providerLabel: providerName(exec.provider),
-          model: exec.slot.model,
-          effort: exec.slot.effort,
-          content: res.text,
-        };
-      };
-
-      if (approvedCards.length > 1 && isWritablePermission(ceilingConfig.permissions)) {
-        const outputs: DeliverableItem[] = [];
-        for (let idx = 0; idx < approvedCards.length; idx++) {
-          outputs.push(await runSingleExec(approvedCards[idx], idx));
-        }
-        return outputs;
-      }
-      return Promise.all(approvedCards.map((item, idx) => runSingleExec(item, idx)));
-    }
-
-    // 2 executors enabled (GPT + Gemini)
-    const gptExec = activeExecutors.find((e) => e.provider === 'gpt')!;
-    const geminiExec = activeExecutors.find((e) => e.provider === 'gemini')!;
-    const gptLabel = modelLabel('gpt', gptExec.slot.model);
-    const geminiLabel = modelLabel('gemini', geminiExec.slot.model);
-    const writableWorkspace = isWritablePermission(ceilingConfig.permissions);
-
-    if (config.executionStrategy === 'compare') {
-      // Two competing executors on a single workspace must stay read-only to prevent file races.
-      const compareExecConfig = writableWorkspace ? readOnlyConfig : ceilingConfig;
-      const results: DeliverableItem[] = [];
-      for (let i = 0; i < approvedCards.length; i++) {
-        const item = approvedCards[i];
-        const planText = formatPlanText(item.card);
-        const prompt = `${compactTask}\n\n既定决策方案：\n${planText}${revisionSuffix}\n\n请独立完成最终高质量交付内容。`;
-
-        const [gptRes, geminiRes] = await Promise.all([
-          stage('Compare output').run(
-            { provider: 'gpt', model: gptExec.slot.model, effort: gptExec.slot.effort, prompt },
-            compareExecConfig,
-            ceilingConfig,
-          ),
-          stage('Compare output').run(
-            {
-              provider: 'gemini',
-              model: geminiExec.slot.model,
-              effort: geminiExec.slot.effort,
-              prompt,
-            },
-            compareExecConfig,
-            ceilingConfig,
-          ),
-        ]);
-
-        steps.push(
-          {
-            stage: 'execution',
-            provider: 'gpt',
-            model: gptExec.slot.model,
-            effort: gptExec.slot.effort,
-            role: '双执行对比 · GPT',
-            round: 1,
-            durationMs: gptRes.durationMs,
-            summary: gptRes.text.slice(0, 100),
-          },
-          {
-            stage: 'execution',
-            provider: 'gemini',
-            model: geminiExec.slot.model,
-            effort: geminiExec.slot.effort,
-            role: '双执行对比 · Gemini',
-            round: 1,
-            durationMs: geminiRes.durationMs,
-            summary: geminiRes.text.slice(0, 100),
-          },
-        );
-
-        const suffix = approvedCards.length > 1 ? `（基于 ${item.sourceTitle}）` : '';
-        results.push(
-          {
-            id: `exec_cmp_gpt_${i}`,
-            title: `${gptLabel}${suffix}`,
-            providerLabel: 'GPT',
-            model: gptExec.slot.model,
-            effort: gptExec.slot.effort,
-            content: gptRes.text,
-          },
-          {
-            id: `exec_cmp_gemini_${i}`,
-            title: `${geminiLabel}${suffix}`,
-            providerLabel: 'Gemini',
-            model: geminiExec.slot.model,
-            effort: geminiExec.slot.effort,
-            content: geminiRes.text,
-          },
-        );
-      }
-      return results;
-    }
-
-    // Strategy: 'split' (serialize when workspace is writable to prevent concurrent file write collisions)
-    const runSplitItem = async (
-      item: { sourceTitle: string; card: DecisionCard },
-      idx: number,
-    ): Promise<DeliverableItem> => {
-      const splitBase = splitSubtasks(item.card, compactTask);
-      const gptTask = `${splitBase.gptTask}${revisionSuffix}`;
-      const geminiTask = `${splitBase.geminiTask}${revisionSuffix}`;
-      let gptRes;
-      let geminiRes;
-      if (writableWorkspace) {
-        gptRes = await stage('Split').run(
-          {
-            provider: 'gpt',
-            model: gptExec.slot.model,
-            effort: gptExec.slot.effort,
-            prompt: gptTask,
-          },
-          ceilingConfig,
-          ceilingConfig,
-        );
-        geminiRes = await stage('Split').run(
-          {
-            provider: 'gemini',
-            model: geminiExec.slot.model,
-            effort: geminiExec.slot.effort,
-            prompt: geminiTask,
-          },
-          ceilingConfig,
-          ceilingConfig,
-        );
-      } else {
-        [gptRes, geminiRes] = await Promise.all([
-          stage('Split').run(
-            {
-              provider: 'gpt',
-              model: gptExec.slot.model,
-              effort: gptExec.slot.effort,
-              prompt: gptTask,
-            },
-            ceilingConfig,
-            ceilingConfig,
-          ),
-          stage('Split').run(
-            {
-              provider: 'gemini',
-              model: geminiExec.slot.model,
-              effort: geminiExec.slot.effort,
-              prompt: geminiTask,
-            },
-            ceilingConfig,
-            ceilingConfig,
-          ),
-        ]);
-      }
-
-      steps.push(
-        {
-          stage: 'execution',
-          provider: 'gpt',
-          model: gptExec.slot.model,
-          effort: gptExec.slot.effort,
-          role: '智能拆单 · 逻辑/核查分支',
-          round: 1,
-          durationMs: gptRes.durationMs,
-          summary: gptRes.text.slice(0, 100),
-        },
-        {
-          stage: 'execution',
-          provider: 'gemini',
-          model: geminiExec.slot.model,
-          effort: geminiExec.slot.effort,
-          role: '智能拆单 · 整合/表达分支',
-          round: 1,
-          durationMs: geminiRes.durationMs,
-          summary: geminiRes.text.slice(0, 100),
-        },
-      );
-
-      const combined = [
-        `### 1. ${gptLabel}（严谨逻辑与核心子任务）\n${gptRes.text}`,
-        `### 2. ${geminiLabel}（综合整合与表达子任务）\n${geminiRes.text}`,
-      ].join('\n\n---\n\n');
-
-      return {
-        id: `exec_split_${idx}`,
-        title:
-          approvedCards.length > 1
-            ? `双执行拆单成果（${item.sourceTitle}）`
-            : `双执行拆单成果（${gptLabel} + ${geminiLabel}）`,
-        providerLabel: 'GPT + Gemini',
-        model: `${gptExec.slot.model} + ${geminiExec.slot.model}`,
-        effort: `${gptExec.slot.effort}/${geminiExec.slot.effort}`,
-        content: combined,
-      };
-    };
-
-    if (writableWorkspace) {
-      const splitOutputs: DeliverableItem[] = [];
-      for (let idx = 0; idx < approvedCards.length; idx++) {
-        splitOutputs.push(await runSplitItem(approvedCards[idx], idx));
-      }
-      return splitOutputs;
-    }
-    return Promise.all(approvedCards.map((item, idx) => runSplitItem(item, idx)));
-  };
-
-  const pickProviderSlot = (provider: ProviderId): SlotConfig => {
-    const dec = config.decisionModels[provider];
-    if (dec.enabled) return dec;
-    const exec = config.executionModels[provider];
-    if (exec.enabled) return exec;
-    return dec;
-  };
-
-  const applyPostExecQuality = async (
-    initialDeliverables: DeliverableItem[],
-    approvedCards: Array<{ sourceTitle: string; card: DecisionCard }>,
-    alreadyReviewed: boolean,
-  ): Promise<{
-    deliverables: DeliverableItem[];
-    approved: boolean | null;
-    factCheckPassed: boolean | null;
-    unifiedEdited: boolean;
-    reviewerComment?: string;
+  /**
+   * Reusable 1-Planner <-> 1-Executor Native Relay Engine.
+   * No fixed round cap: planner and executor hand back dynamically until DONE, NEED_USER, or safety fuse.
+   */
+  const runRelayPair = async (opts: {
+    planner: ModelSlot;
+    executor: ModelSlot;
+    stagePrefix: string;
+    execConfig: OrchestratorConfig;
+    initialDeliverable?: string;
+    initialFeedback?: string[];
+    extraInstructions?: string;
+    noteCursor?: { i: number };
+  }): Promise<{
+    status: 'DONE' | 'NEED_USER' | 'STALLED';
+    deliverable: string;
+    question?: string;
+    reason?: string;
+    turns: number;
   }> => {
-    if (!qualityPolicy) {
-      return {
-        deliverables: initialDeliverables,
-        approved: alreadyReviewed ? true : null,
-        factCheckPassed: null,
-        unifiedEdited: false,
-      };
-    }
-
-    let deliverables = initialDeliverables;
-    let approved: boolean | null = alreadyReviewed ? true : null;
-    let factCheckPassed: boolean | null = alreadyReviewed ? true : null;
-    let unifiedEdited = false;
-    let reviewerComment: string | undefined;
-
-    if (!alreadyReviewed && needsFinalOutputReview(config, qualityPolicy)) {
-      const reviewerSlot =
-        config.decisionModels.gpt.enabled
-          ? { provider: 'gpt' as const, slot: config.decisionModels.gpt }
-          : activeDecisions[0] ?? { provider: 'gpt' as const, slot: pickProviderSlot('gpt') };
-      const revLabel = modelLabel(reviewerSlot.provider, reviewerSlot.slot.model);
-      const issueLog: string[] = [];
-      let revApproved = false;
-      const planSummary = approvedCards
-        .map((c) => `${c.sourceTitle}: ${formatPlanText(c.card)}`)
-        .join('\n\n');
-
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const body = deliverables
-          .map((d) => (deliverables.length > 1 ? `## ${d.title}\n\n${d.content}` : d.content))
-          .join('\n\n---\n\n');
-        const verifyPrompt = `${compactTask}
-
-已批准规划摘要：
-${planSummary.slice(0, 1200)}
-
-以下是执行层交付的成品内容，请进行最终质量与事实核验（第 ${attempt}/2 次）：
----
-${body}
----
-严格核查：1）是否完整满足用户需求；2）是否存在事实错误、遗漏细节或执行阶段新引入的漏洞；3）是否存在夸大结果（如将未验证或局部测试写成全面完成）。
-只输出严格 JSON：
-${reviewJsonSpec('阻塞或遗漏问题（PASS且无阻塞项则[]）', '需要修复的要点（PASS时[]）')}`;
-
-        const gateRes = await stage('Verify output').run(
-          {
-            provider: reviewerSlot.provider,
-            model: reviewerSlot.slot.model,
-            effort: reviewerSlot.slot.effort,
-            prompt: verifyPrompt,
-          },
-          readOnlyConfig,
-          ceilingConfig,
-        );
-        const verdict = parseVerdict(gateRes.text);
-        steps.push({
-          stage: 'supervise_gate',
-          provider: reviewerSlot.provider,
-          model: reviewerSlot.slot.model,
-          effort: reviewerSlot.slot.effort,
-          role: '最终成品核验',
-          round: attempt,
-          durationMs: gateRes.durationMs,
-          summary: `${verdict.verdict}: ${verdict.issues.join('；') || '核验通过'}`,
-        });
-
-        if (verdict.verdict === 'PASS') {
-          revApproved = true;
-          reviewerComment = verdict.finalSummary || `${revLabel} 最终成品核验通过`;
-          break;
-        }
-
-        const fixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
-        issueLog.push(`第 ${attempt} 次成品核验 (${verdict.verdict})：${fixes.join('；')}`);
-        reviewerComment = `${verdict.verdict === 'INVALID' ? '成品核验输出无效' : '成品待修正'}：${fixes.join('；')}`;
-
-        if (attempt === 1) {
-          deliverables = await runExecutorStage(approvedCards, {
-            reviewerLabel: revLabel,
-            previousOutput: body,
-            fixes,
-            round: 2,
-          });
-        }
-      }
-
-      approved = revApproved;
-      factCheckPassed = revApproved;
-
-      if (!revApproved) {
-        deliverables = deliverables.map((d) => ({
-          ...d,
-          title: `${d.title}（⚠️ 最终成品核验未通过 · 附问题报告）`,
-          content: `> ⚠️ 最终成品核验未通过（审查者 **${revLabel}**），请勿直接采信未解决项：\n>\n${issueLog.map((i) => `> - ${i}`).join('\n')}\n\n---\n\n${d.content}`,
-        }));
-        return { deliverables, approved: false, factCheckPassed: false, unifiedEdited: false, reviewerComment };
-      }
-    }
-
-    if (needsUnifiedEditor(config, qualityPolicy)) {
-      const editorSlot = pickProviderSlot('gemini');
-      const checkerSlot = pickProviderSlot('gpt');
-      const preEditContent = deliverables
-        .map((d) => (deliverables.length > 1 ? `## ${d.title}\n\n${d.content}` : d.content))
-        .join('\n\n---\n\n');
-
-      let repairNote = '';
-      for (let pass = 1; pass <= (qualityPolicy.factVerification ? 2 : 1); pass++) {
-        const unifyPrompt = `${compactTask}
-
-请作为最终统一编辑，把下方多分支/多阶段结果整合为一篇结构清晰、自然易懂、去重后的单一最终答复：
-- 消除「GPT 分支」「Gemini 分支」等机械拼接标题和重复内容
-- 删除套话、空洞免责声明和过度防御性冗余表述
-- 严格保留所有已核实的数据、事实依据、关键约束与现实风险，绝不夸大完成度或确定性
-${repairNote ? `\n⚠️ 上一版编辑存在事实一致性问题，必须精准修复：\n${repairNote}\n` : ''}
-原始已验证内容：
----
-${preEditContent}
----
-请直接输出整合后的最终正本。`;
-
-        const editRes = await stage('Unify output').run(
-          {
-            provider: 'gemini',
-            model: editorSlot.model,
-            effort: editorSlot.effort,
-            prompt: unifyPrompt,
-          },
-          readOnlyConfig,
-          ceilingConfig,
-        );
-        steps.push({
-          stage: 'execution',
-          provider: 'gemini',
-          model: editorSlot.model,
-          effort: editorSlot.effort,
-          role: pass === 1 ? '最终统一编辑' : '事实一致性修复编辑',
-          round: pass,
-          durationMs: editRes.durationMs,
-          summary: editRes.text.slice(0, 120),
-        });
-
-        if (!qualityPolicy.factVerification) {
-          deliverables = [
-            {
-              id: 'unified_final',
-              title: `统一整合交付（${modelLabel('gemini', editorSlot.model)} 编辑）`,
-              providerLabel: 'BiMo Unified',
-              model: editorSlot.model,
-              effort: editorSlot.effort,
-              content: editRes.text,
-            },
-          ];
-          unifiedEdited = true;
-          break;
-        }
-
-        const verifyConsPrompt = `请对照“编辑前已验证正文”与“编辑后整合稿”，严格核查是否存在事实丢失、新增夸大或前后矛盾。
-
-=== 编辑前已验证正文 ===
-${preEditContent}
-
-=== 编辑后整合稿 ===
-${editRes.text}
-
-只输出严格 JSON：
-{"consistent":true,"droppedFacts":["编辑后遗漏的关键事实/数字/风险（无则[]）"],"addedExaggerations":["编辑后新增的夸大或未经证实断言（无则[]）"],"contradictions":["前后矛盾点（无则[]）"],"fixes":["需补回或修正的要点（无则[]）"]}`;
-
-        const consRes = await stage('Verify consistency').run(
-          {
-            provider: 'gpt',
-            model: checkerSlot.model,
-            effort: checkerSlot.effort,
-            prompt: verifyConsPrompt,
-          },
-          readOnlyConfig,
-          ceilingConfig,
-        );
-        const check = parseConsistencyCheck(consRes.text);
-        steps.push({
-          stage: 'supervise_gate',
-          provider: 'gpt',
-          model: checkerSlot.model,
-          effort: checkerSlot.effort,
-          role: '编辑前后事实一致性核查',
-          round: pass,
-          durationMs: consRes.durationMs,
-          summary: check.consistent
-            ? 'consistent=true'
-            : `consistent=false: ${[...check.droppedFacts, ...check.addedExaggerations, ...check.contradictions].join('；')}`,
-        });
-
-        if (check.consistent) {
-          qualityStats.consistencyPassed = true;
-          if (pass === 2) qualityStats.consistencyRepaired = true;
-          factCheckPassed = factCheckPassed === false ? false : true;
-          deliverables = [
-            {
-              id: 'unified_final',
-              title: `统一整合交付（${modelLabel('gemini', editorSlot.model)} 编辑 · ${modelLabel('gpt', checkerSlot.model)} 事实核对）`,
-              providerLabel: 'GPT × Gemini',
-              model: `${editorSlot.model} + ${checkerSlot.model}`,
-              effort: `${editorSlot.effort}/${checkerSlot.effort}`,
-              content: editRes.text,
-            },
-          ];
-          unifiedEdited = true;
-          break;
-        }
-
-        if (pass === 1) {
-          const allNotes = [
-            ...check.droppedFacts.map((s) => `遗漏事实：${s}`),
-            ...check.addedExaggerations.map((s) => `新增夸大：${s}`),
-            ...check.contradictions.map((s) => `矛盾：${s}`),
-            ...check.fixes,
-          ];
-          repairNote = allNotes.map((s) => `- ${s}`).join('\n');
-          qualityStats.exaggerationsCaught += check.addedExaggerations.length;
-        } else {
-          qualityStats.consistencyPassed = false;
-          runWarnings.push('Unified edit failed fact-consistency check; returned verified pre-edit deliverable.');
-          unifiedEdited = false;
-        }
-      }
-    }
-
-    return { deliverables, approved, factCheckPassed, unifiedEdited, reviewerComment };
-  };
-
-  // Single decision model enabled
-  if (activeDecisions.length === 1) {
-    const sole = activeDecisions[0];
-    const soleLabel = modelLabel(sole.provider, sole.slot.model);
-
-    if (!hasExecutors) {
-      const res = await stage('Direct').run(
-        {
-          provider: sole.provider,
-          model: sole.slot.model,
-          effort: sole.slot.effort,
-          prompt: compactTask,
-        },
-        ceilingConfig,
-        ceilingConfig,
-      );
-      steps.push({
-        stage: 'decision',
-        provider: sole.provider,
-        model: sole.slot.model,
-        effort: sole.slot.effort,
-        role: '单决策直答',
-        round: 1,
-        durationMs: res.durationMs,
-        summary: res.text.slice(0, 120),
-      });
-      return withQualityMeta({
-        runId,
-        timestamp: Date.now(),
-        topology,
-        orchestratorEnabled: true,
-        decisionMode: 'single',
-        executionStrategy: 'none',
-        approved: null,
-        deliverables: [
-          {
-            id: `sole_${sole.provider}`,
-            title: soleLabel,
-            providerLabel: providerName(sole.provider),
-            model: sole.slot.model,
-            effort: sole.slot.effort,
-            content: res.text,
-          },
-        ],
-        steps,
-        totalDurationMs: Date.now() - startedAt,
-      });
-    }
-
-    const planPrompt = `${compactTask}
-
-请作为决策规划者，输出严格 JSON（不要输出多余废话），将规划压缩在 220 字以内，并把适合执行层的子任务拆给 GPT 和 Gemini：
-{"stance":"一句话核心思路","plan":["步骤1","步骤2"],"risks":["边界/风险"],"gptSubtasks":["适合严谨逻辑/校验的子任务"],"geminiSubtasks":["适合整合/表达的子任务"]}`;
-
-    const decRes = await stage('Plan').run(
-      {
-        provider: sole.provider,
-        model: sole.slot.model,
-        effort: sole.slot.effort,
-        prompt: planPrompt,
-      },
-      readOnlyConfig,
-      ceilingConfig,
-    );
-    const card = parseDecisionCard(decRes.text);
-    steps.push({
-      stage: 'decision',
-      provider: sole.provider,
-      model: sole.slot.model,
-      effort: sole.slot.effort,
-      role: '单决策规划',
-      round: 1,
-      durationMs: decRes.durationMs,
-      summary: card.stance || decRes.text.slice(0, 100),
-    });
-
-    const singleExecCards = [{ sourceTitle: soleLabel, card }];
-    const rawDeliverables = await runExecutorStage(singleExecCards);
-    const post = await applyPostExecQuality(rawDeliverables, singleExecCards, false);
-    return withQualityMeta({
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: 'single',
-      executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-      approved: post.approved,
-      factCheckPassed: post.factCheckPassed,
-      unifiedEdited: post.unifiedEdited,
-      ...(post.reviewerComment ? { reviewerComment: post.reviewerComment } : {}),
-      deliverables: post.deliverables,
-      steps,
-      totalDurationMs: Date.now() - startedAt,
-    });
-  }
-
-  // 2 decision models enabled
-  const first = activeDecisions[0];
-  const second = activeDecisions[1];
-  const firstLabel = modelLabel(first.provider, first.slot.model);
-  const secondLabel = modelLabel(second.provider, second.slot.model);
-
-  // Mode A: COMPARE (严格隔离，零交流，输出两份)
-  if (config.decisionMode === 'compare') {
-    const isolatedPrompt = hasExecutors
-      ? `${compactTask}\n\n请独立提出你的完整执行方案（压缩在 240 字内），输出 JSON：\n{"stance":"核心思路","plan":["要点1","要点2"],"risks":["注意点"],"gptSubtasks":["子任务"],"geminiSubtasks":["子任务"]}`
-      : `${compactTask}\n\n请独立给出你的完整高质量回答。`;
-
-    const [resA, resB] = await Promise.all([
-      stage('Compare').run(
-        {
-          provider: first.provider,
-          model: first.slot.model,
-          effort: first.slot.effort,
-          prompt: isolatedPrompt,
-        },
-        readOnlyConfig,
-        ceilingConfig,
-      ),
-      stage('Compare').run(
-        {
-          provider: second.provider,
-          model: second.slot.model,
-          effort: second.slot.effort,
-          prompt: isolatedPrompt,
-        },
-        readOnlyConfig,
-        ceilingConfig,
-      ),
-    ]);
-
-    steps.push(
-      {
-        stage: 'decision',
-        provider: first.provider,
-        model: first.slot.model,
-        effort: first.slot.effort,
-        role: '对比决策 #1',
-        round: 1,
-        durationMs: resA.durationMs,
-        summary: resA.text.slice(0, 100),
-      },
-      {
-        stage: 'decision',
-        provider: second.provider,
-        model: second.slot.model,
-        effort: second.slot.effort,
-        role: '对比决策 #2',
-        round: 1,
-        durationMs: resB.durationMs,
-        summary: resB.text.slice(0, 100),
-      },
-    );
-
-    if (!hasExecutors) {
-      return {
-        runId,
-        timestamp: Date.now(),
-        topology,
-        orchestratorEnabled: true,
-        decisionMode: 'compare',
-        executionStrategy: 'none',
-        approved: null,
-        deliverables: [
-          {
-            id: `cmp_${first.provider}`,
-            title: firstLabel,
-            providerLabel: providerName(first.provider),
-            model: first.slot.model,
-            effort: first.slot.effort,
-            content: resA.text,
-          },
-          {
-            id: `cmp_${second.provider}`,
-            title: secondLabel,
-            providerLabel: providerName(second.provider),
-            model: second.slot.model,
-            effort: second.slot.effort,
-            content: resB.text,
-          },
-        ],
-        steps,
-        totalDurationMs: Date.now() - startedAt,
-      };
-    }
-
-    const cardA = parseDecisionCard(resA.text);
-    const cardB = parseDecisionCard(resB.text);
-    const deliverables = await runExecutorStage([
-      { sourceTitle: firstLabel, card: cardA },
-      { sourceTitle: secondLabel, card: cardB },
-    ]);
-
-    return {
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: 'compare',
-      executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-      approved: null,
-      deliverables,
-      steps,
-      totalDurationMs: Date.now() - startedAt,
+    const pLabel = modelLabel(opts.planner.provider, opts.planner.model);
+    const eLabel = modelLabel(opts.executor.provider, opts.executor.model);
+    const cursor = opts.noteCursor ?? { i: 0 };
+    const ledger: RelayLedger = {
+      completed: [],
+      lastPlan: [],
+      lastDeliverable: opts.initialDeliverable ?? '',
+      userNotes: [],
     };
-  }
+    const isStalled = makeBreaker(repeatLimit);
+    let turns = 0;
+    let invalidCount = 0;
 
-  // Mode B: COLLABORATE (初稿后综合为单一候选方案 V_r 并计算 proposalId，双方针对同一候选方案做最多 N 次审核；双方确认同一 proposalId 即 CONSENSUS，否则附分歧报告并阻断执行)
-  if (config.decisionMode === 'collaborate') {
-    const r1Prompt = `${compactTask}
+    for (let cycle = 1; cycle <= maxCycles; cycle++) {
+      const freshNotes = pullNotesFor(cursor);
+      if (freshNotes.length > 0) ledger.userNotes.push(...freshNotes);
 
-请用极简 JSON 卡片输出你的核心方案（总长度 ≤ 220 字，避免废话）：
-{"stance":"核心判断","plan":["要点1","要点2"],"risks":["关键风险"],"gptSubtasks":["适合GPT执行的拆单"],"geminiSubtasks":["适合Gemini执行的拆单"]${hasExecutors ? '' : ',"finalAnswer":"若直接交付的精炼初稿"'}}`;
+      const statusContext: string[] = [];
+      if (ledger.completed.length > 0) {
+        statusContext.push(`Completed checkpoints:\n- ${ledger.completed.slice(-6).join('\n- ')}`);
+      }
+      if (ledger.lastReport) {
+        const rep = ledger.lastReport;
+        statusContext.push(
+          `Executor (${eLabel}) returned status=${rep.status}` +
+            (rep.blocker ? `\nBlocker: ${rep.blocker}` : '') +
+            (rep.decisionNeeded ? `\nDecision needed from Planner: ${rep.decisionNeeded}` : ''),
+        );
+      }
+      if (ledger.lastDeliverable) {
+        statusContext.push(
+          `Current executor output:\n---\n${buildReworkExcerpt(ledger.lastDeliverable, opts.initialFeedback ?? [], 4000)}\n---`,
+        );
+      }
+      if (opts.initialFeedback && opts.initialFeedback.length > 0 && cycle === 1) {
+        statusContext.push(`Supervisor / reviewer feedback to address:\n- ${opts.initialFeedback.join('\n- ')}`);
+      }
+      if (ledger.userNotes.length > 0) {
+        statusContext.push(`Mid-run user instructions:\n- ${ledger.userNotes.join('\n- ')}`);
+      }
 
-    const [r1A, r1B] = await Promise.all([
-      stage('Draft').run(
-        { provider: first.provider, model: first.slot.model, effort: first.slot.effort, prompt: r1Prompt },
-        readOnlyConfig,
-        ceilingConfig,
-      ),
-      stage('Draft').run(
-        { provider: second.provider, model: second.slot.model, effort: second.slot.effort, prompt: r1Prompt },
-        readOnlyConfig,
-        ceilingConfig,
-      ),
-    ]);
+      const plannerPrompt = `${compactTask}
 
-    const cardA = parseDecisionCard(r1A.text);
-    const cardB = parseDecisionCard(r1B.text);
-    steps.push(
-      {
-        stage: 'decision',
-        provider: first.provider,
-        model: first.slot.model,
-        effort: first.slot.effort,
-        role: '协作初稿 #1',
-        round: 0,
-        durationMs: r1A.durationMs,
-        summary: cardA.stance || r1A.text.slice(0, 100),
-      },
-      {
-        stage: 'decision',
-        provider: second.provider,
-        model: second.slot.model,
-        effort: second.slot.effort,
-        role: '协作初稿 #2',
-        round: 0,
-        durationMs: r1B.durationMs,
-        summary: cardB.stance || r1B.text.slice(0, 100),
-      },
-    );
+Role: Planner (${pLabel}) coordinating Executor (${eLabel}) in a dynamic relay loop (turn ${cycle}).
+${opts.extraInstructions ? `Additional context:\n${opts.extraInstructions}\n` : ''}${statusContext.length > 0 ? `\n${statusContext.join('\n\n')}\n` : ''}
+${invalidCount > 0 ? '\n⚠️ Previous response was not valid JSON. Return STRICT JSON only.\n' : ''}Rules:
+- Unless no execution work is needed at all, issue action="EXECUTE" to delegate execution or revision to ${eLabel}.
+- If ${eLabel} returned HANDBACK requesting a decision, make the decision and issue updated EXECUTE instructions.
+- Only issue action="DONE" after verifying the final deliverable completely satisfies the task (put the final user-ready answer in "finalAnswer", or leave blank to accept Current executor output verbatim).
+- Only issue action="NEED_USER" if blocked on user preference/credentials.
 
-    let consensusCard: DecisionCard = cardA;
-    let approvedProposalId = '';
-    let consensusStatus: ConsensusStatus = 'DISAGREEMENT';
-    let consensusApproved = false;
-    let roundsUsed = 0;
-    let lastRoundInvalid = false;
-    const disagreementLog: string[] = [];
-    const rejected = new Map<string, number>();
+Output strict JSON only:
+{"action":"EXECUTE | DONE | NEED_USER","plan":["step 1"],"acceptanceCriteria":["check 1"],"instructionForExecutor":"concrete directive for ${eLabel}","finalAnswer":"optional complete response when DONE","questionForUser":"question if NEED_USER"}`;
 
-    for (let reviewRound = 1; reviewRound <= config.maxRounds; reviewRound++) {
-      const synthesizer = reviewRound % 2 === 1 ? first : second;
-      const synthLabel = reviewRound % 2 === 1 ? firstLabel : secondLabel;
-      const synthPrompt = `${compactTask}
-
-请整合以下双方提案${disagreementLog.length > 0 ? '与上一轮审核修改意见' : ''}，生成单一统一候选方案 V${reviewRound}（供双方共同审核），严格输出非空 JSON：
-- ${firstLabel} 初稿：${JSON.stringify(cardA)}
-- ${secondLabel} 初稿：${JSON.stringify(cardB)}
-${disagreementLog.length > 0 ? `- 前轮审核反馈：\n${disagreementLog.slice(-3).join('\n')}` : ''}
-
-输出 JSON：
-{"stance":"统一结论","plan":["步骤1","步骤2"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]${hasExecutors ? '' : ',"finalAnswer":"统一的完整最终回答"'}}`;
-
-      const synthRes = await stage('Synthesize').run(
+      const planRes = await stage(`${opts.stagePrefix} plan`).run(
         {
-          provider: synthesizer.provider,
-          model: synthesizer.slot.model,
-          effort: synthesizer.slot.effort,
-          prompt: synthPrompt,
+          provider: opts.planner.provider,
+          model: opts.planner.model,
+          effort: opts.planner.effort,
+          prompt: plannerPrompt,
         },
         readOnlyConfig,
         ceilingConfig,
       );
-      const candidateCard = parseDecisionCard(synthRes.text);
-      const proposalId = computeProposalId(candidateCard);
-      roundsUsed = reviewRound;
-
+      turns++;
+      totalRelayTurns++;
+      const action = parseRelayPlannerAction(planRes.text);
       steps.push({
         stage: 'decision',
-        provider: synthesizer.provider,
-        model: synthesizer.slot.model,
-        effort: synthesizer.slot.effort,
-        role: `候选方案 V${reviewRound} (${synthLabel})`,
-        round: reviewRound,
-        durationMs: synthRes.durationMs,
-        summary: `${proposalId}: ${candidateCard.stance || synthRes.text.slice(0, 80)}`,
+        provider: opts.planner.provider,
+        model: opts.planner.model,
+        effort: opts.planner.effort,
+        role: `${opts.stagePrefix} Planner (${pLabel})`,
+        round: cycle,
+        durationMs: planRes.durationMs,
+        summary: `${action.action}: ${(action.instructionForExecutor || action.finalAnswer || action.error || '').slice(0, 90)}`,
       });
 
-      const draft = extractJsonObject<Record<string, unknown>>(synthRes.text);
-      if (!draft || (draft.plan !== undefined && !isStringArrayStrict(draft.plan)) ||
-          !hasSubstantiveProposal(candidateCard)) {
-        lastRoundInvalid = true;
-        disagreementLog.push(`第 ${reviewRound} 次审核：候选方案 ${proposalId} 内容为空，无法确认。`);
+      if (!action.valid || action.action === 'INVALID') {
+        invalidCount++;
+        if (invalidCount >= 2 || isStalled(`invalid:${action.error ?? 'json'}`)) {
+          return {
+            status: 'STALLED',
+            deliverable: ledger.lastDeliverable || planRes.text,
+            reason: action.error || 'Planner repeatedly failed JSON protocol.',
+            turns,
+          };
+        }
+        continue;
+      }
+      invalidCount = 0;
+
+      if (action.action === 'DONE') {
+        const finalText = action.finalAnswer || ledger.lastDeliverable || planRes.text;
+        return { status: 'DONE', deliverable: finalText, turns };
+      }
+      if (action.action === 'NEED_USER') {
+        return {
+          status: 'NEED_USER',
+          deliverable: ledger.lastDeliverable,
+          question: action.questionForUser,
+          turns,
+        };
+      }
+
+      // Check mid-run user interjection before handing off to executor
+      const midNotes = pullNotesFor(cursor);
+      if (midNotes.length > 0) {
+        ledger.userNotes.push(...midNotes);
         continue;
       }
 
-      const candidatePayload = JSON.stringify({
-        proposalId,
-        stance: candidateCard.stance,
-        plan: candidateCard.plan,
-        risks: candidateCard.risks,
-        gptSubtasks: candidateCard.gptSubtasks,
-        geminiSubtasks: candidateCard.geminiSubtasks,
-        ...(candidateCard.finalAnswer ? { finalAnswer: candidateCard.finalAnswer } : {}),
+      ledger.lastPlan = action.plan;
+      const execPrompt = `${compactTask}
+
+Assigned by Planner (${pLabel}, relay turn ${cycle}):
+${action.plan.length > 0 ? `Plan:\n- ${action.plan.join('\n- ')}\n` : ''}${action.acceptanceCriteria.length > 0 ? `Acceptance criteria:\n- ${action.acceptanceCriteria.join('\n- ')}\n` : ''}Instruction:
+${action.instructionForExecutor}
+${ledger.lastDeliverable ? `\nPrevious deliverable draft (revise/continue as instructed):\n${buildReworkExcerpt(ledger.lastDeliverable, [], 3000)}` : ''}
+${ledger.userNotes.length > 0 ? `\nUser interjection notes:\n- ${ledger.userNotes.join('\n- ')}` : ''}
+
+Execution relay protocol:
+- Deliver your full result (Markdown/code) normally.
+- If you hit an unexpected design fork, missing assumption, or repeated failure and need Planner (${pLabel}) to decide before continuing, stop early and append this trailer with status="HANDBACK".
+- If complete, append this trailer with status="DONE":
+<<<BIMO_HANDOFF>>>{"status":"DONE | HANDBACK | CHECKPOINT","completed":["item"],"blocker":"","decisionNeeded":"","summary":"brief summary"}<<<END_BIMO_HANDOFF>>>`;
+
+      const execRes = await stage(`${opts.stagePrefix} execute`).run(
+        {
+          provider: opts.executor.provider,
+          model: opts.executor.model,
+          effort: opts.executor.effort,
+          prompt: execPrompt,
+        },
+        opts.execConfig,
+        ceilingConfig,
+      );
+      turns++;
+      totalRelayTurns++;
+      const report = parseRelayExecutorReport(execRes.text);
+      ledger.lastReport = report;
+      if (report.deliverable) ledger.lastDeliverable = report.deliverable;
+      if (report.completed.length > 0) ledger.completed.push(...report.completed);
+
+      steps.push({
+        stage: 'execution',
+        provider: opts.executor.provider,
+        model: opts.executor.model,
+        effort: opts.executor.effort,
+        role: `${opts.stagePrefix} Executor (${eLabel})`,
+        round: cycle,
+        durationMs: execRes.durationMs,
+        summary: `${report.status}: ${report.summary.slice(0, 90)}`,
       });
 
-      const reviewCandidatePrompt = `${compactTask}
+      if (report.status === 'HANDBACK') {
+        const key = report.decisionNeeded || report.blocker || report.summary;
+        if (isStalled(`handback:${key}`)) {
+          runWarnings.push(`Circuit breaker stopped repeated executor handback (${eLabel}).`);
+          return {
+            status: 'STALLED',
+            deliverable: ledger.lastDeliverable,
+            reason: `Repeated executor handback: ${key}`,
+            turns,
+          };
+        }
+      }
+    }
 
-第 ${reviewRound}/${config.maxRounds} 次互审 —— 请审核下方同一份候选方案（版本 ${proposalId}）：
-${candidatePayload}
+    runWarnings.push(`Safety relay cycle limit (${maxCycles}) reached before DONE.`);
+    return {
+      status: 'STALLED',
+      deliverable: ledger.lastDeliverable,
+      reason: `Safety relay cycle cap (${maxCycles}) reached.`,
+      turns,
+    };
+  };
 
-若你完全认可该版本（不得再附带未解决修改），将 "agreed" 设为 true 且 "requiredChanges" 置空数组 []；否则设为 false 并列出 "requiredChanges"。必须回传完全一致的 "proposalId"：
-{"proposalId":"${proposalId}","agreed":true,"edits":["审核意见"],"requiredChanges":[]}`;
+  /**
+   * Optional Unified Editor (Gemini) + Fact Consistency Gate (GPT) when multi-provider merge applies.
+   */
+  const maybeUnifyDeliverable = async (
+    item: DeliverableItem,
+    effectiveMode: 'collaborate' | 'supervise',
+  ): Promise<{ item: DeliverableItem; unifiedEdited: boolean; factCheckPassed: boolean }> => {
+    if (!qualityPolicy || !needsUnifiedEditor(config, qualityPolicy, effectiveMode)) {
+      return { item, unifiedEdited: false, factCheckPassed: true };
+    }
+    const candidates: ModelSlot[] =
+      effectiveMode === 'supervise'
+        ? [
+            config.dualOrchestrator.supervise.planner,
+            config.dualOrchestrator.supervise.supervisor,
+            config.dualOrchestrator.supervise.executor,
+          ]
+        : [
+            config.dualOrchestrator.collaborate.decisionB,
+            config.dualOrchestrator.collaborate.decisionA,
+            config.dualOrchestrator.collaborate.executor,
+          ];
+    const gSlot =
+      candidates.find((s) => s.provider === 'gemini') ??
+      { provider: 'gemini' as const, model: 'Gemini 4 Neon', effort: 'high' };
+    const gptSlot =
+      candidates.find((s) => s.provider === 'gpt') ??
+      { provider: 'gpt' as const, model: 'gpt-6.3-astra', effort: 'high' };
+
+    const preEditContent = item.content;
+    let repairNote = '';
+    for (let pass = 1; pass <= (qualityPolicy.factVerification ? 2 : 1); pass++) {
+      const unifyPrompt = `${compactTask}
+
+请作为最终统一编辑，将已验证交付内容润色为简洁、清晰、去套话的单一最终正本，严格保留所有已核实事实、数字、边界条件与风险，绝不夸大：
+${repairNote ? `\n⚠️ 上一版编辑存在事实一致性偏差，必须修正：\n${repairNote}\n` : ''}
+---
+${preEditContent}
+---`;
+      const editRes = await stage('Unify output').run(
+        { provider: gSlot.provider, model: gSlot.model, effort: gSlot.effort, prompt: unifyPrompt },
+        readOnlyConfig,
+        ceilingConfig,
+      );
+      steps.push({
+        stage: 'execution',
+        provider: gSlot.provider,
+        model: gSlot.model,
+        effort: gSlot.effort,
+        role: pass === 1 ? 'Unified Editor' : 'Consistency Repair Edit',
+        round: pass,
+        durationMs: editRes.durationMs,
+        summary: editRes.text.slice(0, 120),
+      });
+
+      if (!qualityPolicy.factVerification) {
+        return {
+          item: { ...item, content: editRes.text },
+          unifiedEdited: true,
+          factCheckPassed: true,
+        };
+      }
+
+      const verifyConsPrompt = `Compare the verified pre-edit content and the edited unified output for dropped facts, newly added exaggerations, or contradictions.
+
+=== Pre-Edit ===
+${preEditContent}
+
+=== Edited ===
+${editRes.text}
+
+Output strict JSON only:
+{"consistent":true,"droppedFacts":[],"addedExaggerations":[],"contradictions":[],"fixes":[]}`;
+      const consRes = await stage('Verify consistency').run(
+        { provider: gptSlot.provider, model: gptSlot.model, effort: gptSlot.effort, prompt: verifyConsPrompt },
+        readOnlyConfig,
+        ceilingConfig,
+      );
+      const check = parseConsistencyCheck(consRes.text);
+      steps.push({
+        stage: 'supervise_gate',
+        provider: gptSlot.provider,
+        model: gptSlot.model,
+        effort: gptSlot.effort,
+        role: 'Fact Consistency Gate',
+        round: pass,
+        durationMs: consRes.durationMs,
+        summary: check.consistent
+          ? 'consistent=true'
+          : `consistent=false: ${[...check.droppedFacts, ...check.addedExaggerations, ...check.contradictions].join('; ')}`,
+      });
+
+      if (check.consistent) {
+        qualityStats.consistencyPassed = true;
+        if (pass === 2) qualityStats.consistencyRepaired = true;
+        return {
+          item: { ...item, content: editRes.text },
+          unifiedEdited: true,
+          factCheckPassed: true,
+        };
+      }
+      if (pass === 1) {
+        qualityStats.exaggerationsCaught += check.addedExaggerations.length;
+        repairNote = [
+          ...check.droppedFacts.map((s) => `Dropped fact: ${s}`),
+          ...check.addedExaggerations.map((s) => `Added exaggeration: ${s}`),
+          ...check.contradictions.map((s) => `Contradiction: ${s}`),
+          ...check.fixes,
+        ].join('\n- ');
+      } else {
+        qualityStats.consistencyPassed = false;
+        runWarnings.push('Unified edit failed fact-consistency check; returned verified pre-edit deliverable.');
+      }
+    }
+    return { item, unifiedEdited: false, factCheckPassed: true };
+  };
+
+  // Branch 2: Single Orchestrator (1 Planner <-> 1 Executor, any model calls any model, unbounded relay)
+  if (config.orchestratorTopology === 'single') {
+    const pair = config.singleOrchestrator;
+    const pLabel = modelLabel(pair.planner.provider, pair.planner.model);
+    const eLabel = modelLabel(pair.executor.provider, pair.executor.model);
+
+    const relay = await runRelayPair({
+      planner: pair.planner,
+      executor: pair.executor,
+      stagePrefix: 'Relay',
+      execConfig: ceilingConfig,
+    });
+
+    const title =
+      relay.status === 'DONE'
+        ? `${pLabel} ↔ ${eLabel}（已完成）`
+        : relay.status === 'NEED_USER'
+          ? `${pLabel} 请求用户确认`
+          : `${pLabel} ↔ ${eLabel}（已熔断中止）`;
+
+    const content =
+      relay.status === 'NEED_USER'
+        ? `> ❓ **需要你补充决策**：${relay.question}\n\n${relay.deliverable ? `---\n\n${relay.deliverable}` : ''}`
+        : relay.status === 'STALLED'
+          ? `> ⚠️ 接力中止：${relay.reason}\n\n${relay.deliverable}`
+          : relay.deliverable;
+
+    return withQualityMeta({
+      runId,
+      timestamp: Date.now(),
+      topology: getTopologyTag(config),
+      orchestratorEnabled: true,
+      decisionMode: 'single',
+      executionStrategy: 'single',
+      approved: relay.status === 'DONE',
+      reviewerComment: relay.reason,
+      ...(relay.status === 'NEED_USER' && relay.question ? { needsUserInput: { question: relay.question } } : {}),
+      deliverables: [
+        {
+          id: 'single_relay',
+          title,
+          providerLabel: `${providerName(pair.planner.provider)} → ${providerName(pair.executor.provider)}`,
+          model: `${pair.planner.model} → ${pair.executor.model}`,
+          effort: `${pair.planner.effort}/${pair.executor.effort}`,
+          content,
+        },
+      ],
+      steps,
+      totalDurationMs: Date.now() - startedAt,
+    });
+  }
+
+  // Branch 3: Dual Orchestrator (auto / collaborate / compare / supervise)
+  const dualPick: DualModeSelection = selectDualModeFromPrompt(task, contextBrief, config);
+  const selectedDualMode = dualPick;
+
+  // 3B: Compare (A<->a vs B<->b completely isolated, unbounded)
+  if (dualPick.mode === 'compare') {
+    const cmp = config.dualOrchestrator.compare;
+    const writableWorkspace = isWritablePermission(ceilingConfig.permissions);
+    const branchExecConfig = writableWorkspace ? readOnlyConfig : ceilingConfig;
+    if (writableWorkspace) {
+      runWarnings.push('Compare ran both branches in read-only isolation to avoid workspace file conflicts.');
+    }
+
+    const [resA, resB] = await Promise.all([
+      runRelayPair({
+        planner: cmp.branchA.planner,
+        executor: cmp.branchA.executor,
+        stagePrefix: 'Branch A',
+        execConfig: branchExecConfig,
+      }),
+      runRelayPair({
+        planner: cmp.branchB.planner,
+        executor: cmp.branchB.executor,
+        stagePrefix: 'Branch B',
+        execConfig: branchExecConfig,
+      }),
+    ]);
+
+    const titleA = `Branch A · ${modelLabel(cmp.branchA.planner.provider, cmp.branchA.planner.model)} ↔ ${modelLabel(cmp.branchA.executor.provider, cmp.branchA.executor.model)}`;
+    const titleB = `Branch B · ${modelLabel(cmp.branchB.planner.provider, cmp.branchB.planner.model)} ↔ ${modelLabel(cmp.branchB.executor.provider, cmp.branchB.executor.model)}`;
+
+    return withQualityMeta({
+      runId,
+      timestamp: Date.now(),
+      topology: 'Dual · Compare (1→1×2)',
+      orchestratorEnabled: true,
+      decisionMode: 'compare',
+      executionStrategy: 'compare',
+      selectedDualMode,
+      approved: resA.status === 'DONE' && resB.status === 'DONE',
+      deliverables: [
+        {
+          id: 'compare_branch_a',
+          title: titleA,
+          providerLabel: `${providerName(cmp.branchA.planner.provider)}→${providerName(cmp.branchA.executor.provider)}`,
+          model: `${cmp.branchA.planner.model}→${cmp.branchA.executor.model}`,
+          effort: `${cmp.branchA.planner.effort}/${cmp.branchA.executor.effort}`,
+          content: resA.status === 'DONE' ? resA.deliverable : `> ⚠️ ${resA.reason || resA.question || resA.status}\n\n${resA.deliverable}`,
+        },
+        {
+          id: 'compare_branch_b',
+          title: titleB,
+          providerLabel: `${providerName(cmp.branchB.planner.provider)}→${providerName(cmp.branchB.executor.provider)}`,
+          model: `${cmp.branchB.planner.model}→${cmp.branchB.executor.model}`,
+          effort: `${cmp.branchB.planner.effort}/${cmp.branchB.executor.effort}`,
+          content: resB.status === 'DONE' ? resB.deliverable : `> ⚠️ ${resB.reason || resB.question || resB.status}\n\n${resB.deliverable}`,
+        },
+      ],
+      steps,
+      totalDurationMs: Date.now() - startedAt,
+    });
+  }
+
+  // 3C: Supervise (A supervises B<->b, unbounded until A passes or safety breaker stops)
+  if (dualPick.mode === 'supervise') {
+    const sup = config.dualOrchestrator.supervise;
+    const supLabel = modelLabel(sup.supervisor.provider, sup.supervisor.model);
+    const planLabel = modelLabel(sup.planner.provider, sup.planner.model);
+    const execLabel = modelLabel(sup.executor.provider, sup.executor.model);
+
+    const isGateStalled = makeBreaker(repeatLimit);
+    const supCursor = { i: 0 };
+    const supUserNotes: string[] = [];
+    const issueLog: string[] = [];
+    let feedback: string[] | undefined;
+    let lastDeliverable = '';
+    let reviewerComment = '';
+    let gateCount = 0;
+    let approved = false;
+
+    for (let cycle = 1; cycle <= maxCycles; cycle++) {
+      const workerRelay = await runRelayPair({
+        planner: sup.planner,
+        executor: sup.executor,
+        stagePrefix: 'Worker',
+        execConfig: ceilingConfig,
+        initialDeliverable: lastDeliverable || undefined,
+        initialFeedback: feedback,
+        noteCursor: supCursor,
+      });
+      if (workerRelay.deliverable) lastDeliverable = workerRelay.deliverable;
+
+      if (workerRelay.status !== 'DONE') {
+        return withQualityMeta({
+          runId,
+          timestamp: Date.now(),
+          topology: 'Dual · Supervise (A 👁 B→b)',
+          orchestratorEnabled: true,
+          decisionMode: 'supervise',
+          executionStrategy: 'single',
+          selectedDualMode,
+          approved: false,
+          factCheckPassed: false,
+          roundsUsed: gateCount,
+          reviewerComment: workerRelay.reason || workerRelay.question,
+          ...(workerRelay.status === 'NEED_USER' && workerRelay.question
+            ? { needsUserInput: { question: workerRelay.question } }
+            : {}),
+          deliverables: [
+            {
+              id: 'supervise_worker_stopped',
+              title: `${supLabel} 👁 ${planLabel}→${execLabel}（Worker 中止）`,
+              providerLabel: `${supLabel} 监督 ${planLabel}→${execLabel}`,
+              model: `${sup.planner.model}→${sup.executor.model}`,
+              effort: `${sup.planner.effort}/${sup.executor.effort}`,
+              content:
+                workerRelay.status === 'NEED_USER'
+                  ? `> ❓ Worker 请求用户确认：${workerRelay.question}\n\n${lastDeliverable}`
+                  : `> ⚠️ Worker 接力中止：${workerRelay.reason}\n\n${lastDeliverable}`,
+            },
+          ],
+          steps,
+          totalDurationMs: Date.now() - startedAt,
+        });
+      }
+
+      const freshNotes = pullNotesFor(supCursor);
+      if (freshNotes.length > 0) supUserNotes.push(...freshNotes);
+      const noteBlock = supUserNotes.length > 0 ? `\nMid-run user notes:\n- ${supUserNotes.join('\n- ')}\n` : '';
+      const gatePrompt = `${compactTask}
+${noteBlock}
+请作为监督审查者（${supLabel}）进行第 ${cycle} 次成品验收，审核 ${planLabel} ↔ ${execLabel} 提交的完成件：
+---
+${lastDeliverable}
+---
+严格检查事实错误、逻辑漏洞、边界条件、夸大断言与需求完整性。只输出严格 JSON：
+${reviewJsonSpec('阻塞问题（PASS且无阻塞则[]）', '修改要求（PASS时[]）')}`;
+
+      const gateRes = await stage('Supervise gate').run(
+        {
+          provider: sup.supervisor.provider,
+          model: sup.supervisor.model,
+          effort: sup.supervisor.effort,
+          prompt: gatePrompt,
+        },
+        readOnlyConfig,
+        ceilingConfig,
+      );
+      gateCount++;
+      const verdict = parseVerdict(gateRes.text);
+      steps.push({
+        stage: 'supervise_gate',
+        provider: sup.supervisor.provider,
+        model: sup.supervisor.model,
+        effort: sup.supervisor.effort,
+        role: `Supervisor (${supLabel})`,
+        round: gateCount,
+        durationMs: gateRes.durationMs,
+        summary: `${verdict.verdict}: ${verdict.issues.join('；') || 'PASS'}`,
+      });
+
+      if (verdict.verdict === 'PASS') {
+        approved = true;
+        reviewerComment = verdict.finalSummary || `${supLabel} 第 ${gateCount} 次验收通过`;
+        break;
+      }
+
+      feedback = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
+      issueLog.push(`第 ${gateCount} 次审查 (${verdict.verdict})：${(verdict.issues.length ? verdict.issues : feedback).join('；')}`);
+      reviewerComment = feedback.join('；');
+
+      if (isGateStalled(`gate:${JSON.stringify([...feedback].sort())}`)) {
+        runWarnings.push('Repeated identical supervisor feedback stopped loop early.');
+        break;
+      }
+    }
+
+    let outItem: DeliverableItem = {
+      id: 'supervise_result',
+      title: approved
+        ? `监督通过（${gateCount} 次验收 · ${supLabel} 👁 ${planLabel}→${execLabel}）`
+        : `监督未通过（已完成 ${gateCount} 次审查 · 附问题报告）`,
+      providerLabel: `${supLabel} 监督 ${planLabel}→${execLabel}`,
+      model: `${sup.planner.model}→${sup.executor.model}`,
+      effort: `${sup.planner.effort}/${sup.executor.effort}`,
+      content: approved
+        ? lastDeliverable
+        : `> ⚠️ 审核已停止（已完成 ${gateCount} 次验收），审查者 **${supLabel}** 未给出 PASS：\n>\n${issueLog.map((i) => `> - ${i}`).join('\n')}\n\n---\n\n${lastDeliverable}`,
+    };
+
+    let unifiedEdited = false;
+    let factCheckPassed = approved;
+    if (approved) {
+      const unified = await maybeUnifyDeliverable(outItem, 'supervise');
+      outItem = unified.item;
+      unifiedEdited = unified.unifiedEdited;
+      factCheckPassed = unified.factCheckPassed;
+    }
+
+    return withQualityMeta({
+      runId,
+      timestamp: Date.now(),
+      topology: 'Dual · Supervise (A 👁 B→b)',
+      orchestratorEnabled: true,
+      decisionMode: 'supervise',
+      executionStrategy: 'single',
+      selectedDualMode,
+      approved,
+      factCheckPassed,
+      unifiedEdited,
+      roundsUsed: gateCount,
+      reviewerComment,
+      deliverables: [outItem],
+      steps,
+      totalDurationMs: Date.now() - startedAt,
+    });
+  }
+
+  // 3A: Collaborate (A + B jointly plan <-> C single executor, unbounded)
+  const col = config.dualOrchestrator.collaborate;
+  const labelA = modelLabel(col.decisionA.provider, col.decisionA.model);
+  const labelB = modelLabel(col.decisionB.provider, col.decisionB.model);
+  const labelC = modelLabel(col.executor.provider, col.executor.model);
+
+  const jointAgreeBreaker = makeBreaker(repeatLimit);
+  const collabCursor = { i: 0 };
+  const collabUserNotes: string[] = [];
+  let consensusStatus: ConsensusStatus = 'DISAGREEMENT';
+  let approvedProposalId = '';
+  let consensusCard: DecisionCard = { stance: '', plan: [], risks: [], gptSubtasks: [], geminiSubtasks: [] };
+  let lastDeliverable = '';
+  let lastExecReport: RelayExecutorReport | undefined;
+  let jointCycles = 0;
+  let agreedAndFinal = false;
+
+  for (let outer = 1; outer <= maxCycles; outer++) {
+    const notesBefore = pullNotesFor(collabCursor);
+    if (notesBefore.length > 0) collabUserNotes.push(...notesBefore);
+
+    const execContext = lastExecReport
+      ? `\nExecutor (${labelC}) last status=${lastExecReport.status}` +
+        (lastExecReport.decisionNeeded ? `\nDecision requested by C: ${lastExecReport.decisionNeeded}` : '') +
+        (lastExecReport.blocker ? `\nBlocker reported by C: ${lastExecReport.blocker}` : '') +
+        (lastDeliverable ? `\nExecutor deliverable:\n---\n${buildReworkExcerpt(lastDeliverable, [], 3500)}\n---` : '')
+      : '';
+    const notesBlock = collabUserNotes.length > 0 ? `\nMid-run user notes:\n- ${collabUserNotes.join('\n- ')}` : '';
+    const isVerifyPhase = Boolean(lastExecReport && lastExecReport.status === 'DONE');
+
+    const promptDraft = `${compactTask}${execContext}${notesBlock}
+
+${
+  isVerifyPhase
+    ? `Executor (${labelC}) finished execution. Propose your compact JSON assessment (set finalAnswer ONLY if deliverable is verified complete and ready to deliver to the user, otherwise put fix steps in "plan" for ${labelC}):`
+    : `Collaborate with your peer to plan/decide for Executor (${labelC}). Output compact JSON card (<= 220 chars):`
+}
+{"stance":"核心判断","plan":["执行要点"],"risks":["关键边界"],"gptSubtasks":["对${labelC}的具体指令"]${isVerifyPhase ? ',"finalAnswer":"若验收通过则填写交付终稿摘要或留空代表直接采用执行件"' : ''}}`;
+
+    const [dA, dB] = await Promise.all([
+      stage('Joint plan').run(
+        { provider: col.decisionA.provider, model: col.decisionA.model, effort: col.decisionA.effort, prompt: promptDraft },
+        readOnlyConfig,
+        ceilingConfig,
+      ),
+      stage('Joint plan').run(
+        { provider: col.decisionB.provider, model: col.decisionB.model, effort: col.decisionB.effort, prompt: promptDraft },
+        readOnlyConfig,
+        ceilingConfig,
+      ),
+    ]);
+    const cardA = parseDecisionCard(dA.text);
+    const cardB = parseDecisionCard(dB.text);
+    steps.push(
+      {
+        stage: 'decision',
+        provider: col.decisionA.provider,
+        model: col.decisionA.model,
+        effort: col.decisionA.effort,
+        role: `Collaborate #A (${labelA})`,
+        round: outer,
+        durationMs: dA.durationMs,
+        summary: cardA.stance || dA.text.slice(0, 90),
+      },
+      {
+        stage: 'decision',
+        provider: col.decisionB.provider,
+        model: col.decisionB.model,
+        effort: col.decisionB.effort,
+        role: `Collaborate #B (${labelB})`,
+        round: outer,
+        durationMs: dB.durationMs,
+        summary: cardB.stance || dB.text.slice(0, 90),
+      },
+    );
+
+    const revLog: string[] = [];
+    let cycleAgreed = false;
+    let cycleInvalid = false;
+    let approvedCandidateFlag: boolean | undefined;
+
+    for (let jCycle = 1; jCycle <= maxCycles; jCycle++) {
+      jointCycles++;
+      const synthSlot = jCycle % 2 === 1 ? col.decisionA : col.decisionB;
+      const synthPrompt = `${compactTask}${execContext}${notesBlock}
+
+整合以下双方方案${revLog.length ? '与互审反馈' : ''}为单一候选方案 V${outer}.${jCycle}，严格输出非空 JSON：
+- #A (${labelA}): ${JSON.stringify(cardA)}
+- #B (${labelB}): ${JSON.stringify(cardB)}
+${revLog.length ? `- Feedback:\n${revLog.slice(-3).join('\n')}` : ''}
+
+Output strict JSON:
+{"stance":"统一结论","plan":["指令/步骤"],"risks":["边界"],"gptSubtasks":["给${labelC}的具体指示"]${isVerifyPhase ? ',"approved":true,"finalAnswer":"若验收通过可填最终交付文本或ACCEPT，未通过则设approved为false并在plan写修改要求"' : ''}}`;
+
+      const synthRes = await stage('Synthesize').run(
+        { provider: synthSlot.provider, model: synthSlot.model, effort: synthSlot.effort, prompt: synthPrompt },
+        readOnlyConfig,
+        ceilingConfig,
+      );
+      const draftObj = extractJsonObject<Record<string, unknown>>(synthRes.text);
+      const candidateApproved = isVerifyPhase && typeof draftObj?.approved === 'boolean' ? draftObj.approved : undefined;
+      const candidate = parseDecisionCard(synthRes.text);
+      if (isVerifyPhase && candidateApproved === true && !hasSubstantiveProposal(candidate)) {
+        candidate.finalAnswer = 'ACCEPT';
+      }
+      const proposalId = computeProposalId(candidate);
+      steps.push({
+        stage: 'decision',
+        provider: synthSlot.provider,
+        model: synthSlot.model,
+        effort: synthSlot.effort,
+        role: `Joint Candidate (${modelLabel(synthSlot.provider, synthSlot.model)})`,
+        round: outer,
+        durationMs: synthRes.durationMs,
+        summary: `${proposalId}: ${candidate.stance || synthRes.text.slice(0, 80)}`,
+      });
+
+      const validVerifyApproval = isVerifyPhase && candidateApproved === true;
+      if (!draftObj || (draftObj.plan !== undefined && !isStringArrayStrict(draftObj.plan)) || (!hasSubstantiveProposal(candidate) && !validVerifyApproval)) {
+        cycleInvalid = true;
+        if (jointAgreeBreaker(`invalid-candidate:${proposalId}`)) break;
+        revLog.push(`Candidate ${proposalId} empty/invalid JSON.`);
+        continue;
+      }
+
+      const candJson = JSON.stringify({
+        proposalId,
+        stance: candidate.stance,
+        plan: candidate.plan,
+        risks: candidate.risks,
+        gptSubtasks: candidate.gptSubtasks,
+        ...(typeof candidateApproved === 'boolean' ? { approved: candidateApproved } : {}),
+        ...(candidate.finalAnswer ? { finalAnswer: candidate.finalAnswer } : {}),
+      });
+      const reviewPrompt = `${compactTask}${execContext}
+
+请审核同一候选方案（版本 ${proposalId}）：
+${candJson}
+
+若完全认可且无需修改（包括在验收阶段核实无事实错误或夸大），设 "agreed": true 且 "requiredChanges": []；否则设 false 并填写 "requiredChanges"。必须回传完全一致的 "proposalId"：
+{"proposalId":"${proposalId}","agreed":true,"edits":[],"requiredChanges":[]}`;
 
       const [rA, rB] = await Promise.all([
-        stage('Review proposal').run(
-          {
-            provider: first.provider,
-            model: first.slot.model,
-            effort: first.slot.effort,
-            prompt: reviewCandidatePrompt,
-          },
+        stage('Joint review').run(
+          { provider: col.decisionA.provider, model: col.decisionA.model, effort: col.decisionA.effort, prompt: reviewPrompt },
           readOnlyConfig,
           ceilingConfig,
         ),
-        stage('Review proposal').run(
-          {
-            provider: second.provider,
-            model: second.slot.model,
-            effort: second.slot.effort,
-            prompt: reviewCandidatePrompt,
-          },
+        stage('Joint review').run(
+          { provider: col.decisionB.provider, model: col.decisionB.model, effort: col.decisionB.effort, prompt: reviewPrompt },
           readOnlyConfig,
           ceilingConfig,
         ),
       ]);
-
-      const parsedA = parseCollaborateReview(rA.text, proposalId, candidateCard.plan);
-      const parsedB = parseCollaborateReview(rB.text, proposalId, candidateCard.plan);
-
+      const pA = parseCollaborateReview(rA.text, proposalId, candidate.plan);
+      const pB = parseCollaborateReview(rB.text, proposalId, candidate.plan);
       steps.push(
         {
           stage: 'decision',
-          provider: first.provider,
-          model: first.slot.model,
-          effort: first.slot.effort,
-          role: '协作审核 #1',
-          round: reviewRound,
+          provider: col.decisionA.provider,
+          model: col.decisionA.model,
+          effort: col.decisionA.effort,
+          role: `Joint Review #A (${labelA})`,
+          round: outer,
           durationMs: rA.durationMs,
-          summary: `${proposalId} valid=${parsedA.valid}, agreed=${parsedA.agreed}`,
+          summary: `${proposalId} valid=${pA.valid} agreed=${pA.agreed}`,
         },
         {
           stage: 'decision',
-          provider: second.provider,
-          model: second.slot.model,
-          effort: second.slot.effort,
-          role: '协作审核 #2',
-          round: reviewRound,
+          provider: col.decisionB.provider,
+          model: col.decisionB.model,
+          effort: col.decisionB.effort,
+          role: `Joint Review #B (${labelB})`,
+          round: outer,
           durationMs: rB.durationMs,
-          summary: `${proposalId} valid=${parsedB.valid}, agreed=${parsedB.agreed}`,
+          summary: `${proposalId} valid=${pB.valid} agreed=${pB.agreed}`,
         },
       );
 
-      if (parsedA.valid && parsedB.valid && parsedA.agreed && parsedB.agreed) {
+      consensusCard = candidate;
+      approvedProposalId = proposalId;
+      approvedCandidateFlag = candidateApproved;
+      if (pA.valid && pB.valid && pA.agreed && pB.agreed) {
         consensusStatus = 'CONSENSUS';
-        consensusApproved = true;
-        consensusCard = candidateCard;
-        approvedProposalId = proposalId;
+        cycleAgreed = true;
         break;
       }
-
-      lastRoundInvalid = !parsedA.valid || !parsedB.valid;
-      rejected.set(proposalId, (rejected.get(proposalId) ?? 0) + 1);
-      consensusCard = candidateCard;
-      approvedProposalId = proposalId;
-      disagreementLog.push(
-        `第 ${reviewRound} 次审核 (${proposalId})：#1(${firstLabel}) agreed=${parsedA.agreed}, valid=${parsedA.valid}${parsedA.requiredChanges.length || parsedA.edits.length ? ` [${[...parsedA.requiredChanges, ...parsedA.edits].join('；')}]` : ''}；#2(${secondLabel}) agreed=${parsedB.agreed}, valid=${parsedB.valid}${parsedB.requiredChanges.length || parsedB.edits.length ? ` [${[...parsedB.requiredChanges, ...parsedB.edits].join('；')}]` : ''}`,
+      cycleInvalid = !pA.valid || !pB.valid;
+      const issueSig = [...pA.requiredChanges, ...pB.requiredChanges].sort().join('|') || 'disagree';
+      revLog.push(
+        `Review ${proposalId}: #A agreed=${pA.agreed} [${pA.requiredChanges.join('；')}]; #B agreed=${pB.agreed} [${pB.requiredChanges.join('；')}]`,
       );
-      if (input.repeatLimit && rejected.get(proposalId)! >= input.repeatLimit) {
-        disagreementLog.push('Identical proposal rejected repeatedly. Stopped early.');
+      if (jointAgreeBreaker(`collab:${outer}:${issueSig}`)) {
+        runWarnings.push('Repeated identical disagreement stopped joint Collaborate consensus loop.');
         break;
       }
     }
 
-    if (!consensusApproved) {
-      consensusStatus = lastRoundInvalid ? 'INVALID' : 'DISAGREEMENT';
+    if (!cycleAgreed) {
+      consensusStatus = cycleInvalid ? 'INVALID' : 'DISAGREEMENT';
       return withQualityMeta({
         runId,
         timestamp: Date.now(),
-        topology,
+        topology: 'Dual · Collaborate (2→1)',
         orchestratorEnabled: true,
         decisionMode: 'collaborate',
-        executionStrategy: hasExecutors
-          ? activeExecutors.length >= 2
-            ? config.executionStrategy
-            : 'single'
-          : 'none',
+        executionStrategy: 'single',
+        selectedDualMode,
         approved: false,
         consensusStatus,
         proposalId: approvedProposalId || undefined,
-        roundsUsed,
-        maxRounds: config.maxRounds,
+        roundsUsed: jointCycles,
         deliverables: [
           {
             id: 'collab_no_consensus',
-            title: `协作未统一意见（已完成 ${roundsUsed}/${config.maxRounds} 次审核 · 附分歧报告）`,
-            providerLabel: `${providerName(first.provider)} × ${providerName(second.provider)}`,
-            model: `${first.slot.model} × ${second.slot.model}`,
-            effort: `${first.slot.effort}/${second.slot.effort}`,
+            title: `协作未统一意见（${labelA} × ${labelB} · 已阻止执行）`,
+            providerLabel: `${providerName(col.decisionA.provider)} × ${providerName(col.decisionB.provider)}`,
+            model: `${col.decisionA.model} × ${col.decisionB.model}`,
+            effort: `${col.decisionA.effort}/${col.decisionB.effort}`,
             content: [
-              `> ⚠️ 状态：\`${consensusStatus}\`（已完成 ${roundsUsed}/${config.maxRounds} 次互审，双方未对同一候选版本 \`${approvedProposalId || '-'}\` 同时确认，已阻止进入执行层）。\n>\n> **分歧记录**：\n${disagreementLog.map((d) => `> - ${d}`).join('\n')}`,
-              `### 候选方案快照\n${consensusCard.finalAnswer || formatPlanText(consensusCard)}`,
-              `### #1 ${firstLabel} 初稿\n${cardA.finalAnswer || formatPlanText(cardA)}`,
-              `### #2 ${secondLabel} 初稿\n${cardB.finalAnswer || formatPlanText(cardB)}`,
+              `> ⚠️ 状态：\`${consensusStatus}\`（版本 \`${approvedProposalId || '-'}\`）。\n>\n${revLog.map((d) => `> - ${d}`).join('\n')}`,
+              lastDeliverable || consensusCard.finalAnswer || formatPlanText(consensusCard),
             ].join('\n\n---\n\n'),
           },
         ],
@@ -1390,367 +1272,103 @@ ${candidatePayload}
       });
     }
 
-    const collabSource = [{
-      sourceTitle: `${firstLabel} × ${secondLabel} 共识 (${approvedProposalId})`,
-      card: consensusCard,
-    }];
-
-    if (!hasExecutors) {
-      const baseItem: DeliverableItem = {
-        id: 'collab_consensus',
-        title: `双模型共识成果（${roundsUsed}/${config.maxRounds} 次审核确认 ${approvedProposalId} · ${firstLabel} × ${secondLabel}）`,
-        providerLabel: `${providerName(first.provider)} × ${providerName(second.provider)}`,
-        model: `${first.slot.model} × ${second.slot.model}`,
-        effort: `${first.slot.effort}/${second.slot.effort}`,
-        content: consensusCard.finalAnswer || formatPlanText(consensusCard),
-      };
-      const post = await applyPostExecQuality([baseItem], collabSource, true);
-      return withQualityMeta({
-        runId,
-        timestamp: Date.now(),
-        topology,
-        orchestratorEnabled: true,
-        decisionMode: 'collaborate',
-        executionStrategy: 'none',
-        approved: post.approved ?? true,
-        factCheckPassed: post.factCheckPassed,
-        unifiedEdited: post.unifiedEdited,
-        consensusStatus: 'CONSENSUS',
-        proposalId: approvedProposalId,
-        roundsUsed,
-        maxRounds: config.maxRounds,
-        deliverables: post.deliverables,
-        steps,
-        totalDurationMs: Date.now() - startedAt,
-      });
+    // Check mid-run user interjection before accepting or dispatching to Executor C
+    const midNotes = pullNotesFor(collabCursor);
+    if (midNotes.length > 0) {
+      collabUserNotes.push(...midNotes);
+      continue;
     }
 
-    const rawDeliverables = await runExecutorStage(collabSource);
-    const post = await applyPostExecQuality(rawDeliverables, collabSource, false);
-
-    return withQualityMeta({
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: 'collaborate',
-      executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-      approved: post.approved ?? true,
-      factCheckPassed: post.factCheckPassed,
-      unifiedEdited: post.unifiedEdited,
-      ...(post.reviewerComment ? { reviewerComment: post.reviewerComment } : {}),
-      consensusStatus: 'CONSENSUS',
-      proposalId: approvedProposalId,
-      roundsUsed,
-      maxRounds: config.maxRounds,
-      deliverables: post.deliverables,
-      steps,
-      totalDurationMs: Date.now() - startedAt,
-    });
-  }
-
-  // Mode C: SUPERVISE (effectiveMaxRounds = 审查者总审核次数预算；开启执行模型时强制最低 2 次以确保 pre-exec 与 post-exec 均不超预算)
-  const reviewer = first;
-  const worker = second;
-  const reviewerLabel = firstLabel;
-  const workerLabel = secondLabel;
-  const effectiveMaxRounds = hasExecutors
-    ? Math.max(MIN_SUPERVISE_EXEC_ROUNDS, config.maxRounds)
-    : config.maxRounds;
-
-  let currentDraft = '';
-  let lastFixes: string[] = [];
-  let approved = false;
-  let reviewerComment = '';
-  let reviewsUsed = 0;
-  const issueLog: string[] = [];
-  const repeated = new Map<string, number>();
-  function stalled(fixes: string[], phase: string) {
-    const key = phase + JSON.stringify([...fixes].sort());
-    const count = 1 + (repeated.get(key) ?? 0);
-    repeated.set(key, count);
-    if (input.repeatLimit && count >= input.repeatLimit) {
-      issueLog.push('Repeated review feedback. Stopped early.');
-      return true;
-    }
-    return false;
-  }
-
-  const preExecMaxRounds = !hasExecutors
-    ? effectiveMaxRounds
-    : Math.max(1, effectiveMaxRounds - 1);
-
-  for (let round = 1; round <= preExecMaxRounds; round++) {
-    const workerPrompt =
-      round === 1
-        ? hasExecutors
-          ? `${compactTask}\n\n请作为方案产出者提出紧凑的执行方案（≤240字），将接受 ${reviewerLabel} 严格审查。输出 JSON：\n{"stance":"核心方案","plan":["步骤1","步骤2"],"risks":["边界"],"gptSubtasks":["GPT子任务"],"geminiSubtasks":["Gemini子任务"]}`
-          : `${compactTask}\n\n请作为主干产出者直接给出完整高质量回答（将由 ${reviewerLabel} 严格审查）。`
-        : `${compactTask}\n\n你上一版产出：\n${currentDraft}\n\n审查者（${reviewerLabel}）打回要求：\n- ${lastFixes.join('\n- ')}\n\n请精准针对上述问题修改并给出完整更新版。`;
-
-    const workerRes = await stage('Draft').run(
-      {
-        provider: worker.provider,
-        model: worker.slot.model,
-        effort: worker.slot.effort,
-        prompt: workerPrompt,
-      },
-      readOnlyConfig,
-      ceilingConfig,
-    );
-    currentDraft = workerRes.text;
-    steps.push({
-      stage: 'decision',
-      provider: worker.provider,
-      model: worker.slot.model,
-      effort: worker.slot.effort,
-      role: '被监督产出者 #2',
-      round,
-      durationMs: workerRes.durationMs,
-      summary: currentDraft.slice(0, 100),
-    });
-
-    const auditPrompt = `${compactTask}
-
-请作为严格审查者（#1）进行第 ${reviewsUsed + 1}/${effectiveMaxRounds} 次审查，审核下面来自 ${workerLabel} 的产出：
----
-${currentDraft}
----
-请严格检查事实、逻辑漏洞、边界条件和完整性，只输出 JSON（issues 必须为字符串数组）：
-${reviewJsonSpec('发现的问题（若PASS必须为空数组 []）', '需要修改的具体要求（PASS 时必须是空数组）')}`;
-
-    const auditRes = await stage('Review plan').run(
-      {
-        provider: reviewer.provider,
-        model: reviewer.slot.model,
-        effort: reviewer.slot.effort,
-        prompt: auditPrompt,
-      },
-      readOnlyConfig,
-      ceilingConfig,
-    );
-    reviewsUsed++;
-    const verdict = parseVerdict(auditRes.text);
-    steps.push({
-      stage: 'supervise_gate',
-      provider: reviewer.provider,
-      model: reviewer.slot.model,
-      effort: reviewer.slot.effort,
-      role: '审查者 #1',
-      round: reviewsUsed,
-      durationMs: auditRes.durationMs,
-      summary: `${verdict.verdict}: ${verdict.issues.join('；') || '通过'}`,
-    });
-
-    if (verdict.verdict === 'PASS') {
-      approved = true;
-      reviewerComment = verdict.finalSummary || `${reviewerLabel} 第 ${reviewsUsed} 次审查通过`;
-      break;
-    }
-    approved = false;
-    lastFixes = verdict.fixes.length > 0 ? verdict.fixes : verdict.issues;
-    const roundNote = `第 ${reviewsUsed} 次审查 (${verdict.verdict})：${(verdict.issues.length > 0 ? verdict.issues : lastFixes).join('；')}`;
-    issueLog.push(roundNote);
-    reviewerComment = `${verdict.verdict === 'INVALID' ? '审查输出无效' : '待修正'}：${lastFixes.join('；')}`;
-    if (stalled(lastFixes, 'plan')) break;
-  }
-
-  if (!hasExecutors) {
-    const finalContent = approved
-      ? currentDraft
-      : `> ⚠️ 已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查，审查者 **${reviewerLabel}** 仍未满意，现输出结果并附问题清单：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${currentDraft}`;
-    let outDeliverables: DeliverableItem[] = [
-      {
-        id: 'supervise_result',
-        title: approved
-          ? `监督审查通过（${reviewsUsed}/${effectiveMaxRounds} 次 · 审查：${reviewerLabel} ｜ 产出：${workerLabel}）`
-          : `监督未满意（已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查 · 附问题报告）`,
-        providerLabel: `${reviewerLabel} 监督 ${workerLabel}`,
-        model: worker.slot.model,
-        effort: worker.slot.effort,
-        content: finalContent,
-      },
-    ];
-    let factCheckPassed: boolean | null = approved;
-    let unifiedEdited = false;
-    if (approved && worker.provider === 'gpt' && qualityPolicy && needsUnifiedEditor(config, qualityPolicy)) {
-      const post = await applyPostExecQuality(outDeliverables, [{ sourceTitle: workerLabel, card: parseDecisionCard(currentDraft) }], true);
-      outDeliverables = post.deliverables;
-      factCheckPassed = post.factCheckPassed ?? true;
-      unifiedEdited = post.unifiedEdited;
-    }
-    return withQualityMeta({
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: 'supervise',
-      executionStrategy: 'none',
-      approved,
-      factCheckPassed,
-      unifiedEdited,
-      roundsUsed: reviewsUsed,
-      maxRounds: effectiveMaxRounds,
-      reviewerComment,
-      deliverables: outDeliverables,
-      steps,
-      totalDurationMs: Date.now() - startedAt,
-    });
-  }
-
-  // Always halt before execution if pre-execution supervision did not strictly PASS
-  if (!approved) {
-    return withQualityMeta({
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: 'supervise',
-      executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-      approved: false,
-      factCheckPassed: false,
-      roundsUsed: reviewsUsed,
-      maxRounds: effectiveMaxRounds,
-      reviewerComment,
-      deliverables: [
-        {
-          id: 'supervise_precheck_rejected',
-          title: `监督预审未通过（已完成 ${reviewsUsed}/${effectiveMaxRounds} 次 · 已阻止进入执行层）`,
-          providerLabel: `${reviewerLabel} 监督 ${workerLabel}`,
-          model: worker.slot.model,
-          effort: worker.slot.effort,
-          content: `> ⚠️ 执行前方案审查未通过（已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查），已阻断执行层。\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${currentDraft}`,
-        },
-      ],
-      steps,
-      totalDurationMs: Date.now() - startedAt,
-    });
-  }
-
-  // Pre-exec approved! Strictly spend only remaining budget (effectiveMaxRounds - reviewsUsed >= 1)
-  const planCard = parseDecisionCard(currentDraft);
-  const postExecMaxRounds = Math.max(1, effectiveMaxRounds - reviewsUsed);
-  let execDeliverables: DeliverableItem[] = [];
-  let combinedExecBody = '';
-  let revisionFeedback: RevisionFeedback | undefined;
-  approved = false;
-
-  for (let gateRound = 1; gateRound <= postExecMaxRounds; gateRound++) {
-    execDeliverables = await runExecutorStage(
-      [{ sourceTitle: workerLabel, card: planCard }],
-      revisionFeedback,
-    );
-    combinedExecBody = execDeliverables
-      .map((d) => (execDeliverables.length > 1 ? `## ${d.title}\n\n${d.content}` : d.content))
-      .join('\n\n---\n\n');
-
-    const finalGatePrompt = `${compactTask}
-
-以下是执行层根据规划生成的交付件，请作为审查者（#1）进行第 ${reviewsUsed + 1}/${effectiveMaxRounds} 次审查验收：
----
-${combinedExecBody}
----
-只输出严格 JSON（issues 必须为字符串数组）：
-${reviewJsonSpec('遗留问题（若PASS必须为空数组 []）', '修改建议（PASS 时必须是空数组）')}`;
-
-    const gateRes = await stage('Verify output').run(
-      {
-        provider: reviewer.provider,
-        model: reviewer.slot.model,
-        effort: reviewer.slot.effort,
-        prompt: finalGatePrompt,
-      },
-      readOnlyConfig,
-      ceilingConfig,
-    );
-    reviewsUsed++;
-    const gateVerdict = parseVerdict(gateRes.text);
-    steps.push({
-      stage: 'supervise_gate',
-      provider: reviewer.provider,
-      model: reviewer.slot.model,
-      effort: reviewer.slot.effort,
-      role: '最终交付审查者 #1',
-      round: reviewsUsed,
-      durationMs: gateRes.durationMs,
-      summary: `${gateVerdict.verdict}: ${gateVerdict.issues.join('；') || '终审通过'}`,
-    });
-
-    if (gateVerdict.verdict === 'PASS') {
-      approved = true;
-      reviewerComment = gateVerdict.finalSummary || `${reviewerLabel} 第 ${reviewsUsed} 次终审通过`;
+    // If C already returned DONE and A+B approved cleanly without needing further execution
+    const postExecApproved =
+      isVerifyPhase &&
+      (approvedCandidateFlag === true ||
+        (approvedCandidateFlag !== false && (consensusCard.plan.length === 0 || Boolean(consensusCard.finalAnswer))));
+    if (postExecApproved) {
+      agreedAndFinal = true;
+      const fa = consensusCard.finalAnswer?.trim() ?? '';
+      const isAcceptToken = /^(accept|approved|pass|done|同意|通过)\b/i.test(fa) && fa.length <= 80;
+      if (fa && !isAcceptToken && (!lastDeliverable || fa.length >= Math.min(80, lastDeliverable.length * 0.4))) {
+        lastDeliverable = fa;
+      }
       break;
     }
 
-    approved = false;
-    lastFixes = gateVerdict.fixes.length > 0 ? gateVerdict.fixes : gateVerdict.issues;
-    const gateNote = `第 ${reviewsUsed} 次终审 (${gateVerdict.verdict})：${(gateVerdict.issues.length > 0 ? gateVerdict.issues : lastFixes).join('；')}`;
-    issueLog.push(gateNote);
-    reviewerComment = `${gateVerdict.verdict === 'INVALID' ? '终审输出无效' : '终审待修正'}：${lastFixes.join('；')}`;
-    if (stalled(lastFixes, 'output')) break;
-    revisionFeedback = {
-      reviewerLabel,
-      previousOutput: combinedExecBody,
-      fixes: lastFixes,
-      round: gateRound + 1,
-    };
-  }
+    const directives = [...consensusCard.plan, ...consensusCard.gptSubtasks].filter(Boolean);
+    const cPrompt = `${compactTask}${notesBlock}
 
-  if (!approved) {
-    const flagged = execDeliverables.map((d) => ({
-      ...d,
-      title: `${d.title}（⚠️ 已完成 ${reviewsUsed}/${effectiveMaxRounds} 次审查仍未满意）`,
-      content: `> ⚠️ 审核已停止（${reviewsUsed}/${effectiveMaxRounds} 次），审查者 **${reviewerLabel}** 仍未给出 PASS，现输出结果并附问题报告：\n>\n${issueLog.map((item) => `> - ${item}`).join('\n')}\n\n---\n\n${d.content}`,
-    }));
-    return withQualityMeta({
-      runId,
-      timestamp: Date.now(),
-      topology,
-      orchestratorEnabled: true,
-      decisionMode: 'supervise',
-      executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-      approved: false,
-      factCheckPassed: false,
-      roundsUsed: reviewsUsed,
-      maxRounds: effectiveMaxRounds,
-      reviewerComment,
-      deliverables: flagged,
-      steps,
-      totalDurationMs: Date.now() - startedAt,
+Approved Joint Decision (${labelA} × ${labelB}, ${approvedProposalId}):
+${consensusCard.stance ? `Conclusion: ${consensusCard.stance}\n` : ''}${directives.length > 0 ? `Plan / Instructions:\n- ${directives.join('\n- ')}\n` : ''}${consensusCard.risks.length > 0 ? `Constraints & risks:\n- ${consensusCard.risks.join('\n- ')}\n` : ''}${lastDeliverable ? `\nPrevious deliverable:\n${buildReworkExcerpt(lastDeliverable, [], 3000)}\n` : ''}
+Execution relay protocol:
+- Execute cleanly and output your deliverable.
+- If a blocking question or design decision arises requiring ${labelA} × ${labelB} to decide, append trailer status="HANDBACK".
+- If complete, append trailer status="DONE":
+<<<BIMO_HANDOFF>>>{"status":"DONE | HANDBACK | CHECKPOINT","completed":["item"],"blocker":"","decisionNeeded":"","summary":"brief summary"}<<<END_BIMO_HANDOFF>>>`;
+
+    const cRes = await stage('Relay execute').run(
+      { provider: col.executor.provider, model: col.executor.model, effort: col.executor.effort, prompt: cPrompt },
+      ceilingConfig,
+      ceilingConfig,
+    );
+    totalRelayTurns++;
+    const cRep = parseRelayExecutorReport(cRes.text);
+    lastExecReport = cRep;
+    if (cRep.deliverable) lastDeliverable = cRep.deliverable;
+    steps.push({
+      stage: 'execution',
+      provider: col.executor.provider,
+      model: col.executor.model,
+      effort: col.executor.effort,
+      role: `Executor C (${labelC})`,
+      round: outer,
+      durationMs: cRes.durationMs,
+      summary: `${cRep.status}: ${cRep.summary.slice(0, 90)}`,
     });
+
+    if (cRep.status === 'HANDBACK') {
+      const hKey = cRep.decisionNeeded || cRep.blocker || cRep.summary;
+      if (jointAgreeBreaker(`c-handback:${hKey}`)) {
+        runWarnings.push(`Circuit breaker stopped repeated executor handback (${labelC}).`);
+        break;
+      }
+    }
   }
 
-  const gatedDeliverable: DeliverableItem =
-    execDeliverables.length === 1
-      ? {
-          ...execDeliverables[0],
-          title: `${execDeliverables[0].title}（第 ${reviewsUsed}/${effectiveMaxRounds} 次通过 ${reviewerLabel} 终审）`,
-        }
-      : {
-          id: 'supervise_gated_exec',
-          title: `终审通过交付（${reviewsUsed}/${effectiveMaxRounds} 次 · 审查：${reviewerLabel}）`,
-          providerLabel: execDeliverables.map((d) => d.providerLabel).join(' + '),
-          model: execDeliverables.map((d) => d.model).join(' + '),
-          effort: execDeliverables.map((d) => d.effort).join('/'),
-          content: combinedExecBody,
-        };
+  let outItem: DeliverableItem = {
+    id: agreedAndFinal ? 'collab_consensus_final' : 'collab_stalled',
+    title: agreedAndFinal
+      ? `协作完成（${labelA} × ${labelB} → ${labelC} · 已确认 ${approvedProposalId}）`
+      : `协作未最终确认（${labelA} × ${labelB} → ${labelC}）`,
+    providerLabel: `${providerName(col.decisionA.provider)} × ${providerName(col.decisionB.provider)} → ${providerName(col.executor.provider)}`,
+    model: `${col.decisionA.model} × ${col.decisionB.model} → ${col.executor.model}`,
+    effort: `${col.decisionA.effort}/${col.decisionB.effort}/${col.executor.effort}`,
+    content: lastDeliverable || consensusCard.finalAnswer || formatPlanText(consensusCard),
+  };
 
-  const post = await applyPostExecQuality([gatedDeliverable], [{ sourceTitle: workerLabel, card: planCard }], true);
+  let unifiedEdited = false;
+  let factCheckPassed = agreedAndFinal;
+  if (agreedAndFinal) {
+    const unified = await maybeUnifyDeliverable(outItem, 'collaborate');
+    outItem = unified.item;
+    unifiedEdited = unified.unifiedEdited;
+    factCheckPassed = unified.factCheckPassed;
+  }
 
   return withQualityMeta({
     runId,
     timestamp: Date.now(),
-    topology,
+    topology: 'Dual · Collaborate (2→1)',
     orchestratorEnabled: true,
-    decisionMode: 'supervise',
-    executionStrategy: activeExecutors.length >= 2 ? config.executionStrategy : 'single',
-    approved: post.approved ?? true,
-    factCheckPassed: post.factCheckPassed ?? true,
-    unifiedEdited: post.unifiedEdited,
-    roundsUsed: reviewsUsed,
-    maxRounds: effectiveMaxRounds,
-    reviewerComment,
-    deliverables: post.deliverables,
+    decisionMode: 'collaborate',
+    executionStrategy: 'single',
+    selectedDualMode,
+    approved: agreedAndFinal,
+    factCheckPassed,
+    unifiedEdited,
+    consensusStatus,
+    proposalId: approvedProposalId || undefined,
+    roundsUsed: jointCycles,
+    deliverables: [outItem],
     steps,
     totalDurationMs: Date.now() - startedAt,
   });

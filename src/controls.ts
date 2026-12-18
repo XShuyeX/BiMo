@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { ConfigStore, resolveWorkspaceHash } from './config-store.js';
 import { getDualQuotas } from './quota.js';
 import { ModelRunner, RunModelRequest } from './runners.js';
-import { OrchestratorConfig, getActiveDecisionSlots, getActiveExecutionSlots, normalizeConfig } from './types.js';
+import { OrchestratorConfig, normalizeConfig } from './types.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -26,7 +26,7 @@ export const defaults: {
   rubric: string;
   retention: number;
 } & QualityPolicy = {
-  calls: 20,
+  calls: 24,
   minutes: 15,
   quotaFloor: 0,
   repeatLimit: 3,
@@ -40,7 +40,7 @@ export function policy(raw: Partial<Policy> = {}): Policy {
   const qp = normalizeQualityPolicy(raw);
   return {
     ...qp,
-    calls: num(raw.calls, 1, 60, defaults.calls),
+    calls: num(raw.calls, 1, 100, defaults.calls),
     minutes: num(raw.minutes, 1, 120, defaults.minutes),
     quotaFloor: num(raw.quotaFloor, 0, 99, 0),
     repeatLimit: num(raw.repeatLimit, 0, 10, defaults.repeatLimit),
@@ -49,49 +49,67 @@ export function policy(raw: Partial<Policy> = {}): Policy {
 }
 
 export function estimate(c: OrchestratorConfig, pol?: Partial<Policy>) {
-  const d = getActiveDecisionSlots(c).length;
-  const e = getActiveExecutionSlots(c).length;
-  let base: number;
-  if (!c.orchestratorEnabled) base = 1;
-  else if (d === 1) base = 1 + e;
-  else if (c.decisionMode === 'compare') base = 2 + 2 * e;
-  else if (c.decisionMode === 'collaborate') base = 2 + 3 * c.maxRounds + e;
-  else base = 2 * c.maxRounds + Math.max(0, e - 1) * (c.maxRounds - 1);
-
-  if (!pol || !c.orchestratorEnabled) return base;
+  if (!c.orchestratorEnabled) return 1;
+  let minCalls: number;
+  if (c.orchestratorTopology === 'single') {
+    minCalls = 2; // Minimum 1 Planner + 1 Executor turn (relay continues until DONE / Max calls)
+  } else if (c.dualSelectionMode === 'compare') {
+    minCalls = 4; // Branch A (A->a) + Branch B (B->b)
+  } else if (c.dualSelectionMode === 'supervise') {
+    minCalls = 3; // B->b + Supervisor A
+  } else {
+    minCalls = 6; // Dual Collaborate A+B joint draft/synth/review + Executor C
+  }
+  if (!pol) return minCalls;
   const q = normalizeQualityPolicy(pol);
-  if (needsFinalOutputReview(c, q)) {
-    base += 2 + e; // Verify output + up to 1 executor rework + re-verify
-  }
   if (needsUnifiedEditor(c, q)) {
-    base += 1 + (q.factVerification ? 3 : 0); // Unify output (+ Verify consistency / repair / re-verify)
+    minCalls += 1 + (q.factVerification ? 1 : 0);
   }
-  return base;
+  return minCalls;
 }
 
-// Budget for the worst case, including execution and the final review / quality gates.
+// Budget baseline check for 1 complete relay cycle (safety cap Max calls guards unbounded loops).
 export function planRun(config: OrchestratorConfig, calls: number, pol?: Partial<Policy>) {
   const requested = estimate(config, pol);
-  if (requested <= calls) return {config, requested};
-  if (config.orchestratorEnabled && getActiveDecisionSlots(config).length === 2 &&
-      config.decisionMode !== 'compare') {
-    for (let maxRounds = config.maxRounds - 1; maxRounds >= 1; maxRounds--) {
-      const adjusted = normalizeConfig({...config, maxRounds});
-      if (estimate(adjusted, pol) <= calls) return {config: adjusted, requested,
-        warning: 'Review limit reduced from ' + config.maxRounds + ' to ' + adjusted.maxRounds +
-          ' for this run. Allow ' + requested + ' calls for the full plan.'};
-    }
-  }
-  return {config, requested, blocked: true,
-    warning: 'Call limit too low. Increase Max calls to ' + requested + ' or simplify routing.'};
+  if (requested <= calls) return { config, requested };
+  return {
+    config,
+    requested,
+    blocked: true,
+    warning: 'Call limit too low for minimum relay cycle. Increase Max calls to ' + requested + ' or simplify routing.',
+  };
 }
 
 // Profiles never restore permissions, the active switch or a saved directory.
 function routing(c: OrchestratorConfig) {
-  const { normal, orchestratorEnabled, decisionOrder, decisionModels, executionModels,
-    decisionMode, maxRounds, executionStrategy } = c;
-  return { normal, orchestratorEnabled, decisionOrder, decisionModels, executionModels,
-    decisionMode, maxRounds, executionStrategy };
+  const {
+    normal,
+    orchestratorEnabled,
+    orchestratorTopology,
+    dualSelectionMode,
+    singleOrchestrator,
+    dualOrchestrator,
+    decisionOrder,
+    decisionModels,
+    executionModels,
+    decisionMode,
+    maxRounds,
+    executionStrategy,
+  } = c;
+  return {
+    normal,
+    orchestratorEnabled,
+    orchestratorTopology,
+    dualSelectionMode,
+    singleOrchestrator,
+    dualOrchestrator,
+    decisionOrder,
+    decisionModels,
+    executionModels,
+    decisionMode,
+    maxRounds,
+    executionStrategy,
+  };
 }
 interface Profile { name: string; route: ReturnType<typeof routing>; limits: Policy }
 export class Workspace {
@@ -126,22 +144,24 @@ export class Workspace {
       this.store.saveConfig(normalizeConfig({
         ...config,
         orchestratorEnabled: true,
+        orchestratorTopology: 'dual',
+        dualSelectionMode: 'auto',
+        dualOrchestrator: {
+          ...config.dualOrchestrator,
+          supervise: {
+            supervisor: { provider: 'gpt', model: 'gpt-6.3-astra', effort: 'high' },
+            planner: { provider: 'gemini', model: 'Gemini 4 Neon', effort: 'high' },
+            executor: { provider: 'gemini', model: 'Gemini 4 Hydrogen', effort: 'medium' },
+          },
+        },
         decisionOrder: ['gpt', 'gemini'],
-        decisionModels: {
-          gpt: { enabled: true, model: 'gpt-6.3-astra', effort: 'high' },
-          gemini: { enabled: true, model: 'Gemini 4 Neon', effort: 'high' },
-        },
-        executionModels: {
-          ...config.executionModels,
-          gpt: { ...config.executionModels.gpt, enabled: false },
-          gemini: { ...config.executionModels.gemini, enabled: false },
-        },
         decisionMode: 'supervise',
         maxRounds: 2,
       }));
       this.limits = policy({
         ...this.limits,
         ...limits,
+        calls: Math.max(this.limits.calls, 24),
         repeatLimit: 2,
         retention: this.limits.retention,
         rolePromptsEnabled: true,
@@ -256,22 +276,52 @@ export class Session implements ModelRunner {
     this.report = report;
   }
   report?: string;
+  private pendingInterjections: string[] = [];
+  interject(message: unknown): void {
+    if (!this.running) throw new Error('Start a run before interjecting.');
+    const trimmed = typeof message === 'string' ? message.trim().slice(0, 1200) : '';
+    if (!trimmed) throw new Error('Enter an instruction before interjecting.');
+    this.pendingInterjections.push(trimmed);
+    this.events.push({
+      stage: 'User interjection',
+      provider: 'user',
+      model: 'User',
+      started: Date.now(),
+      elapsed: 0,
+      status: 'Queued',
+    });
+  }
+  drainInterjections(): string[] {
+    if (this.pendingInterjections.length === 0) return [];
+    const out = this.pendingInterjections.splice(0, this.pendingInterjections.length);
+    for (const ev of this.events) {
+      if (ev.stage === 'User interjection' && ev.status === 'Queued') {
+        ev.status = 'Applied';
+      }
+    }
+    return out;
+  }
   forget() {
     if (this.running) throw new Error('Stop the active run first.');
     this.report = undefined;
     this.events = [];
     this.plan = undefined;
     this.waiting = undefined;
+    this.pendingInterjections = [];
   }
   snapshot() {
     return { id: this.id, started: this.started, status: this.status, events: this.events,
-      budget: this.limits.calls, running: this.running, hasReport: !!this.report };
+      budget: this.limits.calls, running: this.running, hasReport: !!this.report,
+      queuedInterjections: this.pendingInterjections.length };
+  }
+  private modelCallCount() {
+    return this.events.filter((e) => e.provider !== 'user').length;
   }
   async run(req: RunModelRequest, config: OrchestratorConfig, ceiling = config) {
     const signal = this.controller.signal;
     signal.throwIfAborted();
     if (!this.running) throw new Error('Session closed.');
-    if (this.events.length >= this.limits.calls) {
+    if (this.modelCallCount() >= this.limits.calls) {
       this.stop('Call budget reached');
       signal.throwIfAborted();
     }
@@ -290,7 +340,7 @@ export class Session implements ModelRunner {
     if (!this.store.loadConfig().active) this.stop('BiMo switched off');
     signal.throwIfAborted();
     // No await between checking and reserving the next slot, including parallel branches.
-    if (this.events.length >= this.limits.calls) {
+    if (this.modelCallCount() >= this.limits.calls) {
       this.stop('Call budget reached');
       signal.throwIfAborted();
     }
